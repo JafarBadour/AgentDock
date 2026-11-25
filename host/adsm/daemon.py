@@ -821,6 +821,7 @@ class Daemon:
                 if params.get("userCreatedAt")
                 else None
             ),
+            force=bool(params.get("force")),
         )
 
     async def _transcript_pull(self, params: dict[str, Any]) -> dict[str, Any]:

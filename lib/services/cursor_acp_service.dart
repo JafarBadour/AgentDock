@@ -883,6 +883,9 @@ class AcpSession implements AgentSession {
     List<PromptImage> images = const [],
     String? userMessageId,
     DateTime? userCreatedAt,
+    // A direct ACP session has no durable transcript to repeat against, so
+    // there is nothing here to force past.
+    bool force = false,
   }) async {
     if (!_started || sessionId == null) {
       throw StateError('ACP session not ready');
@@ -1500,6 +1503,11 @@ class AcpUpdate {
   const AcpUpdate.promptAccepted([String userMessageId = ''])
     : this._(AcpUpdateKind.promptAccepted, userMessageId);
 
+  /// The host had already run this message id and refused to run it twice.
+  /// A delivery, not a failure — nothing new is coming for it.
+  const AcpUpdate.promptDuplicate([String userMessageId = ''])
+    : this._(AcpUpdateKind.promptDuplicate, userMessageId);
+
   /// Host agent lifecycle (`idle` / `running` / …) from ADSM status events.
   const AcpUpdate.daemonStatus(String status)
     : this._(AcpUpdateKind.daemonStatus, status);
@@ -1753,6 +1761,7 @@ enum AcpUpdateKind {
   turnComplete,
   activity,
   promptAccepted,
+  promptDuplicate,
   daemonStatus,
   usage,
 }

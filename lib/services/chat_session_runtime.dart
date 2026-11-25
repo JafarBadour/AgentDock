@@ -359,6 +359,18 @@ class ChatSessionRuntime extends ChangeNotifier {
   /// Kept sticky across reconnect so we retry instead of silently dropping it.
   bool _needsRedelivery = false;
 
+  /// Message ids the host has confirmed, newest last, so
+  /// [recoverTrailingUserPromptIfStuck] does not keep offering a message that
+  /// was delivered. The host refuses a repeat anyway; this spares the round
+  /// trip and the "Retrying…" banner on every reconnect.
+  final List<String> _deliveredUserIds = [];
+
+  void _rememberDelivered(String messageId) {
+    if (_deliveredUserIds.contains(messageId)) return;
+    _deliveredUserIds.add(messageId);
+    if (_deliveredUserIds.length > 200) _deliveredUserIds.removeAt(0);
+  }
+
   /// True while a silent reconnect is pending or running.
   bool reconnecting = false;
   int reconnectAttempts = 0;
@@ -1120,6 +1132,9 @@ class ChatSessionRuntime extends ChangeNotifier {
       }
     }
     if (lastUser == null) return;
+    // Already confirmed on the host this run — the reply simply has not come
+    // back yet. Re-sending it is what made every reconnect repeat a question.
+    if (_deliveredUserIds.contains(lastUser.id)) return;
     // Avoid racing a send that just landed.
     if (DateTime.now().difference(lastUser.createdAt) <
         const Duration(seconds: 12)) {
@@ -1668,6 +1683,9 @@ class ChatSessionRuntime extends ChangeNotifier {
       target.content,
       userMessageId: target.id,
       userCreatedAt: target.createdAt,
+      // Asked for by hand, so it outranks the host's repeat guard — this is
+      // the way back if a turn died without answering.
+      force: true,
     );
   }
 
@@ -1744,6 +1762,7 @@ class ChatSessionRuntime extends ChangeNotifier {
     String text, {
     String? userMessageId,
     DateTime? userCreatedAt,
+    bool force = false,
   }) {
     // Chain onto the previous turn so cancel+force-run cannot start a second
     // session/prompt while the first await is still unwinding.
@@ -1754,6 +1773,7 @@ class ChatSessionRuntime extends ChangeNotifier {
         text,
         userMessageId: userMessageId,
         userCreatedAt: userCreatedAt,
+        force: force,
       );
     });
     _promptTail = run.catchError((Object _) {});
@@ -1764,6 +1784,7 @@ class ChatSessionRuntime extends ChangeNotifier {
     String content, {
     String? userMessageId,
     DateTime? userCreatedAt,
+    bool force = false,
   }) async {
     if (_disposed) return;
     if (closed) {
@@ -1813,6 +1834,7 @@ class ChatSessionRuntime extends ChangeNotifier {
             images: payload.images,
             userMessageId: userMessageId,
             userCreatedAt: userCreatedAt,
+            force: force,
           );
           lastError = null;
           break;
@@ -2395,8 +2417,24 @@ class ChatSessionRuntime extends ChangeNotifier {
       case AcpUpdateKind.promptAccepted:
         sendingToHost = false;
         deliveryError = null;
+        if (update.text.isNotEmpty) _rememberDelivered(update.text);
         activityLabel = 'Thinking';
         _noteHostActivity();
+        _notifyUi(immediate: true);
+      case AcpUpdateKind.promptDuplicate:
+        // The host already ran this message. It is delivered, so clear the
+        // retry chrome — but nothing new is coming, so do not claim Thinking.
+        if (update.text.isNotEmpty) _rememberDelivered(update.text);
+        sendingToHost = false;
+        deliveryError = null;
+        _needsRedelivery = false;
+        if (!_session.isPromptActive) {
+          promptInFlight = false;
+          remoteTurnActive = false;
+          activityLabel = null;
+          _clearHostBusyWatchdog();
+          if (!closed) _drainOutboundQueue();
+        }
         _notifyUi(immediate: true);
       case AcpUpdateKind.daemonStatus:
         final st = update.text.trim().toLowerCase();

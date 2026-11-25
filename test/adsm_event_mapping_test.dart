@@ -30,6 +30,10 @@ void main() {
         AcpUpdateKind.promptAccepted,
       );
       expect(
+        AcpUpdate.promptDuplicate('m1').kind,
+        AcpUpdateKind.promptDuplicate,
+      );
+      expect(
         AcpUpdate.daemonStatus('idle').kind,
         AcpUpdateKind.daemonStatus,
       );
@@ -38,6 +42,46 @@ void main() {
           const ToolCallState(toolCallId: '1', title: 'T'),
         ).kind,
         AcpUpdateKind.tool,
+      );
+    });
+  });
+
+  group('what a session.prompt reply means', () {
+    test('accepted starts a turn', () {
+      expect(
+        classifyPromptReply({'accepted': true, 'userMessageId': 'm1'}),
+        PromptReplyKind.accepted,
+      );
+    });
+
+    test('a refused repeat is a delivery, not a legacy turn', () {
+      // The app reads anything that is not `accepted` as a pre-0.4.3 host
+      // finishing the turn inline. Mistaking the repeat refusal for that
+      // would have it flush buffers for a turn that never ran.
+      final reply = {
+        'accepted': false,
+        'duplicate': true,
+        'userMessageId': 'm1',
+        'status': 'idle',
+      };
+      expect(classifyPromptReply(reply), PromptReplyKind.alreadyRun);
+      expect(promptReplySaysHostRunning(reply), isFalse);
+    });
+
+    test('a repeat refused mid-turn keeps the chat working', () {
+      expect(
+        promptReplySaysHostRunning({
+          'duplicate': true,
+          'status': 'running',
+        }),
+        isTrue,
+      );
+    });
+
+    test('an old host that answers nothing is still the legacy path', () {
+      expect(
+        classifyPromptReply(<String, dynamic>{}),
+        PromptReplyKind.legacyTurnFinished,
       );
     });
   });

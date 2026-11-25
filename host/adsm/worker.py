@@ -534,6 +534,11 @@ def segment_message_id(chat_id: str, turn_id: str, seq: int) -> str:
     return str(uuid.uuid5(uuid.NAMESPACE_URL, f"agentdock:{chat_id}:{turn_id}:{seq}"))
 
 
+# How many accepted prompt ids are remembered per chat. A device only ever
+# replays its trailing message, so this is generous; 500 ids is ~18 KB.
+_PROMPTED_ID_MEMORY = 500
+
+
 class Worker:
     """Owns ACP JSON-RPC for one chatId."""
 
@@ -573,6 +578,10 @@ class Worker:
         self.last_turn_text = ""
         self._turn_user_id: Optional[str] = None
         self._turn_assistant_id: Optional[str] = None
+        # Ids of user messages already run as a turn, oldest first. Read from
+        # disk on first use, because the replay that has to be refused usually
+        # arrives at a worker this process only just built.
+        self._prompted_ids_cache: Optional[list[str]] = None
         # The reply text streaming right now, persisted as its own row when a
         # thought / tool call interrupts it or the turn ends — the same cuts
         # the app makes, under the same id (see [segment_message_id]).
@@ -1255,6 +1264,39 @@ class Worker:
             self.acp_session_id, encoding="utf-8"
         )
 
+    def _prompted_ids(self) -> list[str]:
+        """Message ids this chat has already run, newest last."""
+        if self._prompted_ids_cache is None:
+            try:
+                text = (self.dir / "prompted_ids").read_text(encoding="utf-8")
+            except OSError:
+                text = ""
+            ids = [line.strip() for line in text.splitlines() if line.strip()]
+            self._prompted_ids_cache = ids[-_PROMPTED_ID_MEMORY:]
+        return self._prompted_ids_cache
+
+    def already_prompted(self, message_id: str) -> bool:
+        return bool(message_id) and message_id in self._prompted_ids()
+
+    def _remember_prompted(self, message_id: str) -> None:
+        """Record [message_id] as run, durably — an in-memory set would be lost
+        to exactly the worker restart that makes a device replay."""
+        if not message_id:
+            return
+        ids = self._prompted_ids()
+        if message_id in ids:
+            return
+        ids.append(message_id)
+        del ids[:-_PROMPTED_ID_MEMORY]
+        try:
+            self.dir.mkdir(parents=True, exist_ok=True)
+            path = self.dir / "prompted_ids"
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text("\n".join(ids) + "\n", encoding="utf-8")
+            tmp.replace(path)
+        except OSError:
+            pass
+
     def _apply_models(self, models: Any) -> None:
         if not isinstance(models, dict):
             return
@@ -1783,8 +1825,24 @@ class Worker:
         *,
         user_message_id: Optional[str] = None,
         user_created_at: Optional[str] = None,
+        force: bool = False,
     ) -> dict[str, Any]:
         self.touch_activity()
+        repeat_id = (user_message_id or "").strip()
+        if not force and self.already_prompted(repeat_id):
+            # A device that reconnects without its reply in hand re-sends the
+            # trailing message. Running it again spent a real turn and put the
+            # agent back on a question it had already answered. Only an
+            # explicit Force run ([force]) gets to repeat a message id.
+            diag.log(
+                f"ADSM prompt: ignoring repeat of {repeat_id} for {self.chat_id}"
+            )
+            return {
+                "accepted": False,
+                "duplicate": True,
+                "userMessageId": repeat_id,
+                "status": self.status,
+            }
         try:
             await self._revive_transport()
         except Exception as e:  # noqa: BLE001
@@ -1829,6 +1887,7 @@ class Worker:
         self.last_turn_text = ""
         self._turn_assistant_id = str(uuid.uuid4())
         self._turn_user_id = user_message_id or str(uuid.uuid4())
+        self._remember_prompted(self._turn_user_id)
         # Persist the user turn on the host so reconnects see it even if the
         # phone never flushed SQLite / SSH push.
         try:

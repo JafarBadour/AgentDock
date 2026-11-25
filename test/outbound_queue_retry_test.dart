@@ -25,6 +25,9 @@ import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 class _RecordingSession implements AgentSession {
   final _updates = StreamController<AcpUpdate>.broadcast();
   final List<String> prompts = [];
+  final List<bool> forced = [];
+
+  void emit(AcpUpdate update) => _updates.add(update);
 
   @override
   Stream<AcpUpdate> get updates => _updates.stream;
@@ -69,8 +72,10 @@ class _RecordingSession implements AgentSession {
     List<PromptImage> images = const [],
     String? userMessageId,
     DateTime? userCreatedAt,
+    bool force = false,
   }) async {
     prompts.add(text);
+    forced.add(force);
   }
 
   @override
@@ -315,6 +320,122 @@ void main() {
 
       expect(await runtime.reconcileOutboundQueue(), 0);
       expect(asked, 0);
+
+      await runtime.disposeRuntime();
+    });
+  });
+
+  group('a message the host has already run', () {
+    // Reconnecting without the reply in hand left the transcript ending on a
+    // user bubble, so recovery re-sent it and the agent answered the same
+    // question again — on every single connect.
+    test('is not offered again once the host has confirmed it', () async {
+      final db = await _dbWithChat();
+      final session = _RecordingSession();
+      final runtime = ChatSessionRuntime(
+        chatId: 'chat',
+        session: session,
+        db: db,
+      );
+      runtime.startListening();
+      final sent = ChatMessage(
+        id: 'm-1',
+        chatId: 'chat',
+        role: MessageRole.user,
+        content: 'where are we?',
+        // Older than the 12s race guard, so recovery is willing to act.
+        createdAt: DateTime.now().subtract(const Duration(minutes: 5)),
+      );
+      await runtime.appendUserMessage(sent);
+
+      // Nothing has confirmed it, so recovery is right to send it again.
+      await runtime.recoverTrailingUserPromptIfStuck();
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      expect(session.prompts, ['where are we?']);
+
+      // Now the host acks it. The reply still has not arrived, so the
+      // transcript still ends on the user bubble and recovery runs again.
+      session.emit(const AcpUpdate.promptAccepted('m-1'));
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      runtime.promptInFlight = false;
+      runtime.remoteTurnActive = false;
+
+      await runtime.recoverTrailingUserPromptIfStuck();
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      expect(
+        session.prompts,
+        hasLength(1),
+        reason: 'delivered — the reply is just not back yet',
+      );
+      expect(runtime.outboundQueue, isEmpty);
+      expect(runtime.deliveryError, isNull);
+
+      await runtime.disposeRuntime();
+    });
+
+    test('stops looking busy when the host refuses the repeat', () async {
+      final db = await _dbWithChat();
+      final session = _RecordingSession();
+      final runtime = ChatSessionRuntime(
+        chatId: 'chat',
+        session: session,
+        db: db,
+      );
+      runtime.startListening();
+      runtime
+        ..promptInFlight = true
+        ..remoteTurnActive = true
+        ..sendingToHost = true
+        ..deliveryError = 'Message may not have reached the host.';
+
+      session.emit(const AcpUpdate.promptDuplicate('m-1'));
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+
+      // Nothing new is coming for it, so the chat must not sit on Thinking.
+      expect(runtime.promptInFlight, isFalse);
+      expect(runtime.remoteTurnActive, isFalse);
+      expect(runtime.sendingToHost, isFalse);
+      expect(runtime.activityLabel, isNull);
+      expect(runtime.deliveryError, isNull);
+
+      await runtime.disposeRuntime();
+    });
+
+    test('Force run still repeats it on purpose', () async {
+      // The way back when a turn died without answering.
+      final db = await _dbWithChat();
+      await db.setOutboundQueue('chat', [_queued()]);
+      final session = _RecordingSession();
+      final runtime = ChatSessionRuntime(
+        chatId: 'chat',
+        session: session,
+        db: db,
+      );
+      await runtime.restoreOutboundQueue();
+
+      await runtime.forceRun();
+
+      expect(session.prompts, ['did u finish?']);
+      expect(session.forced, [isTrue]);
+
+      await runtime.disposeRuntime();
+    });
+
+    test('an automatic retry never forces', () async {
+      final db = await _dbWithChat();
+      await db.setOutboundQueue('chat', [_queued()]);
+      final session = _RecordingSession();
+      final runtime = ChatSessionRuntime(
+        chatId: 'chat',
+        session: session,
+        db: db,
+      );
+      await runtime.restoreOutboundQueue();
+
+      runtime.retryPendingOutbound();
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+
+      expect(session.forced, [isFalse]);
 
       await runtime.disposeRuntime();
     });

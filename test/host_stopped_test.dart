@@ -69,6 +69,7 @@ class _RecordingSession implements AgentSession {
     List<PromptImage> images = const [],
     String? userMessageId,
     DateTime? userCreatedAt,
+    bool force = false,
   }) async {
     prompts.add(text);
   }

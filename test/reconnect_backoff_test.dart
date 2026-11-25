@@ -52,7 +52,8 @@ class _Session implements AgentSession {
   Future<void> prompt(String text,
       {List<PromptImage> images = const [],
       String? userMessageId,
-      DateTime? userCreatedAt}) async {}
+      DateTime? userCreatedAt,
+      bool force = false}) async {}
   @override
   Future<void> cancel() async {}
   @override

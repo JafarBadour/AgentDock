@@ -596,6 +596,30 @@ class AdsmHostHealth {
       bridgeOpen && versionMeets && daemonReachable && agentHealthy;
 }
 
+/// What a `session.prompt` reply says about the message we just sent.
+enum PromptReplyKind {
+  /// The host took it and a turn is starting (ADSM ≥0.4.3).
+  accepted,
+
+  /// The host had already run this message id and will not run it again
+  /// (ADSM ≥0.7.13). A delivery, not a failure.
+  alreadyRun,
+
+  /// Pre-0.4.3 host: the RPC blocked until the whole turn was done.
+  legacyTurnFinished,
+}
+
+PromptReplyKind classifyPromptReply(Map<String, dynamic> reply) {
+  if (reply['accepted'] == true) return PromptReplyKind.accepted;
+  if (reply['duplicate'] == true) return PromptReplyKind.alreadyRun;
+  return PromptReplyKind.legacyTurnFinished;
+}
+
+/// Whether the refusing host is still working on a turn — the difference
+/// between keeping the chat's working chrome up and clearing it.
+bool promptReplySaysHostRunning(Map<String, dynamic> reply) =>
+    reply['status']?.toString().toLowerCase() == 'running';
+
 /// Durable agent session mediated by ADSM (not a raw ACP journal bridge).
 class AdsmSession implements AgentSession {
   AdsmSession._({
@@ -1244,6 +1268,7 @@ class AdsmSession implements AgentSession {
     List<PromptImage> images = const [],
     String? userMessageId,
     DateTime? userCreatedAt,
+    bool force = false,
   }) async {
     _promptInFlight = true;
     final c = Completer<void>();
@@ -1260,17 +1285,26 @@ class AdsmSession implements AgentSession {
           'userMessageId': userMessageId,
         if (userCreatedAt != null)
           'userCreatedAt': userCreatedAt.toUtc().toIso8601String(),
+        if (force) 'force': true,
       }, timeout: const Duration(seconds: 25));
 
-      final accepted = result['accepted'] == true;
-      if (accepted) {
-        final mid = result['userMessageId']?.toString() ?? '';
-        _emitDelivered(mid);
-        return;
+      switch (classifyPromptReply(result)) {
+        case PromptReplyKind.accepted:
+          _emitDelivered(result['userMessageId']?.toString() ?? '');
+        case PromptReplyKind.alreadyRun:
+          final mid =
+              result['userMessageId']?.toString().isNotEmpty == true
+              ? result['userMessageId'].toString()
+              : (userMessageId ?? '');
+          // A turn still on the host finishes through its own events; an idle
+          // host owes us nothing, so release the prompt here.
+          if (!promptReplySaysHostRunning(result)) _finishPrompt();
+          if (!_updates.isClosed) {
+            _updates.add(AcpUpdate.promptDuplicate(mid));
+          }
+        case PromptReplyKind.legacyTurnFinished:
+          _finishPrompt();
       }
-
-      // Legacy host: RPC waited for the whole turn.
-      _finishPrompt();
     } catch (e) {
       // Host mid-turn / transport errors — do not fake a delivery ack.
       _finishPrompt();

@@ -23,11 +23,14 @@ abstract class AgentSession {
   /// models yet (resume-in-place / brief disconnect).
   void seedModelCatalog(List<AgentModel> models);
 
+  /// [force] re-runs a [userMessageId] the host has already run. Automatic
+  /// redelivery must leave it false so a reconnect cannot repeat a turn.
   Future<void> prompt(
     String text, {
     List<PromptImage> images = const [],
     String? userMessageId,
     DateTime? userCreatedAt,
+    bool force = false,
   });
   Future<void> cancel();
   Future<void> setMode(AgentSessionMode next);

@@ -85,6 +85,38 @@ void main() {
   /// then reported "no route", which reads as "no app is connected" rather
   /// than "this host is stale".
   const methodsByVersion = <String, List<String>>{
+    // 0.7.13 refuses a `session.prompt` whose userMessageId it has already
+    // run, so a reconnect cannot make the agent answer the same question
+    // twice. No new method — the behaviour rides `session.prompt`, which is
+    // why the version had to move for hosts to receive it.
+    '0.7.13': [
+      'agents.delete',
+      'agents.ensure',
+      'agents.list',
+      'agents.stop',
+      'archon.log',
+      'archon.relay',
+      'archon.reply',
+      'archon.routes',
+      'chats.fork',
+      'chats.notify',
+      'daemon.shutdown',
+      'daemon.status',
+      'ping',
+      'schedules.delete',
+      'schedules.list',
+      'schedules.run_now',
+      'schedules.upsert',
+      'session.cancel',
+      'session.prompt',
+      'session.refresh_models',
+      'session.respond_permission',
+      'session.set_mode',
+      'session.set_model',
+      'session.subscribe',
+      'transcript.pull',
+      'transcript.sync',
+    ],
     '0.7.12': [
       'agents.delete',
       'agents.ensure',

@@ -65,6 +65,7 @@ class _FakeSession implements AgentSession {
     List<PromptImage> images = const [],
     String? userMessageId,
     DateTime? userCreatedAt,
+    bool force = false,
   }) async {}
 
   @override
