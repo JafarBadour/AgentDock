@@ -144,3 +144,8 @@ integration_test/  Dart integration tests
 tool/              Dev utilities (ACP model probe)
 binaries/          Local build artifacts (gitignored)
 ```
+
+## License
+
+Apache License 2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE). The notices of
+the packages the app uses are under Settings → About → Open-source licenses.

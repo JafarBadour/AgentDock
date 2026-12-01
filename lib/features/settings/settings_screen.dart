@@ -18,6 +18,7 @@ import '../../services/skill_folder_importer.dart';
 import '../agents/agents_screen.dart';
 import '../connect/connect_screen.dart';
 import '../hosts/hosts_screen.dart';
+import 'licenses_tile.dart';
 
 final mcpListProvider = FutureProvider.autoDispose<List<McpServer>>((ref) {
   ref.watch(agentsCatalogEpochProvider);
@@ -485,6 +486,12 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
           loading: () => const Center(child: CircularProgressIndicator()),
           error: (e, _) => Text('Error: $e'),
         ),
+        const SizedBox(height: 28),
+        Text('About', style: Theme.of(context).textTheme.titleMedium),
+        const SizedBox(height: 4),
+        Text(kAppLegalese, style: Theme.of(context).textTheme.bodySmall),
+        const SizedBox(height: 8),
+        const OpenSourceLicensesTile(),
       ],
     );
 
