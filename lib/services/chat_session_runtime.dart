@@ -97,6 +97,15 @@ class ChatSessionRuntime extends ChangeNotifier {
   @visibleForTesting
   static Duration stableAfter = const Duration(seconds: 60);
 
+  /// How long a trailing user bubble stays eligible for automatic redelivery.
+  ///
+  /// The case it exists for is the app being killed between painting the
+  /// bubble and parking it on the durable queue — a gap of seconds, though the
+  /// chat may not be reopened until the next morning. Older than this and
+  /// re-sending is far more likely to be replaying a stopped turn.
+  @visibleForTesting
+  static Duration trailingRecoveryWindow = const Duration(hours: 24);
+
   /// Runtime/UI memory is a live tail, not the transcript archive. SQLite and
   /// the host remain authoritative for older history.
   ///
@@ -365,10 +374,18 @@ class ChatSessionRuntime extends ChangeNotifier {
   /// trip and the "Retrying…" banner on every reconnect.
   final List<String> _deliveredUserIds = [];
 
+  /// The newest of those, mirrored to disk — see
+  /// [AppDatabase.setDeliveredUserMessageId]. In memory alone the list dies
+  /// with the runtime, so the first connect after the app was killed still
+  /// sent the message and only the host's refusal kept it from being answered
+  /// twice. The send itself is what we are trying to stop.
+  String? _deliveredUserId;
+
   void _rememberDelivered(String messageId) {
     if (_deliveredUserIds.contains(messageId)) return;
     _deliveredUserIds.add(messageId);
     if (_deliveredUserIds.length > 200) _deliveredUserIds.removeAt(0);
+    unawaited(_persistDelivered(messageId));
   }
 
   /// True while a silent reconnect is pending or running.
@@ -819,7 +836,19 @@ class ChatSessionRuntime extends ChangeNotifier {
         chatId,
         limit: transcriptPushTail,
       );
-      await session.syncTranscriptToHost(local);
+      // A queued message has a row on disk but has never been sent. Pushing it
+      // into the host transcript would make [reconcileOutboundQueue] read it
+      // back as already delivered and drop it — the message would vanish
+      // without the agent ever seeing it.
+      final queuedIds = {for (final m in outboundQueue) m.id};
+      await session.syncTranscriptToHost(
+        queuedIds.isEmpty
+            ? local
+            : [
+                for (final m in local)
+                  if (!queuedIds.contains(m.id)) m,
+              ],
+      );
     } catch (e) {
       SafeLog.d('push transcript to host failed', e);
     }
@@ -1106,18 +1135,54 @@ class ChatSessionRuntime extends ChangeNotifier {
     }
   }
 
+  /// Nothing to recover while a turn, a send or a queue is already in play.
+  bool get _trailingRecoveryBlocked =>
+      _disposed ||
+      closed ||
+      promptInFlight ||
+      remoteTurnActive ||
+      sendingToHost ||
+      outboundQueue.isNotEmpty ||
+      _session.isPromptActive;
+
+  /// The last user message the host accepted. Read from disk rather than
+  /// cached: Archon can relay a prompt into this chat from outside the
+  /// runtime, and that write must not be missed.
+  Future<String?> _lastDeliveredUserId() async {
+    try {
+      final stored = await _db.getDeliveredUserMessageId(chatId);
+      if (stored != null) _deliveredUserId = stored;
+    } catch (e) {
+      SafeLog.d('read delivered marker failed', e);
+    }
+    return _deliveredUserId;
+  }
+
+  /// Write the newest confirmed id to disk, so the trailing-bubble recovery
+  /// never offers it again — including after the app is killed and reopened.
+  /// Reached through [_rememberDelivered]; do not call it directly.
+  Future<void> _persistDelivered(String messageId) async {
+    if (_deliveredUserId == messageId) return;
+    _deliveredUserId = messageId;
+    try {
+      await _db.setDeliveredUserMessageId(chatId, messageId);
+    } catch (e) {
+      SafeLog.d('persist delivered marker failed', e);
+    }
+  }
+
   /// If the transcript ends on a user bubble, the host is idle, and nothing is
   /// queued — the last send likely failed after the bubble was painted. Re-queue
   /// it once so reconnect actually delivers instead of "error then silence".
+  ///
+  /// "Likely" is doing real work there: a turn the user stopped, and one that
+  /// ended before the agent said anything, also leave the transcript on a user
+  /// bubble. Those were delivered, and re-sending them on every reconnect is
+  /// how an old message turns up again days later and the agent starts working
+  /// on it unasked. So we only recover a bubble the host is not known to have
+  /// taken, and only while it is new enough to plausibly be a lost send.
   Future<void> recoverTrailingUserPromptIfStuck() async {
-    if (_disposed ||
-        closed ||
-        promptInFlight ||
-        remoteTurnActive ||
-        outboundQueue.isNotEmpty ||
-        _session.isPromptActive) {
-      return;
-    }
+    if (_trailingRecoveryBlocked) return;
     ChatMessage? lastUser;
     for (var i = entries.length - 1; i >= 0; i--) {
       final e = entries[i];
@@ -1135,18 +1200,39 @@ class ChatSessionRuntime extends ChangeNotifier {
     // Already confirmed on the host this run — the reply simply has not come
     // back yet. Re-sending it is what made every reconnect repeat a question.
     if (_deliveredUserIds.contains(lastUser.id)) return;
+    final target = lastUser;
+    final age = DateTime.now().difference(target.createdAt);
     // Avoid racing a send that just landed.
-    if (DateTime.now().difference(lastUser.createdAt) <
-        const Duration(seconds: 12)) {
+    if (age < const Duration(seconds: 12)) return;
+    // Past the window this is history, not an interrupted send: the queue is
+    // durable, so a delivery that failed in this app run was already parked
+    // there. Leave the bubble alone rather than surprise the user with it.
+    if (age > trailingRecoveryWindow) {
+      SafeLog.d(
+        'leaving trailing user message ${target.id} alone — '
+        '${age.inHours}h old, chat=$chatId',
+      );
+      return;
+    }
+    if (await _lastDeliveredUserId() == target.id) {
+      SafeLog.d(
+        'trailing user message ${target.id} already reached the host '
+        '— not resending, chat=$chatId',
+      );
+      return;
+    }
+    // The DB read above is an async gap; a turn may have started under it.
+    if (_trailingRecoveryBlocked ||
+        !entries.any((e) => e.messageId == target.id)) {
       return;
     }
     SafeLog.d(
       'recovering undelivered trailing user message '
-      '${lastUser.id} chat=$chatId',
+      '${target.id} chat=$chatId',
     );
     _needsRedelivery = true;
     deliveryError = 'Last message may not have reached the host. Retrying…';
-    await _requeueUndeliveredUser(lastUser.id);
+    await _requeueUndeliveredUser(target.id);
     notifyListeners();
     resumeOutboundQueue();
   }
@@ -1876,6 +1962,13 @@ class ChatSessionRuntime extends ChangeNotifier {
       _clearHostStopped();
       _noteHostActivity();
       notifyListeners();
+      if (userMessageId != null) {
+        // Remember it reached the host even if this turn ends up stopped or
+        // silent, so reconnect does not mistake the bubble for a lost send.
+        // ADSM also says so through `promptAccepted`; a transport that sends
+        // no such event is covered here.
+        _rememberDelivered(userMessageId);
+      }
 
       // Legacy ADSM (<0.4.3): prompt() blocked until the full turn finished.
       if (!_session.isPromptActive) {

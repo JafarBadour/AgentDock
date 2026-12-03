@@ -266,7 +266,7 @@ class ArchonRelayService {
         throw _RelayRefusal(
           'unknown_action',
           'This app cannot do "$action". It can do: routes, agents, read, '
-          'prompt, connect, reconnect, forceconnect, adsm-off.',
+              'prompt, connect, reconnect, forceconnect, adsm-off.',
         );
     }
   }
@@ -449,6 +449,13 @@ class ArchonRelayService {
       // opened since the daemon restarted. Start it and deliver once.
       await prepare(target, chat);
       await send();
+    }
+    // The host has this turn. Without the marker the app reads the bubble it
+    // syncs back as a send that never left the device, and redelivers it.
+    try {
+      await _db.setDeliveredUserMessageId(chatId, messageId);
+    } catch (e) {
+      SafeLog.d('archon relay delivered marker failed', e);
     }
     return {
       'hostId': target.id,
