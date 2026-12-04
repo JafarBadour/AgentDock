@@ -59,7 +59,7 @@ class AppDatabase {
         );
     return openDatabase(
       path,
-      version: 22,
+      version: 23,
       onConfigure: (db) async {
         await db.execute('PRAGMA foreign_keys = ON');
       },
@@ -103,6 +103,7 @@ CREATE TABLE chats (
   files_changed INTEGER NOT NULL DEFAULT 0,
   code_delta_day TEXT,
   outbound_queue TEXT,
+  delivered_user_id TEXT,
   status TEXT NOT NULL,
   sort_order INTEGER NOT NULL DEFAULT 0,
   title_updated_at TEXT,
@@ -297,6 +298,14 @@ AND (
         }
         if (oldVersion < 22) {
           await _createArchonTables(db);
+        }
+        if (oldVersion < 23) {
+          await _addColumnIfMissing(
+            db,
+            table: 'chats',
+            column: 'delivered_user_id',
+            sql: 'ALTER TABLE chats ADD COLUMN delivered_user_id TEXT',
+          );
         }
       },
     );
@@ -707,8 +716,7 @@ CREATE TABLE IF NOT EXISTS skill_host_links (
       for (final row in rows)
         // A desktop's "This Mac/PC" row arrives on phones via .ag import;
         // 127.0.0.1 there is the phone itself.
-        if (isDesktopLocalHostPlatform ||
-            row['id'] != kLocalThisComputerHostId)
+        if (isDesktopLocalHostPlatform || row['id'] != kLocalThisComputerHostId)
           Host.fromMap(row),
     ];
   }
@@ -900,10 +908,16 @@ CREATE TABLE IF NOT EXISTS skill_host_links (
     final db = await database;
     final row = chat.toMap();
     // A full-row replace would otherwise let any caller carrying an older Chat
-    // snapshot rewind the read watermark or wipe the outbound queue.
+    // snapshot rewind the read watermark, or wipe the outbound queue and the
+    // delivery marker — neither of which [Chat] carries.
     final existing = await db.query(
       'chats',
-      columns: ['last_read_at', 'outbound_queue', 'last_auto_number'],
+      columns: [
+        'last_read_at',
+        'outbound_queue',
+        'last_auto_number',
+        'delivered_user_id',
+      ],
       where: 'id = ?',
       whereArgs: [chat.id],
     );
@@ -915,6 +929,7 @@ CREATE TABLE IF NOT EXISTS skill_host_links (
         row['last_read_at'] = current;
       }
       row['outbound_queue'] = existing.first['outbound_queue'];
+      row['delivered_user_id'] = existing.first['delivered_user_id'];
       // Keep the automation badge unless this write explicitly sets one.
       if (row['last_auto_number'] == null) {
         row['last_auto_number'] = existing.first['last_auto_number'];
@@ -959,6 +974,37 @@ CREATE TABLE IF NOT EXISTS skill_host_links (
     } catch (_) {
       return const [];
     }
+  }
+
+  /// Remember the last user message the host accepted for [chatId].
+  ///
+  /// The transcript alone cannot tell a send that never left the phone from a
+  /// turn the user stopped — both end on a user bubble with no reply. Without
+  /// this marker the recovery in [ChatSessionRuntime] re-sent the second kind
+  /// on every reconnect, which looks like an old message being sent again out
+  /// of nowhere.
+  Future<void> setDeliveredUserMessageId(String chatId, String id) async {
+    final db = await database;
+    await db.update(
+      'chats',
+      {'delivered_user_id': id},
+      where: 'id = ?',
+      whereArgs: [chatId],
+    );
+  }
+
+  Future<String?> getDeliveredUserMessageId(String chatId) async {
+    final db = await database;
+    final rows = await db.query(
+      'chats',
+      columns: ['delivered_user_id'],
+      where: 'id = ?',
+      whereArgs: [chatId],
+      limit: 1,
+    );
+    if (rows.isEmpty) return null;
+    final raw = rows.first['delivered_user_id'] as String?;
+    return (raw == null || raw.isEmpty) ? null : raw;
   }
 
   Future<void> deleteChat(String id) async {
@@ -1056,8 +1102,7 @@ CREATE TABLE IF NOT EXISTS skill_host_links (
     var kept = 0;
     var used = 0;
     for (final row in sizes) {
-      final bytes =
-          ((row['n'] as int?) ?? 0) + kTranscriptRowOverheadBytes;
+      final bytes = ((row['n'] as int?) ?? 0) + kTranscriptRowOverheadBytes;
       if (kept > 0 && used + bytes > maxBytes) break;
       kept++;
       used += bytes;
