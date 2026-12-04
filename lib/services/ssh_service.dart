@@ -6,6 +6,7 @@ import 'dart:isolate';
 import 'dart:typed_data';
 
 import 'package:dartssh2/dartssh2.dart';
+import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:flutter/services.dart' show rootBundle;
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -673,6 +674,45 @@ exit 0
       'SSH open failed — too many sessions on this host (or its jump host). '
       'Close unused terminals/agents and retry. ($e)',
     );
+  }
+
+  /// Run [body] against a short-lived SFTP session on the pooled connection.
+  ///
+  /// Every SFTP session is one sshd session channel with an `sftp-server`
+  /// behind it, and it stays open until closed. Browsing a project a few
+  /// times used to leave nine of them on the connection, which is
+  /// `MaxSessions` (10) — after that the host refused every new channel:
+  /// sign-in, terminals, inline images, all "open failed". The session is
+  /// closed here whatever [body] does, and it counts against the host's
+  /// channel gate like an exec would.
+  Future<T> _withSftp<T>(
+    Host host,
+    Future<T> Function(SftpClient sftp) body,
+  ) async {
+    final client = await connect(host);
+    final gate = _pool[host.id]?.gate;
+    Future<T> run() => withSftpSession(client.sftp, body);
+    return gate == null ? run() : gate.run(run);
+  }
+
+  /// Open a session with [open], run [body], and close the session even when
+  /// [body] throws. Kept static so the close-on-every-path contract can be
+  /// tested without an sshd.
+  @visibleForTesting
+  static Future<T> withSftpSession<T>(
+    Future<SftpClient> Function() open,
+    Future<T> Function(SftpClient sftp) body,
+  ) async {
+    final sftp = await open();
+    try {
+      return await body(sftp);
+    } finally {
+      try {
+        await sftp.close();
+      } catch (e) {
+        SafeLog.d('sftp close failed', e);
+      }
+    }
   }
 
   Future<SSHClient> _createClient(
@@ -2997,9 +3037,7 @@ exit 1
       }
     }
     try {
-      final client = await connect(host);
-      final sftp = await client.sftp();
-      final attrs = await sftp.stat(remote);
+      final attrs = await _withSftp(host, (sftp) => sftp.stat(remote));
       return RemoteFileEntry(
         name: name,
         isDirectory: attrs.isDirectory,
@@ -3033,9 +3071,7 @@ exit 1
       return _listLocalEntries(path);
     }
     final normalized = normalizeRemotePath(path);
-    final client = await connect(host);
-    final sftp = await client.sftp();
-    final items = await sftp.listdir(normalized);
+    final items = await _withSftp(host, (sftp) => sftp.listdir(normalized));
     final entries = <RemoteFileEntry>[];
     for (final item in items) {
       final name = item.filename;
@@ -3424,9 +3460,7 @@ exit 1
       await Directory(localFsPath(remote)).create(recursive: true);
       return;
     }
-    final client = await connect(host);
-    final sftp = await client.sftp();
-    await sftp.mkdir(remote);
+    await _withSftp(host, (sftp) => sftp.mkdir(remote));
   }
 
   Future<void> removeRemoteFile(Host host, String remotePath) async {
@@ -3441,9 +3475,7 @@ exit 1
       }
       return;
     }
-    final client = await connect(host);
-    final sftp = await client.sftp();
-    await sftp.remove(remote);
+    await _withSftp(host, (sftp) => sftp.remove(remote));
   }
 
   /// True if [path] is [root] or a child of [root].
