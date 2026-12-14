@@ -681,6 +681,28 @@ class AdsmSession implements AgentSession {
   /// Host-authoritative status when known (`idle` / `running` / …).
   String? get daemonStatus => _daemonStatus;
 
+  /// How long the host says its agent has produced nothing — no text, tool
+  /// or status event — as of the last snapshot, carried forward in local
+  /// time. Null on a daemon too old to say.
+  Duration? get hostIdleFor =>
+      idleForFrom(ageSec: _hostEventAgeSec, at: _hostSnapshotAt);
+
+  /// [ageSec] was true at [at]; the answer is how old it is [now].
+  @visibleForTesting
+  static Duration? idleForFrom({
+    required int? ageSec,
+    required DateTime? at,
+    DateTime? now,
+  }) {
+    if (ageSec == null || at == null) return null;
+    final elapsed = (now ?? DateTime.now()).difference(at);
+    if (elapsed.isNegative) return Duration(seconds: ageSec);
+    return Duration(seconds: ageSec) + elapsed;
+  }
+
+  int? _hostEventAgeSec;
+  DateTime? _hostSnapshotAt;
+
   /// ADSM protocol version from the last successful `ping`.
   String? get protocolVersion => _client.protocolVersion;
 
@@ -729,20 +751,19 @@ class AdsmSession implements AgentSession {
       // scrolling. Watchdogs pass [forceEmit] when they need a sticky clear.
       if (changed || forceEmit) {
         if (!_updates.isClosed) {
-          _updates.add(AcpUpdate.daemonStatus(st));
+          final idleFor = hostIdleFor;
+          _updates.add(AcpUpdate.daemonStatus(st, idleFor: idleFor));
           if (st == 'idle' || st == 'dead' || st == 'error') {
             _updates.add(const AcpUpdate.activity(''));
+          } else if (changed && st == 'waiting_permission') {
+            _updates.add(const AcpUpdate.activity('Waiting for permission'));
           } else if (changed &&
-              (st == 'running' ||
-                  st == 'starting' ||
-                  st == 'waiting_permission')) {
-            _updates.add(
-              AcpUpdate.activity(
-                st == 'waiting_permission'
-                    ? 'Waiting for permission'
-                    : 'Working on host…',
-              ),
-            );
+              (st == 'running' || st == 'starting') &&
+              idleFor == null) {
+            // An activity label counts as fresh host work in the runtime.
+            // When the host says how stale this `running` is, the runtime
+            // decides whether it deserves a label and names it itself.
+            _updates.add(const AcpUpdate.activity('Working on host…'));
           }
         }
       }
@@ -1053,6 +1074,11 @@ class AdsmSession implements AgentSession {
   void _applySnapshot(Map<String, dynamic> snap) {
     sessionId = snap['acpSessionId'] as String? ?? sessionId;
     _daemonStatus = snap['status']?.toString();
+    final age = snap['lastEventAgeSec'];
+    if (age is num) {
+      _hostEventAgeSec = age.toInt();
+      _hostSnapshotAt = DateTime.now();
+    }
     final modeId = snap['mode']?.toString();
     if (modeId != null && modeId.isNotEmpty) {
       mode = AgentSessionMode.fromId(modeId);

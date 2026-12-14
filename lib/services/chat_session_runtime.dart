@@ -97,6 +97,15 @@ class ChatSessionRuntime extends ChangeNotifier {
   @visibleForTesting
   static Duration stableAfter = const Duration(seconds: 60);
 
+  /// A host that says `running` but has produced nothing for this long is
+  /// shown as idle. The flag outlives the work it describes — an agent
+  /// process that died, a turn that ended without the journal saying so —
+  /// and a spinner that never stops is worse than one that is late: it reads
+  /// as "still going", so nobody looks. Fresh output, or a newer snapshot
+  /// with a young age, brings the busy chrome straight back.
+  @visibleForTesting
+  static Duration staleRunningAfter = const Duration(minutes: 10);
+
   /// How long a trailing user bubble stays eligible for automatic redelivery.
   ///
   /// The case it exists for is the app being killed between painting the
@@ -261,6 +270,10 @@ class ChatSessionRuntime extends ChangeNotifier {
   /// nothing about the agent. The host even sends a reason; it was dropped
   /// because the label only renders while streaming.
   bool hostStopped = false;
+
+  /// The host still says `running`, but nothing has come out of the agent
+  /// for [staleRunningAfter]. Shown as idle; see [_showStaleRunningAsIdle].
+  bool hostRunningStale = false;
 
   /// What the host said when it stopped the agent, for the status line.
   String? hostStoppedReason;
@@ -2089,8 +2102,33 @@ class ChatSessionRuntime extends ChangeNotifier {
 
   /// Live journal output means the host is still on a turn — even when we did
   /// not send this prompt from the phone (reconnect mid-run, cold attach).
+  bool _runningLooksStale(Duration? idleFor) =>
+      idleFor != null && idleFor >= staleRunningAfter;
+
+  /// Drop the busy chrome for a `running` the host cannot back with any
+  /// recent event. Not an idle: the queue is left alone and nothing is told
+  /// to the host; only what the user sees changes.
+  Future<void> _showStaleRunningAsIdle(Duration idleFor) async {
+    _clearHostBusyWatchdog();
+    sendingToHost = false;
+    remoteTurnActive = false;
+    promptInFlight = false;
+    activityLabel = null;
+    hostRunningStale = true;
+    SafeLog.d(
+      'host says running but silent for ${idleFor.inMinutes}m — '
+      'showing idle chat=$chatId',
+    );
+    if (hasActiveTools) {
+      await _finalizeStaleTools(reason: 'stale-running');
+    } else {
+      _notifyUi(immediate: true);
+    }
+  }
+
   void _noteHostActivity() {
     _lastHostActivityAt = DateTime.now();
+    hostRunningStale = false;
     if (!promptInFlight) {
       promptInFlight = true;
       remoteTurnActive = true;
@@ -2175,6 +2213,12 @@ class ChatSessionRuntime extends ChangeNotifier {
       if (host == 'running' ||
           host == 'waiting_permission' ||
           host == 'starting') {
+        final idleFor = adsm.hostIdleFor;
+        if (host != 'waiting_permission' && _runningLooksStale(idleFor)) {
+          await _showStaleRunningAsIdle(idleFor!);
+          return;
+        }
+        hostRunningStale = false;
         activityLabel = host == 'waiting_permission'
             ? 'Waiting for permission'
             : (activityLabel?.isNotEmpty == true
@@ -2569,6 +2613,12 @@ class ChatSessionRuntime extends ChangeNotifier {
           _notifyUi(immediate: true);
         } else if (st == 'running' || st == 'starting') {
           if (_suppressHostRunning) break;
+          final idleFor = update.hostIdleFor;
+          if (_runningLooksStale(idleFor)) {
+            unawaited(_showStaleRunningAsIdle(idleFor!));
+            break;
+          }
+          hostRunningStale = false;
           // Host still on a turn — keep busy chrome even when journal events
           // went quiet (HPC polls, long shell). Re-attach after a false idle.
           sendingToHost = false;
