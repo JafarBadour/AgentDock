@@ -1,6 +1,6 @@
 /// ADSM protocol version this app build expects on the host.
 ///
-/// Keep in sync with `host/adsm/protocol.py` `VERSION`. On connect, AgentPlantation
+/// Keep in sync with `host/adsm/protocol.py` `VERSION`. On connect, AgentHorde
 /// upgrades the remote daemon when the host is older than this.
 const String kRequiredAdsmVersion = '0.7.14';
 

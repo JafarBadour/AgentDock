@@ -1,4 +1,4 @@
-import 'package:agentplantation/services/archon_skill_deploy.dart';
+import 'package:agenthorde/services/archon_skill_deploy.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 /// Archon's skill is installed and kept current by the app. Skill discovery

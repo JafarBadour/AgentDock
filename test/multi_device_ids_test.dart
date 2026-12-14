@@ -1,5 +1,5 @@
-import 'package:agentplantation/data/models/chat_message.dart';
-import 'package:agentplantation/services/adsm_client.dart';
+import 'package:agenthorde/data/models/chat_message.dart';
+import 'package:agenthorde/services/adsm_client.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {

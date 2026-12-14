@@ -1,6 +1,6 @@
-import 'package:agentplantation/services/adsm_client.dart';
-import 'package:agentplantation/services/cursor_acp_service.dart';
-import 'package:agentplantation/data/models/tool_call_state.dart';
+import 'package:agenthorde/services/adsm_client.dart';
+import 'package:agenthorde/services/cursor_acp_service.dart';
+import 'package:agenthorde/data/models/tool_call_state.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {

@@ -2,11 +2,11 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
-import 'package:agentplantation/data/models/host.dart';
-import 'package:agentplantation/features/agents/chat_image.dart';
-import 'package:agentplantation/features/agents/chat_markdown.dart';
-import 'package:agentplantation/services/remote_image_cache.dart';
-import 'package:agentplantation/services/ssh_service.dart';
+import 'package:agenthorde/data/models/host.dart';
+import 'package:agenthorde/features/agents/chat_image.dart';
+import 'package:agenthorde/features/agents/chat_markdown.dart';
+import 'package:agenthorde/services/remote_image_cache.dart';
+import 'package:agenthorde/services/ssh_service.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 

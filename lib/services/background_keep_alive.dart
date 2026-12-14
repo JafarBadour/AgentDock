@@ -102,7 +102,7 @@ class BackgroundKeepAlive {
         channelId: 'agent_dock_bridge',
         channelName: 'Background agent bridge',
         channelDescription:
-            'Keeps AgentPlantation running so agents stay connected when you leave the app.',
+            'Keeps AgentHorde running so agents stay connected when you leave the app.',
         onlyAlertOnce: true,
       ),
       iosNotificationOptions: const IOSNotificationOptions(
@@ -193,24 +193,24 @@ class BackgroundKeepAlive {
   (String, String) _copyFor(int sessionCount) {
     if (_vpnLabel != null) {
       return (
-        'AgentPlantation · VPN proxy',
+        'AgentHorde · VPN proxy',
         _vpnLabel!,
       );
     }
     if (sessionCount <= 0) {
       return (
-        'AgentPlantation is running',
+        'AgentHorde is running',
         'Background mode on — agents reconnect instantly',
       );
     }
     if (sessionCount == 1) {
       return (
-        'AgentPlantation · 1 agent live',
+        'AgentHorde · 1 agent live',
         'Connected in the background',
       );
     }
     return (
-      'AgentPlantation · $sessionCount agents live',
+      'AgentHorde · $sessionCount agents live',
       'Connected in the background',
     );
   }

@@ -2,11 +2,11 @@
 // the whole ChatScreen for a spinner whenever that provider is loading. So
 // anything that makes it recompute tears the chat down and rebuilds it — the
 // visible symptom is the Archon screen flickering while agents stream.
-import 'package:agentplantation/app/providers.dart';
-import 'package:agentplantation/data/local/app_database.dart';
-import 'package:agentplantation/data/models/host.dart';
-import 'package:agentplantation/features/archon/archon_screen.dart';
-import 'package:agentplantation/services/archon_service.dart';
+import 'package:agenthorde/app/providers.dart';
+import 'package:agenthorde/data/local/app_database.dart';
+import 'package:agenthorde/data/models/host.dart';
+import 'package:agenthorde/features/archon/archon_screen.dart';
+import 'package:agenthorde/services/archon_service.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';

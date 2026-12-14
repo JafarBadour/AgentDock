@@ -1,5 +1,5 @@
-import 'package:agentplantation/data/models/remote_path.dart';
-import 'package:agentplantation/services/local_host_bootstrap.dart';
+import 'package:agenthorde/data/models/remote_path.dart';
+import 'package:agenthorde/services/local_host_bootstrap.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
