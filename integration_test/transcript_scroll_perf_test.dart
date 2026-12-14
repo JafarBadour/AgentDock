@@ -1,14 +1,14 @@
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:agentplantation/app/app_theme.dart';
-import 'package:agentplantation/data/local/app_database.dart';
-import 'package:agentplantation/data/models/chat_message.dart';
-import 'package:agentplantation/data/models/tool_call_state.dart';
-import 'package:agentplantation/features/agents/transcript_blocks.dart';
-import 'package:agentplantation/features/agents/transcript_snapshot.dart';
-import 'package:agentplantation/features/agents/transcript_view.dart';
-import 'package:agentplantation/services/chat_session_runtime.dart';
+import 'package:agenthorde/app/app_theme.dart';
+import 'package:agenthorde/data/local/app_database.dart';
+import 'package:agenthorde/data/models/chat_message.dart';
+import 'package:agenthorde/data/models/tool_call_state.dart';
+import 'package:agenthorde/features/agents/transcript_blocks.dart';
+import 'package:agenthorde/features/agents/transcript_snapshot.dart';
+import 'package:agenthorde/features/agents/transcript_view.dart';
+import 'package:agenthorde/services/chat_session_runtime.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';

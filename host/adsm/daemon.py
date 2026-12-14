@@ -611,7 +611,7 @@ class Daemon:
                 "ok": False,
                 "error": "no_app",
                 "message": (
-                    "No AgentPlantation app is connected, so I cannot reach other "
+                    "No AgentHorde app is connected, so I cannot reach other "
                     "hosts right now."
                 ),
             }

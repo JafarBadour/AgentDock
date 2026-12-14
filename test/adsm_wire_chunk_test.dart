@@ -1,4 +1,4 @@
-import 'package:agentplantation/services/adsm_version.dart';
+import 'package:agenthorde/services/adsm_version.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {

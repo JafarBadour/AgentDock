@@ -1,4 +1,4 @@
-import 'package:agentplantation/features/settings/licenses_tile.dart';
+import 'package:agenthorde/features/settings/licenses_tile.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';

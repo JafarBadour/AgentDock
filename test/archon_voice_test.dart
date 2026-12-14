@@ -2,8 +2,8 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
-import 'package:agentplantation/services/archon_voice.dart';
-import 'package:agentplantation/services/deepgram_service.dart';
+import 'package:agenthorde/services/archon_voice.dart';
+import 'package:agenthorde/services/deepgram_service.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';

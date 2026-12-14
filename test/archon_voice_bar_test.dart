@@ -2,10 +2,10 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
-import 'package:agentplantation/app/app_theme.dart';
-import 'package:agentplantation/features/archon/archon_voice_bar.dart';
-import 'package:agentplantation/services/archon_voice.dart';
-import 'package:agentplantation/services/deepgram_service.dart';
+import 'package:agenthorde/app/app_theme.dart';
+import 'package:agenthorde/features/archon/archon_voice_bar.dart';
+import 'package:agenthorde/services/archon_voice.dart';
+import 'package:agenthorde/services/deepgram_service.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';

@@ -331,7 +331,7 @@ class SecureStore {
   Future<void>? _legacyMigration;
 
   /// Windows keys Application Support by the exe's ProductName, so renaming
-  /// `agent_dock` to AgentPlantation moved it to a new, empty folder and the
+  /// `agent_dock` to AgentHorde moved it to a new, empty folder and the
   /// app lost its SSH key and host passwords. Copy them across once; files
   /// already in the new folder win.
   @visibleForTesting

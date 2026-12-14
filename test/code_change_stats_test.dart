@@ -1,7 +1,7 @@
 import 'dart:convert';
 
-import 'package:agentplantation/data/models/code_change_stats.dart';
-import 'package:agentplantation/data/models/tool_call_state.dart';
+import 'package:agenthorde/data/models/code_change_stats.dart';
+import 'package:agenthorde/data/models/tool_call_state.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
