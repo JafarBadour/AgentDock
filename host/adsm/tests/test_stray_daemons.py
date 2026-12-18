@@ -134,7 +134,19 @@ class AdoptedClockTest(unittest.TestCase):
 class SweepGuardTest(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
         self.d = daemon.Daemon.__new__(daemon.Daemon)
-        self.d._last_stray_sweep = 0.0
+        # "Long enough ago to be due", not literally 0.0.
+        #
+        # Daemon.__init__ uses 0.0 as its never-swept sentinel against
+        # `time.monotonic()`, which is time since boot — so on a machine
+        # booted less than _STRAY_SWEEP_EVERY ago the throttle reads the
+        # sentinel as "swept moments ago" and skips. Copying that sentinel
+        # here made this test pass on a laptop with days of uptime and fail
+        # on a freshly booted CI runner, where monotonic() was about 40.
+        # (The daemon's own start-up sweep passes force=True, so the quirk
+        # only delays the first connect-triggered sweep on a just-booted
+        # host; the sentinel still wants to be -inf. Separate fix —
+        # daemon.py is behaviour, and behaviour means a VERSION bump.)
+        self.d._last_stray_sweep = time.monotonic() - 3600.0
         paths.ensure_layout()
 
     async def test_a_daemon_that_lost_the_pid_file_does_not_sweep(self) -> None:
