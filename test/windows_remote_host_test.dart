@@ -1,6 +1,6 @@
-import 'package:agentplantation/services/local_host_bootstrap.dart';
-import 'package:agentplantation/services/ssh_service.dart';
-import 'package:agentplantation/services/windows_local_agent.dart';
+import 'package:agenthorde/services/local_host_bootstrap.dart';
+import 'package:agenthorde/services/ssh_service.dart';
+import 'package:agenthorde/services/windows_local_agent.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 /// A Windows PC reached over SSH (Git Bash as the sshd shell), the way

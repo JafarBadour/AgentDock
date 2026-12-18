@@ -1,6 +1,6 @@
 import 'dart:io';
 
-import 'package:agentplantation/services/agent_recovery.dart';
+import 'package:agenthorde/services/agent_recovery.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 /// Every `RuntimeError("…")` the daemon can hand back to the app.

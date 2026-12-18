@@ -1,5 +1,5 @@
-import 'package:agentplantation/app/app_theme.dart';
-import 'package:agentplantation/features/agents/agent_activity_strip.dart';
+import 'package:agenthorde/app/app_theme.dart';
+import 'package:agenthorde/features/agents/agent_activity_strip.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 

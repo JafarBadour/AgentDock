@@ -20,11 +20,11 @@ class OpenSourceLicensesTile extends StatelessWidget {
       child: ListTile(
         leading: const Icon(Icons.gavel_outlined),
         title: const Text('Open-source licenses'),
-        subtitle: const Text('Notices for the packages AgentPlantation uses'),
+        subtitle: const Text('Notices for the packages AgentHorde uses'),
         trailing: const Icon(Icons.chevron_right),
         onTap: () => showLicensePage(
           context: context,
-          applicationName: 'AgentPlantation',
+          applicationName: 'AgentHorde',
           applicationLegalese: kAppLegalese,
         ),
       ),
