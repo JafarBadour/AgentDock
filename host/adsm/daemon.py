@@ -648,7 +648,10 @@ class Daemon:
                 }
             )
         return {
-            "build": protocol.VERSION,
+            # The content digest the app installed, not VERSION: the status
+            # sheet compares it to the app's own, and VERSION no longer moves
+            # for every deploy.
+            "build": self._build,
             "uptimeSec": int(time.monotonic() - self._started_at),
             "chats": chats,
         }

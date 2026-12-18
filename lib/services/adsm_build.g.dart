@@ -12,7 +12,7 @@
 /// daemon reports it back as `build`, and `ensureAdsm` uploads whenever the two
 /// differ. Unlike `VERSION`, it cannot be right by accident.
 const String kAdsmPayloadDigest =
-    'caeaf06413c93f1eb3c6e46f9401030dff3b9436e950b41a30221053742feb7f';
+    '762aff0f73c819e8530ab3a3640e54b8d06ad7eb979c897a08f8fe23195f4992';
 
 /// [kAdsmPayloadDigest] trimmed to what a status row can show.
-const String kAdsmPayloadDigestShort = 'caeaf06413c9';
+const String kAdsmPayloadDigestShort = '762aff0f73c8';
