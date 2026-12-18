@@ -27,16 +27,16 @@ void main() {
 
     final reopened = await AppDatabase(overridePath: path).database;
     final version = await reopened.rawQuery('PRAGMA user_version');
-    expect(version.single.values.single, 23);
+    expect(version.single.values.single, 24);
 
     final cols = await reopened.rawQuery('PRAGMA table_info(mcp_host_links)');
     expect(cols.where((c) => c['name'] == 'targets_json'), hasLength(1));
 
-    // The <23 step adds this column; replaying it over a schema that already
+    // The <24 step adds this column; replaying it over a schema that already
     // has it must not throw "duplicate column name".
     final chatCols = await reopened.rawQuery('PRAGMA table_info(chats)');
     expect(
-      chatCols.where((c) => c['name'] == 'delivered_user_id'),
+      chatCols.where((c) => c['name'] == 'delivered_user_ids'),
       hasLength(1),
     );
 

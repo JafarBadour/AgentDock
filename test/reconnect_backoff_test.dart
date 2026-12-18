@@ -14,6 +14,7 @@ import 'package:agenthorde/data/models/chat.dart';
 import 'package:agenthorde/data/models/host.dart';
 import 'package:agenthorde/data/models/prompt_image.dart';
 import 'package:agenthorde/data/models/repo.dart';
+import 'package:agenthorde/data/models/tool_call_state.dart';
 import 'package:agenthorde/services/agent_session.dart';
 import 'package:agenthorde/services/chat_session_runtime.dart';
 import 'package:agenthorde/services/cursor_acp_service.dart';
@@ -22,6 +23,8 @@ import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
 class _Session implements AgentSession {
   final _updates = StreamController<AcpUpdate>.broadcast();
+
+  void emitError(Object e) => _updates.addError(e);
 
   @override
   Stream<AcpUpdate> get updates => _updates.stream;
@@ -166,6 +169,89 @@ void main() {
 
     expect(rt.reconnectAttempts, 3);
     await rt.disposeRuntime();
+  });
+
+  group('giving up on the bridge', () {
+    // Backgrounding hands the turn to the durable host and keeps the working
+    // chrome up deliberately. Nothing cleared it once reconnect stopped
+    // trying, so chats sat on "Working…" with the host long since idle.
+    test('stops the chat claiming a turn is still running', () async {
+      final session = _Session();
+      final rt = ChatSessionRuntime(
+        chatId: 'chat',
+        session: session,
+        db: await _db(),
+      );
+      rt.startListening();
+      rt
+        ..sessionFactory = (() async => _Session())
+        // Already at the ceiling, so this drop is the one it gives up on.
+        ..reconnectAttempts = ChatSessionRuntime.maxReconnectAttempts
+        ..remoteTurnActive = true
+        ..activityLabel = 'Working on host…';
+
+      session.emitError(StateError('ADSM channel closed'));
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+
+      expect(rt.isWorking, isFalse);
+      expect(rt.activityLabel, isNull);
+      expect(rt.lastError, contains('Could not reconnect'));
+
+      await rt.disposeRuntime();
+    });
+
+    test('and finishes a tool row the host never closed', () async {
+      // A chat that was "Exploring 1 file…" when the bridge died has its
+      // busy chrome held by the tool row, not the prompt flags.
+      final session = _Session();
+      final rt = ChatSessionRuntime(
+        chatId: 'chat',
+        session: session,
+        db: await _db(),
+      );
+      rt.startListening();
+      rt
+        ..sessionFactory = (() async => _Session())
+        ..reconnectAttempts = ChatSessionRuntime.maxReconnectAttempts;
+      session._updates.add(
+        AcpUpdate.toolCall(
+          const ToolCallState(toolCallId: 't-1', title: 'Polling…'),
+        ),
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 500));
+      expect(rt.hasActiveTools, isTrue);
+
+      session.emitError(StateError('ADSM channel closed'));
+      await Future<void>.delayed(const Duration(milliseconds: 200));
+
+      expect(rt.isWorking, isFalse);
+      expect(rt.hasActiveTools, isFalse);
+      final tool = rt.entries.singleWhere((e) => e.tool != null).tool!;
+      expect(tool.status, 'completed');
+      await rt.disposeRuntime();
+    });
+
+    test('and the same when the host is switched off', () async {
+      final rt = ChatSessionRuntime(
+        chatId: 'chat',
+        session: _Session(),
+        db: await _db(),
+        shouldAutoReconnect: () => false,
+      );
+      rt
+        ..sessionFactory = (() async => _Session())
+        ..remoteTurnActive = true
+        ..activityLabel = 'Working on host…'
+        ..closed = true;
+
+      rt.resume();
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+
+      expect(rt.isWorking, isFalse);
+      expect(rt.activityLabel, isNull);
+
+      await rt.disposeRuntime();
+    });
   });
 
   test('ten failed attempts is a ceiling, not an infinite loop', () {

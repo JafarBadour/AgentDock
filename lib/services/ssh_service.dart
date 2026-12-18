@@ -168,9 +168,21 @@ bool isAgentAuthFailureText(String text) {
 /// ACP session id is gone (common after Stop/cancel on Claude).
 bool isAcpSessionGoneText(String text) {
   final t = text.toLowerCase();
-  return t.contains('session not found') ||
-      t.contains('unknown session') ||
-      (t.contains('-32603') && t.contains('session'));
+  if (t.contains('session not found') || t.contains('unknown session')) {
+    return true;
+  }
+  // The Claude adapter reports a resume id it no longer holds as a missing
+  // *resource*, naming the session only in the payload:
+  // {'code': -32002, 'message': 'Resource not found', 'data': {'sessionId': …}}
+  // Matching on the word "session" alone was never going to catch that, so the
+  // chat kept the dead id, accepted messages and answered none of them.
+  final namesSessionId =
+      t.contains('sessionid') || t.contains('session_id');
+  if (namesSessionId &&
+      (t.contains('-32002') || t.contains('resource not found'))) {
+    return true;
+  }
+  return t.contains('-32603') && t.contains('session');
 }
 
 /// Caps concurrent exec channels on one connection.

@@ -59,7 +59,7 @@ class AppDatabase {
         );
     return openDatabase(
       path,
-      version: 23,
+      version: 24,
       // Tests open ':memory:' per AppDatabase and expect their own database.
       // Shared, they could only pass while upserting a chat wiped its
       // messages — see [_upsertInPlace].
@@ -107,7 +107,7 @@ CREATE TABLE chats (
   files_changed INTEGER NOT NULL DEFAULT 0,
   code_delta_day TEXT,
   outbound_queue TEXT,
-  delivered_user_id TEXT,
+  delivered_user_ids TEXT,
   status TEXT NOT NULL,
   sort_order INTEGER NOT NULL DEFAULT 0,
   title_updated_at TEXT,
@@ -303,12 +303,16 @@ AND (
         if (oldVersion < 22) {
           await _createArchonTables(db);
         }
-        if (oldVersion < 23) {
+        if (oldVersion < 24) {
+          // v23 shipped this as a single `delivered_user_id`, which only ever
+          // remembered the last accepted prompt. A chat can have more than one
+          // in flight, so it is a list now; the old column is left where it is
+          // and read by nothing.
           await _addColumnIfMissing(
             db,
             table: 'chats',
-            column: 'delivered_user_id',
-            sql: 'ALTER TABLE chats ADD COLUMN delivered_user_id TEXT',
+            column: 'delivered_user_ids',
+            sql: 'ALTER TABLE chats ADD COLUMN delivered_user_ids TEXT',
           );
         }
       },
@@ -943,8 +947,8 @@ CREATE TABLE IF NOT EXISTS skill_host_links (
       columns: [
         'last_read_at',
         'outbound_queue',
+        'delivered_user_ids',
         'last_auto_number',
-        'delivered_user_id',
       ],
       where: 'id = ?',
       whereArgs: [chat.id],
@@ -957,7 +961,7 @@ CREATE TABLE IF NOT EXISTS skill_host_links (
         row['last_read_at'] = current;
       }
       row['outbound_queue'] = existing.first['outbound_queue'];
-      row['delivered_user_id'] = existing.first['delivered_user_id'];
+      row['delivered_user_ids'] = existing.first['delivered_user_ids'];
       // Keep the automation badge unless this write explicitly sets one.
       if (row['last_auto_number'] == null) {
         row['last_auto_number'] = existing.first['last_auto_number'];
@@ -1004,35 +1008,56 @@ CREATE TABLE IF NOT EXISTS skill_host_links (
     }
   }
 
-  /// Remember the last user message the host accepted for [chatId].
+  /// Ids of user messages this device has handed to the host for [chatId].
   ///
   /// The transcript alone cannot tell a send that never left the phone from a
   /// turn the user stopped — both end on a user bubble with no reply. Without
-  /// this marker the recovery in [ChatSessionRuntime] re-sent the second kind
+  /// this record the recovery in [ChatSessionRuntime] re-sent the second kind
   /// on every reconnect, which looks like an old message being sent again out
   /// of nowhere.
-  Future<void> setDeliveredUserMessageId(String chatId, String id) async {
+  ///
+  /// Durable on purpose: an in-memory record is empty on every launch, which is
+  /// exactly when the recovery runs. Newest last; the caller bounds the list.
+  Future<void> setDeliveredUserIds(String chatId, List<String> ids) async {
     final db = await database;
     await db.update(
       'chats',
-      {'delivered_user_id': id},
+      {'delivered_user_ids': ids.isEmpty ? null : jsonEncode(ids)},
       where: 'id = ?',
       whereArgs: [chatId],
     );
   }
 
-  Future<String?> getDeliveredUserMessageId(String chatId) async {
+  /// Add one id to [setDeliveredUserIds]'s list, for a delivery made outside a
+  /// [ChatSessionRuntime] — an Archon relay has no in-memory list to mirror.
+  Future<void> appendDeliveredUserId(String chatId, String id) async {
+    if (id.isEmpty) return;
+    final ids = List<String>.from(await getDeliveredUserIds(chatId));
+    if (ids.contains(id)) return;
+    ids.add(id);
+    if (ids.length > 200) ids.removeRange(0, ids.length - 200);
+    await setDeliveredUserIds(chatId, ids);
+  }
+
+  Future<List<String>> getDeliveredUserIds(String chatId) async {
     final db = await database;
     final rows = await db.query(
       'chats',
-      columns: ['delivered_user_id'],
+      columns: ['delivered_user_ids'],
       where: 'id = ?',
       whereArgs: [chatId],
       limit: 1,
     );
-    if (rows.isEmpty) return null;
-    final raw = rows.first['delivered_user_id'] as String?;
-    return (raw == null || raw.isEmpty) ? null : raw;
+    if (rows.isEmpty) return const [];
+    final raw = rows.first['delivered_user_ids'] as String?;
+    if (raw == null || raw.isEmpty) return const [];
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is! List) return const [];
+      return decoded.whereType<String>().toList();
+    } catch (_) {
+      return const [];
+    }
   }
 
   Future<void> deleteChat(String id) async {

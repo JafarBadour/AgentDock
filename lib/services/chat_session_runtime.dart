@@ -383,23 +383,55 @@ class ChatSessionRuntime extends ChangeNotifier {
 
   /// Message ids the host has confirmed, newest last, so
   /// [recoverTrailingUserPromptIfStuck] does not keep offering a message that
-  /// was delivered. The host refuses a repeat anyway; this spares the round
-  /// trip and the "Retrying…" banner on every reconnect.
+  /// was delivered.
+  ///
+  /// Kept on disk, not just in memory. The host refuses a repeat, but only
+  /// after the app has sent it — so the message still shows as going out
+  /// again, the chat still locks on "Agent is busy", and the device still
+  /// spends a round trip to be told what it already knew. A relaunch is
+  /// exactly when this list matters, which is exactly when an in-memory one
+  /// is empty.
   final List<String> _deliveredUserIds = [];
 
-  /// The newest of those, mirrored to disk — see
-  /// [AppDatabase.setDeliveredUserMessageId]. In memory alone the list dies
-  /// with the runtime, so the first connect after the app was killed still
-  /// sent the message and only the host's refusal kept it from being answered
-  /// twice. The send itself is what we are trying to stop.
-  String? _deliveredUserId;
-
   void _rememberDelivered(String messageId) {
+    if (messageId.isEmpty) return;
     if (_deliveredUserIds.contains(messageId)) return;
     _deliveredUserIds.add(messageId);
     if (_deliveredUserIds.length > 200) _deliveredUserIds.removeAt(0);
-    unawaited(_persistDelivered(messageId));
+    unawaited(_persistDeliveredUserIds());
   }
+
+  Future<void> _persistDeliveredUserIds() async {
+    try {
+      await _db.setDeliveredUserIds(
+        chatId,
+        List<String>.unmodifiable(_deliveredUserIds),
+      );
+    } catch (e) {
+      SafeLog.d('persist delivered ids failed', e);
+    }
+  }
+
+  /// Read back what this device already handed to the host.
+  Future<void> restoreDeliveredUserIds() async {
+    try {
+      final stored = await _db.getDeliveredUserIds(chatId);
+      for (final id in stored) {
+        if (!_deliveredUserIds.contains(id)) _deliveredUserIds.add(id);
+      }
+    } catch (e) {
+      SafeLog.d('restore delivered ids failed', e);
+    }
+  }
+
+  /// Queued ids that must be sent with `force`, because the session that was
+  /// credited with running them is gone.
+  final Set<String> _forceOnRedelivery = {};
+
+  /// Prompt epoch whose send was refused as a repeat, so [_sendPrompt] can
+  /// tell "the host took it" from "the host had already run it" when it
+  /// resumes after the await.
+  int? _duplicateRefusedEpoch;
 
   /// True while a silent reconnect is pending or running.
   bool reconnecting = false;
@@ -830,6 +862,7 @@ class ChatSessionRuntime extends ChangeNotifier {
   /// Pull the recent on-disk tail (and queue) into memory after remote sync.
   Future<void> syncTranscriptFromDb() async {
     await restoreOutboundQueue();
+    await restoreDeliveredUserIds();
     final page = await _db.listRecentMessagesByBytes(
       chatId,
       maxBytes: displayBudgetBytes,
@@ -930,13 +963,19 @@ class ChatSessionRuntime extends ChangeNotifier {
   /// Remove everything in [hostIds] from the queue; returns how many went.
   Future<int> _dropLanded(Set<String> hostIds) async {
     if (hostIds.isEmpty) return 0;
-    final landed = outboundQueue.where((m) => hostIds.contains(m.id)).toList();
+    // "The host has it" means it landed in the host transcript, which is
+    // written before the prompt is forwarded. A message queued for forced
+    // redelivery is there precisely because it landed and was never run, so
+    // the transcript is no evidence for it.
+    bool landedFor(ChatMessage m) =>
+        hostIds.contains(m.id) && !_forceOnRedelivery.contains(m.id);
+    final landed = outboundQueue.where(landedFor).toList();
     if (landed.isEmpty) return 0;
     SafeLog.d(
       'dropping ${landed.length} queued message(s) the host already has '
       'for $chatId',
     );
-    outboundQueue.removeWhere((m) => hostIds.contains(m.id));
+    outboundQueue.removeWhere(landedFor);
     if (outboundQueue.isEmpty) {
       _needsRedelivery = false;
       deliveryError = null;
@@ -989,6 +1028,9 @@ class ChatSessionRuntime extends ChangeNotifier {
         next.content,
         userMessageId: next.id,
         userCreatedAt: next.createdAt,
+        // Not consumed here: a send that fails in transit keeps its claim,
+        // so the retry is still forced and reconcile still spares it.
+        force: _forceOnRedelivery.contains(next.id),
       );
     }());
   }
@@ -1158,30 +1200,12 @@ class ChatSessionRuntime extends ChangeNotifier {
       outboundQueue.isNotEmpty ||
       _session.isPromptActive;
 
-  /// The last user message the host accepted. Read from disk rather than
-  /// cached: Archon can relay a prompt into this chat from outside the
-  /// runtime, and that write must not be missed.
-  Future<String?> _lastDeliveredUserId() async {
-    try {
-      final stored = await _db.getDeliveredUserMessageId(chatId);
-      if (stored != null) _deliveredUserId = stored;
-    } catch (e) {
-      SafeLog.d('read delivered marker failed', e);
-    }
-    return _deliveredUserId;
-  }
-
-  /// Write the newest confirmed id to disk, so the trailing-bubble recovery
-  /// never offers it again — including after the app is killed and reopened.
-  /// Reached through [_rememberDelivered]; do not call it directly.
-  Future<void> _persistDelivered(String messageId) async {
-    if (_deliveredUserId == messageId) return;
-    _deliveredUserId = messageId;
-    try {
-      await _db.setDeliveredUserMessageId(chatId, messageId);
-    } catch (e) {
-      SafeLog.d('persist delivered marker failed', e);
-    }
+  /// Whether the host has already taken [messageId], re-reading the stored ids
+  /// first: Archon can relay a prompt into this chat from outside the runtime,
+  /// and that write must not be missed.
+  Future<bool> _hostAlreadyHas(String messageId) async {
+    await restoreDeliveredUserIds();
+    return _deliveredUserIds.contains(messageId);
   }
 
   /// If the transcript ends on a user bubble, the host is idle, and nothing is
@@ -1227,7 +1251,7 @@ class ChatSessionRuntime extends ChangeNotifier {
       );
       return;
     }
-    if (await _lastDeliveredUserId() == target.id) {
+    if (await _hostAlreadyHas(target.id)) {
       SafeLog.d(
         'trailing user message ${target.id} already reached the host '
         '— not resending, chat=$chatId',
@@ -1293,11 +1317,43 @@ class ChatSessionRuntime extends ChangeNotifier {
     remoteTurnActive = false;
     sendingToHost = false;
     activityLabel = null;
+    await _reclaimTurnLostWithSession();
     notifyListeners();
     if (!_suspended && sessionFactory != null && !closed) {
       closed = true;
       _scheduleReconnect(immediate: true);
     }
+  }
+
+  /// Hand back whatever this turn was asked, after the session running it
+  /// turned out not to exist.
+  ///
+  /// The host records a prompt id as run before it forwards the prompt, so a
+  /// message lost this way is marked delivered on both sides while no agent
+  /// ever saw it. Left alone the chat swallows it: sent, never answered, and
+  /// never offered again. It goes back on the queue to be re-sent with
+  /// `force`, which is honest — the session credited with running it is gone.
+  Future<void> _reclaimTurnLostWithSession() async {
+    final lost = <ChatMessage>[];
+    for (var i = entries.length - 1; i >= 0; i--) {
+      final m = entries[i].message;
+      if (m == null) continue;
+      if (m.role == MessageRole.assistant && m.content.trim().isNotEmpty) break;
+      if (m.role == MessageRole.user) lost.add(m);
+    }
+    if (lost.isEmpty) return;
+    var forgot = false;
+    for (final m in lost) {
+      if (_deliveredUserIds.remove(m.id)) forgot = true;
+      _forceOnRedelivery.add(m.id);
+    }
+    if (forgot) await _persistDeliveredUserIds();
+    // Each requeue goes to the head, so walking newest-first leaves them in
+    // the queue in the order they were written.
+    for (final m in lost) {
+      await _requeueUndeliveredUser(m.id);
+    }
+    _needsRedelivery = true;
   }
 
   /// The app is going into the background — stop fighting for a socket the OS
@@ -1385,6 +1441,26 @@ class ChatSessionRuntime extends ChangeNotifier {
     return Duration(milliseconds: seconds * 1000 + jitterMs);
   }
 
+  /// Stop claiming a turn is running when there is no bridge left to hear it
+  /// finish.
+  ///
+  /// Backgrounding hands the turn to the durable host and keeps the working
+  /// chrome up on purpose, which is right while a reconnect is still coming.
+  /// Once reconnect gives up — attempts exhausted, a fatal SSH failure, or the
+  /// host switched off — nothing will ever clear that chrome, and the chat
+  /// sits on "Working" for as long as the app stays open.
+  void _dropBusyChromeWithoutBridge() {
+    if (!isWorking && activityLabel == null) return;
+    remoteTurnActive = false;
+    promptInFlight = false;
+    sendingToHost = false;
+    activityLabel = null;
+    _clearHostBusyWatchdog();
+    if (hasActiveTools) {
+      unawaited(_finalizeStaleTools(reason: 'reconnect-gave-up'));
+    }
+  }
+
   void _scheduleReconnect({bool immediate = false}) {
     if (_disposed || _suspended) return;
     // The bridge is down, so it never earned its reset.
@@ -1392,6 +1468,8 @@ class ChatSessionRuntime extends ChangeNotifier {
     _stabilityTimer = null;
     if (!(shouldAutoReconnect?.call() ?? true)) {
       reconnecting = false;
+      _dropBusyChromeWithoutBridge();
+      notifyListeners();
       return;
     }
     final factory = sessionFactory;
@@ -1400,6 +1478,7 @@ class ChatSessionRuntime extends ChangeNotifier {
 
     if (reconnectAttempts >= maxReconnectAttempts) {
       reconnecting = false;
+      _dropBusyChromeWithoutBridge();
       lastError =
           'Could not reconnect after $maxReconnectAttempts attempts. '
           'Tap Reconnect to try again — your chat history is kept.';
@@ -1429,6 +1508,7 @@ class ChatSessionRuntime extends ChangeNotifier {
       if (_disposed || _suspended) return;
       if (!(shouldAutoReconnect?.call() ?? true)) {
         reconnecting = false;
+        _dropBusyChromeWithoutBridge();
         _notifyUi(immediate: true);
         return;
       }
@@ -1440,6 +1520,7 @@ class ChatSessionRuntime extends ChangeNotifier {
         SafeLog.d('reconnect attempt $reconnectAttempts failed', e);
         if (classifySshFailure(e).isFatal) {
           reconnecting = false;
+          _dropBusyChromeWithoutBridge();
           if (e is MissingToolException) {
             lastError =
                 'Cannot reconnect: ${e.tool} is not installed on the remote.\n\n'
@@ -1904,6 +1985,8 @@ class ChatSessionRuntime extends ChangeNotifier {
     }
     final epoch = _promptEpoch;
     remoteTurnActive = false;
+    // Only a refusal for *this* send may suppress the busy chrome below.
+    _duplicateRefusedEpoch = null;
     _clearHostBusyWatchdog();
     _ignoreHostRunningUntil = null;
     promptInFlight = true;
@@ -1965,7 +2048,25 @@ class ChatSessionRuntime extends ChangeNotifier {
       }
       if (lastError != null) throw lastError;
 
+      // Refused as a repeat while we were awaiting the send. Its handler has
+      // already settled the chrome — saying Thinking here is what left every
+      // reconnected chat working for an answer that was never coming.
+      if (_duplicateRefusedEpoch == epoch) {
+        _duplicateRefusedEpoch = null;
+        sendingToHost = false;
+        deliveryError = null;
+        _needsRedelivery = false;
+        return;
+      }
+
       // Delivered — leave Thinking until turn_complete / idle clears busy.
+      // Record it here too, not only on the host's ack: transports that never
+      // send `promptAccepted` would otherwise leave no trace that this device
+      // handed the message over, and recovery would offer it again next launch.
+      if (userMessageId != null) {
+        _rememberDelivered(userMessageId);
+        _forceOnRedelivery.remove(userMessageId);
+      }
       sendingToHost = false;
       deliveryError = null;
       _needsRedelivery = false;
@@ -2040,7 +2141,7 @@ class ChatSessionRuntime extends ChangeNotifier {
         if (transportFailed) {
           promptInFlight = false;
           remoteTurnActive = false;
-          _clearHostBusyWatchdog();
+          _settleBusyWatchdog();
           _needsRedelivery = true;
           if (userMessageId != null) {
             await _requeueUndeliveredUser(userMessageId);
@@ -2057,11 +2158,14 @@ class ChatSessionRuntime extends ChangeNotifier {
         } else if (!_session.isPromptActive && !remoteTurnActive) {
           // Legacy turn finished inline, or nothing started.
           promptInFlight = false;
-          _clearHostBusyWatchdog();
+          _settleBusyWatchdog();
           notifyListeners();
           if (!closed) _drainOutboundQueue();
         } else {
-          // Delivered; turn still running on host — keep busy chrome.
+          // Delivered; turn still running on host — keep busy chrome, and
+          // keep something watching it. Busy with no watchdog armed is how a
+          // chat gets stuck on Working with nothing left to notice.
+          _armHostBusyWatchdog();
           notifyListeners();
         }
       }
@@ -2462,6 +2566,25 @@ class ChatSessionRuntime extends ChangeNotifier {
     if (!closed && !promptInFlight) _drainOutboundQueue();
   }
 
+  /// Stand the watchdog down only if the chat has actually stopped looking
+  /// busy.
+  ///
+  /// Several turn-ending paths clear the prompt flags and cancel the watchdog
+  /// in one breath, but a tool row the host never closed keeps [isWorking]
+  /// true — and then nothing is left to notice. That is how a chat ends up
+  /// saying "Agent is busy" with an idle host behind it.
+  void _settleBusyWatchdog() {
+    if (isWorking) {
+      _armHostBusyWatchdog();
+    } else {
+      _clearHostBusyWatchdog();
+    }
+  }
+
+  /// Whether anything is currently watching the busy chrome.
+  @visibleForTesting
+  bool get hasBusyWatchdog => _hostBusyWatchdog != null;
+
   void _clearHostBusyWatchdog() {
     _hostBusyWatchdog?.cancel();
     _hostBusyWatchdog = null;
@@ -2562,6 +2685,10 @@ class ChatSessionRuntime extends ChangeNotifier {
         // The host already ran this message. It is delivered, so clear the
         // retry chrome — but nothing new is coming, so do not claim Thinking.
         if (update.text.isNotEmpty) _rememberDelivered(update.text);
+        // The refusal travels up the update stream, which runs a turn of the
+        // loop before `prompt()`'s caller resumes. Mark the epoch so the send
+        // path knows not to put the busy chrome straight back.
+        _duplicateRefusedEpoch = _promptEpoch;
         sendingToHost = false;
         deliveryError = null;
         _needsRedelivery = false;
@@ -2569,7 +2696,7 @@ class ChatSessionRuntime extends ChangeNotifier {
           promptInFlight = false;
           remoteTurnActive = false;
           activityLabel = null;
-          _clearHostBusyWatchdog();
+          _settleBusyWatchdog();
           if (!closed) _drainOutboundQueue();
         }
         _notifyUi(immediate: true);
@@ -2838,6 +2965,7 @@ class ChatSessionRuntime extends ChangeNotifier {
         next.content,
         userMessageId: next.id,
         userCreatedAt: next.createdAt,
+        force: _forceOnRedelivery.contains(next.id),
       );
     }());
   }

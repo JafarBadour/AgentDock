@@ -453,7 +453,7 @@ class ArchonRelayService {
     // The host has this turn. Without the marker the app reads the bubble it
     // syncs back as a send that never left the device, and redelivers it.
     try {
-      await _db.setDeliveredUserMessageId(chatId, messageId);
+      await _db.appendDeliveredUserId(chatId, messageId);
     } catch (e) {
       SafeLog.d('archon relay delivered marker failed', e);
     }

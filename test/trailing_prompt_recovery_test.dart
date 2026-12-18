@@ -190,7 +190,7 @@ void main() {
     final db = await _dbWithChat();
     final sent = await _trailingUserMessage(db, age: const Duration(hours: 1));
     // The host took this one; the user then hit Stop, so nothing answered it.
-    await db.setDeliveredUserMessageId('chat', sent.id);
+    await db.appendDeliveredUserId('chat', sent.id);
 
     final session = _RecordingSession();
     final runtime = ChatSessionRuntime(
@@ -237,8 +237,8 @@ void main() {
     expect(session.prompts, ['did u finish?']);
     expect(runtime.outboundQueue, isEmpty, reason: 'drained, not parked');
     expect(
-      await db.getDeliveredUserMessageId('chat'),
-      sent.id,
+      await db.getDeliveredUserIds('chat'),
+      contains(sent.id),
       reason: 'delivery is recorded so the next reconnect stands down',
     );
 
@@ -306,7 +306,7 @@ void main() {
     await Future<void>.delayed(const Duration(milliseconds: 200));
 
     expect(session.prompts, ['build the apk']);
-    final delivered = await db.getDeliveredUserMessageId('chat');
+    final delivered = (await db.getDeliveredUserIds('chat')).lastOrNull;
     expect(delivered, isNotNull);
     expect(
       runtime.entries.any((e) => e.messageId == delivered),
@@ -362,7 +362,7 @@ void main() {
     before.startListening();
     first.emit(AcpUpdate.promptDuplicate(sent.id));
     await Future<void>.delayed(const Duration(milliseconds: 100));
-    expect(await db.getDeliveredUserMessageId('chat'), sent.id);
+    expect(await db.getDeliveredUserIds('chat'), contains(sent.id));
     await before.disposeRuntime();
 
     final second = _RecordingSession();
@@ -380,10 +380,10 @@ void main() {
   test('an unrelated chat update does not wipe the marker', () async {
     // upsertChat replaces the row; a stale Chat snapshot must not clear it.
     final db = await _dbWithChat();
-    await db.setDeliveredUserMessageId('chat', 'user-1');
+    await db.appendDeliveredUserId('chat', 'user-1');
     final chat = await db.getChat('chat');
     await db.upsertChat(chat!);
 
-    expect(await db.getDeliveredUserMessageId('chat'), 'user-1');
+    expect(await db.getDeliveredUserIds('chat'), contains('user-1'));
   });
 }

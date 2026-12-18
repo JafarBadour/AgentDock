@@ -45,13 +45,23 @@ def _is_acp_method_not_found(exc: BaseException, method: str) -> bool:
 
 
 def _is_session_not_found(exc: BaseException) -> bool:
-    """Claude/Cursor ACP rejected the session id (often after cancel/restart)."""
+    """Claude/Cursor ACP rejected the session id (often after cancel/restart).
+
+    The Claude adapter does not phrase it that way. A resume id it no longer
+    holds comes back as a missing *resource*, naming the session only in the
+    payload: ``{'code': -32002, 'message': 'Resource not found',
+    'data': {'sessionId': ...}}``. Missing that wording meant the worker kept
+    the dead id instead of opening a new session and resending, so every
+    prompt in that chat failed and the device was left holding the error.
+    """
     text = str(exc).lower()
-    return (
-        "session not found" in text
-        or "unknown session" in text
-        or ("-32603" in text and "session" in text)
-    )
+    if "session not found" in text or "unknown session" in text:
+        return True
+    names_session_id = "sessionid" in text or "session_id" in text
+    if names_session_id and ("-32002" in text or "resource not found" in text):
+        return True
+    return "-32603" in text and "session" in text
+
 
 def _flatten_config_select_options(options: Any) -> list[dict[str, Any]]:
     """Flatten nested select option groups from ACP configOptions."""
