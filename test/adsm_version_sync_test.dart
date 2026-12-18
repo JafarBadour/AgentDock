@@ -35,6 +35,29 @@ void main() {
       .where((n) => n.endsWith('.py') && !n.startsWith('test_'))
       .toSet();
 
+  Set<String> archonModulesOnDisk() => Directory('host/archon')
+      .listSync()
+      .whereType<File>()
+      .map((f) => f.uri.pathSegments.last)
+      .where((n) => n.endsWith('.py'))
+      .toSet();
+
+  /// The module names in one of install-adsm.sh's `*_MODULES=` declarations.
+  Set<String> scriptModules(String variable) {
+    final script = File('scripts/install-adsm.sh').readAsStringSync();
+    final decl = RegExp('$variable="([^"]*)"').firstMatch(script);
+    expect(
+      decl,
+      isNotNull,
+      reason: 'no $variable="…" in scripts/install-adsm.sh',
+    );
+    return decl!
+        .group(1)!
+        .split(RegExp(r'\s+'))
+        .where((s) => s.endsWith('.py'))
+        .toSet();
+  }
+
   test('every ADSM module is uploaded to the host', () {
     // pubspec assets put a module *in the app*; `_bundledAdsmFiles` is what
     // actually gets written to the host. A module in one list and not the
@@ -73,20 +96,7 @@ void main() {
     // hand, so it drifted to 10 of 14 — `adsm` then imports `diag`,
     // `transport`, `images` or `winproc`, raises ImportError, and
     // `ensure-running` reports a daemon that never started.
-    final script = File('scripts/install-adsm.sh').readAsStringSync();
-    final loop = RegExp(
-      r'for f in ([^;\n]*\.py[^;\n]*); do',
-    ).firstMatch(script);
-    expect(
-      loop,
-      isNotNull,
-      reason: 'no `for f in …*.py; do` module loop in scripts/install-adsm.sh',
-    );
-    final fetched = loop!
-        .group(1)!
-        .split(RegExp(r'\s+'))
-        .where((s) => s.endsWith('.py'))
-        .toSet();
+    final fetched = scriptModules('ADSM_MODULES');
     final onDisk = adsmModulesOnDisk();
     expect(
       onDisk.difference(fetched),
@@ -102,10 +112,26 @@ void main() {
           'scripts/install-adsm.sh fetches a module that no longer exists — '
           '`curl -f` fails and the install aborts',
     );
-    // SKIP: scripts/install-adsm.sh is owned by another branch in flight that
-    // adds diag.py / transport.py / images.py / winproc.py to this loop.
-    // Un-skip once that lands; the assertion above is written to pass then.
-  }, skip: 'pending the install-adsm.sh module-list fix (review Tier 0 #13)');
+  });
+
+  test('install-adsm.sh fetches every Archon module', () {
+    // Archon rides the same install. Its fetch loop tolerates a 404
+    // (`|| warn`), so a module missing here does not abort the install — it
+    // produces a host where `archon agents` answers "command not found", which
+    // is exactly how Archon came to look like it simply did not work.
+    final fetched = scriptModules('ARCHON_MODULES');
+    final onDisk = archonModulesOnDisk();
+    expect(
+      onDisk.difference(fetched),
+      isEmpty,
+      reason: 'add the new Archon module to ARCHON_MODULES in install-adsm.sh',
+    );
+    expect(
+      fetched.difference(onDisk),
+      isEmpty,
+      reason: 'ARCHON_MODULES names a module that no longer exists',
+    );
+  });
 
   test('every Archon module is uploaded to the host', () {
     // Being listed in the app's assets only puts a module *in the app*. The
@@ -121,14 +147,8 @@ void main() {
     final uploaded = RegExp(
       r"'(\w+\.py)'",
     ).allMatches(block!.group(1)!).map((m) => m.group(1)).toSet();
-    final onDisk = Directory('host/archon')
-        .listSync()
-        .whereType<File>()
-        .map((f) => f.uri.pathSegments.last)
-        .where((n) => n.endsWith('.py'))
-        .toSet();
     expect(
-      onDisk.difference(uploaded),
+      archonModulesOnDisk().difference(uploaded),
       isEmpty,
       reason: 'add the new Archon module to _bundledArchonFiles in ssh_service',
     );
@@ -141,14 +161,8 @@ void main() {
     final shipped = RegExp(
       r'host/archon/(\w+\.py)',
     ).allMatches(pubspec).map((m) => m.group(1)).toSet();
-    final needed = Directory('host/archon')
-        .listSync()
-        .whereType<File>()
-        .map((f) => f.uri.pathSegments.last)
-        .where((n) => n.endsWith('.py'))
-        .toSet();
     expect(
-      needed.difference(shipped),
+      archonModulesOnDisk().difference(shipped),
       isEmpty,
       reason: 'add the new Archon module to pubspec.yaml assets',
     );
