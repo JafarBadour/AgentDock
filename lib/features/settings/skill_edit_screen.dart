@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:path/path.dart' as p;
@@ -13,6 +14,7 @@ import '../../data/models/host.dart';
 import '../../data/models/skill.dart';
 import '../../data/secure/safe_log.dart';
 import '../../services/skill_folder_importer.dart';
+import 'embedded_panel_header.dart';
 import 'settings_screen.dart';
 
 class SkillEditScreen extends ConsumerStatefulWidget {
@@ -25,8 +27,32 @@ class SkillEditScreen extends ConsumerStatefulWidget {
   ConsumerState<SkillEditScreen> createState() => _SkillEditScreenState();
 }
 
+/// Lowercases and turns each space / underscore into one hyphen, in place.
+///
+/// Length-preserving on purpose: anything that shortens the text while the
+/// user is typing moves the caret out from under them.
+class _SkillNameFormatter extends TextInputFormatter {
+  const _SkillNameFormatter();
+
+  @override
+  TextEditingValue formatEditUpdate(
+    TextEditingValue oldValue,
+    TextEditingValue newValue,
+  ) {
+    final text =
+        newValue.text.toLowerCase().replaceAll(RegExp(r'[\s_]'), '-');
+    if (text == newValue.text) return newValue;
+    return TextEditingValue(
+      text: text,
+      selection: newValue.selection,
+      composing: TextRange.empty,
+    );
+  }
+}
+
 class _SkillEditScreenState extends ConsumerState<SkillEditScreen> {
   final _name = TextEditingController();
+  final _nameFocus = FocusNode();
   final _description = TextEditingController();
   final _body = TextEditingController();
   bool _disableModelInvocation = false;
@@ -42,7 +68,23 @@ class _SkillEditScreenState extends ConsumerState<SkillEditScreen> {
   @override
   void initState() {
     super.initState();
+    _nameFocus.addListener(() {
+      if (!_nameFocus.hasFocus) _slugifyName();
+    });
     unawaited(_load());
+  }
+
+  /// Tidy `code--review` / a trailing hyphen into a legal folder name once the
+  /// user is done with the field, never mid-word.
+  void _slugifyName() {
+    final raw = _name.text.trim();
+    if (raw.isEmpty || AgentSkill.isValidName(raw)) return;
+    final slug = AgentSkill.slugify(raw);
+    if (slug == raw) return;
+    _name.value = TextEditingValue(
+      text: slug,
+      selection: TextSelection.collapsed(offset: slug.length),
+    );
   }
 
   Future<void> _load() async {
@@ -254,12 +296,84 @@ class _SkillEditScreenState extends ConsumerState<SkillEditScreen> {
     }
   }
 
+  /// Hosts this skill is believed to be installed on right now.
+  List<Host> get _installedHosts => [
+        for (final host in _hosts)
+          if (_links[host.id]?.enabled == true &&
+              _links[host.id]?.installStatus ==
+                  SkillHostInstallStatus.installed)
+            host,
+      ];
+
   Future<void> _delete() async {
-    if (_existing == null) return;
-    await ref.read(appDatabaseProvider).deleteSkill(_existing!.id);
+    final skill = _existing;
+    if (skill == null) return;
+    final installed = _installedHosts;
+
+    // Deleting the local definition used to leave ~/.cursor/skills/<name>/ and
+    // ~/.claude/skills/<name>/ on every host with no UI left to remove them.
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text('Delete ${skill.name}?'),
+        content: Text(
+          installed.isEmpty
+              ? 'No host currently has it, so this only removes the local '
+                  'definition.'
+              : 'The skill folder will also be removed from '
+                  '${installed.map((h) => h.displayLabel).join(', ')} over SSH.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Delete'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+
+    setState(() => _saving = true);
+    final failures = <String>[];
+    final deploy = ref.read(skillDeployServiceProvider);
+    for (final host in installed) {
+      try {
+        final link = await deploy.removeFromHost(skill: skill, host: host);
+        if (link.installStatus != SkillHostInstallStatus.removed) {
+          failures.add(
+            '${host.displayLabel}: ${link.installDetail ?? link.installStatus.name}',
+          );
+        }
+      } catch (e) {
+        SafeLog.event(
+          'skill.delete.remove.failed',
+          fields: {'skill': skill.name, 'host': host.id},
+          error: e,
+        );
+        failures.add('${host.displayLabel}: $e');
+      }
+    }
+
+    await ref.read(appDatabaseProvider).deleteSkill(skill.id);
     ref.invalidate(skillListProvider);
     ref.invalidate(skillHostLinksProvider);
     if (!mounted) return;
+    setState(() => _saving = false);
+    if (failures.isNotEmpty) {
+      // Say which hosts still have it, so the user can clean up by hand.
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            'Deleted locally; still installed on ${failures.join(' · ')}',
+          ),
+          duration: const Duration(seconds: 8),
+        ),
+      );
+    }
     if (widget.embedded) {
       closeSettingsSubpage(context, ref);
     } else {
@@ -269,6 +383,7 @@ class _SkillEditScreenState extends ConsumerState<SkillEditScreen> {
 
   @override
   void dispose() {
+    _nameFocus.dispose();
     _name.dispose();
     _description.dispose();
     _body.dispose();
@@ -319,31 +434,17 @@ class _SkillEditScreenState extends ConsumerState<SkillEditScreen> {
       children: [
         TextField(
           controller: _name,
+          focusNode: _nameFocus,
+          // One character per character: typing `code review` used to drop the
+          // space, then glue the words into `codereview`.
+          inputFormatters: const [_SkillNameFormatter()],
           decoration: const InputDecoration(
             labelText: 'Name',
             hintText: 'code-review',
             helperText: 'Lowercase letters, numbers, hyphens — becomes the folder name',
             border: OutlineInputBorder(),
           ),
-          onChanged: (v) {
-            // Soft-slug as they type when creating.
-            if (_existing == null && v.contains(RegExp(r'[A-Z\s]'))) {
-              final slug = AgentSkill.slugify(v);
-              if (slug != v && AgentSkill.isValidName(slug)) {
-                final sel = _name.selection;
-                _name.value = TextEditingValue(
-                  text: slug,
-                  selection: TextSelection.collapsed(
-                    offset: slug.length.clamp(0, slug.length),
-                  ),
-                );
-                // Keep caret near end when slugifying.
-                if (sel.baseOffset < slug.length) {
-                  _name.selection = TextSelection.collapsed(offset: slug.length);
-                }
-              }
-            }
-          },
+          onSubmitted: (_) => _slugifyName(),
         ),
         const SizedBox(height: 12),
         TextField(
@@ -498,7 +599,7 @@ class _SkillEditScreenState extends ConsumerState<SkillEditScreen> {
         if (_existing != null) ...[
           const SizedBox(height: 24),
           OutlinedButton.icon(
-            onPressed: _delete,
+            onPressed: _saving ? null : _delete,
             icon: const Icon(Icons.delete_outline),
             label: const Text('Delete skill'),
           ),
@@ -510,24 +611,10 @@ class _SkillEditScreenState extends ConsumerState<SkillEditScreen> {
       return Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          Padding(
-            padding: const EdgeInsets.fromLTRB(8, 8, 8, 0),
-            child: Row(
-              children: [
-                IconButton(
-                  tooltip: 'Back',
-                  onPressed: _backToSettings,
-                  icon: const Icon(Icons.arrow_back),
-                ),
-                Expanded(
-                  child: Text(
-                    title,
-                    style: Theme.of(context).textTheme.titleMedium,
-                    overflow: TextOverflow.ellipsis,
-                  ),
-                ),
-              ],
-            ),
+          EmbeddedPanelHeader(
+            title: title,
+            onBack: _backToSettings,
+            showDivider: false,
           ),
           Expanded(child: form),
         ],
