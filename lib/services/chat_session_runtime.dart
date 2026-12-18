@@ -23,6 +23,7 @@ import 'adsm_client.dart';
 import 'agent_session.dart';
 import 'cursor_acp_service.dart';
 import 'outbound_queue.dart';
+import 'reconnect_policy.dart';
 import 'ssh_service.dart';
 import 'transcript_budget.dart';
 import 'transcript_buffer.dart';
@@ -53,24 +54,23 @@ class ChatSessionRuntime extends ChangeNotifier implements OutboundQueueHost {
        preferredMode = session.mode,
        preferredPermissionPolicy = session.permissionPolicy;
 
-  /// Maximum automatic attempts before we stop and wait for the user.
-  static const maxReconnectAttempts = 10;
-  static const _maxBackoff = Duration(seconds: 30);
+  /// How this chat's transport retries; see [ReconnectPolicy].
+  static ReconnectPolicy get reconnectPolicy => ReconnectPolicy.chatBridge;
 
-  /// How long a new bridge must survive before it counts as a good one.
-  ///
-  /// The attempt counter used to reset the moment a session attached, which
-  /// is before anything is known about it. A bridge that died seconds later
-  /// therefore reconnected from attempt zero every time: the backoff stayed
-  /// at its first step and `maxReconnectAttempts` was never reached, so the
-  /// loop ran unbounded and silent. One host showed 16 jump-host logins in
-  /// 14 minutes, tightening to one every ten seconds.
-  ///
-  /// Connecting is not succeeding. Staying connected is.
-  /// Overridable so a test can watch the credit land without waiting a
-  /// minute of wall clock.
+  /// Maximum automatic attempts before we stop and wait for the user.
+  static int get maxReconnectAttempts => reconnectPolicy.maxAttempts;
+
+  /// How long a new bridge must survive before it counts as a good one; see
+  /// [ReconnectPolicy.stableAfter]. Settable so a test can watch the credit
+  /// land without waiting a minute of wall clock.
   @visibleForTesting
-  static Duration stableAfter = const Duration(seconds: 60);
+  static Duration get stableAfter => reconnectPolicy.stableAfter;
+
+  @visibleForTesting
+  static set stableAfter(Duration value) =>
+      ReconnectPolicy.chatBridge = reconnectPolicy.copyWith(
+        stableAfter: value,
+      );
 
   /// A host that says `running` but has produced nothing for this long is
   /// shown as idle. The flag outlives the work it describes — an agent
@@ -1063,12 +1063,8 @@ class ChatSessionRuntime extends ChangeNotifier implements OutboundQueueHost {
     });
   }
 
-  Duration _backoffFor(int attempt) {
-    final seconds = min(1 << attempt, _maxBackoff.inSeconds);
-    // Jitter keeps several chats on the same host from retrying in lockstep.
-    final jitterMs = _random.nextInt(400);
-    return Duration(milliseconds: seconds * 1000 + jitterMs);
-  }
+  Duration _backoffFor(int attempt) =>
+      reconnectPolicy.backoffFor(attempt, random: _random);
 
   /// Stop claiming a turn is running when there is no bridge left to hear it
   /// finish.
@@ -1087,16 +1083,12 @@ class ChatSessionRuntime extends ChangeNotifier implements OutboundQueueHost {
     }
   }
 
-  /// Whether an unfocused chat may open one transport to drain its queue.
-  ///
-  /// A background chat normally does not fight for a socket: the host is
-  /// durable and the chat reconnects when it is opened. But a runtime closed
-  /// with something still queued has nothing that will ever send it — every
-  /// drain point needs a live session — so the message sat for days while the
-  /// chat showed it as sent. One attempt covers that; `_unfocusedWakeSpent`
-  /// stops a switched-off host from being dialled forever in the background.
-  bool get _mayWakeUnfocusedToDrain =>
-      !_unfocusedWakeSpent && (outboundQueue.isNotEmpty || _queue.needsRedelivery);
+  /// Whether an unfocused chat may open one transport to drain its queue; see
+  /// [ReconnectPolicy.mayWakeUnfocused].
+  bool get _mayWakeUnfocusedToDrain => reconnectPolicy.mayWakeUnfocused(
+    wakeSpent: _unfocusedWakeSpent,
+    hasWork: outboundQueue.isNotEmpty || _queue.needsRedelivery,
+  );
 
   bool _unfocusedWakeSpent = false;
 
@@ -1128,7 +1120,7 @@ class ChatSessionRuntime extends ChangeNotifier implements OutboundQueueHost {
     if (factory == null) return;
     if (_retryTimer != null) return;
 
-    if (reconnectAttempts >= maxReconnectAttempts) {
+    if (reconnectPolicy.exhausted(reconnectAttempts)) {
       _turn.reconnectSettled();
       _dropBusyChromeWithoutBridge();
       lastError =
