@@ -22,7 +22,7 @@ import 'agent_recovery.dart';
 import 'adsm_client.dart';
 import 'agent_session.dart';
 import 'cursor_acp_service.dart';
-import 'outbound_queue_policy.dart';
+import 'outbound_queue.dart';
 import 'ssh_service.dart';
 import 'transcript_budget.dart';
 import 'transcript_parse.dart';
@@ -80,7 +80,7 @@ class TranscriptEntry {
 ///
 /// Keeps listening and persisting even when [ChatScreen] is disposed, so
 /// switching chats does not lose in-flight agent work.
-class ChatSessionRuntime extends ChangeNotifier {
+class ChatSessionRuntime extends ChangeNotifier implements OutboundQueueHost {
   ChatSessionRuntime({
     required this.chatId,
     required AgentSession session,
@@ -122,15 +122,6 @@ class ChatSessionRuntime extends ChangeNotifier {
   /// with a young age, brings the busy chrome straight back.
   @visibleForTesting
   static Duration staleRunningAfter = const Duration(minutes: 10);
-
-  /// How long a trailing user bubble stays eligible for automatic redelivery.
-  ///
-  /// The case it exists for is the app being killed between painting the
-  /// bubble and parking it on the durable queue — a gap of seconds, though the
-  /// chat may not be reopened until the next morning. Older than this and
-  /// re-sending is far more likely to be replaying a stopped turn.
-  @visibleForTesting
-  static Duration trailingRecoveryWindow = const Duration(hours: 24);
 
   /// Runtime/UI memory is a live tail, not the transcript archive. SQLite and
   /// the host remain authoritative for older history.
@@ -250,18 +241,23 @@ class ChatSessionRuntime extends ChangeNotifier {
       _writesInFlight > 0;
   String? lastError;
   bool closed = false;
+
+  @override
   bool promptInFlight = false;
 
   /// Cursor-style activity label from ADSM (`Thinking`, tool name, …).
   String? activityLabel;
 
   /// Turn was handed to the durable host after the phone disconnected.
+  @override
   bool remoteTurnActive = false;
 
   /// User message is on its way to ADSM (before host ack).
+  @override
   bool sendingToHost = false;
 
   /// Last delivery failure for the UI snackbar / banner.
+  @override
   String? deliveryError;
 
   /// True while a local prompt is in flight, the host is still producing, or
@@ -382,11 +378,44 @@ class ChatSessionRuntime extends ChangeNotifier {
 
   Chat? chatMeta;
 
+  /// Everything this device still owes the host; see [OutboundQueue].
+  late final OutboundQueue _queue = OutboundQueue(
+    chatId: chatId,
+    db: _db,
+    host: this,
+  );
+
   /// User messages waiting for the current turn to finish (or for Force run).
-  ///
-  /// Persisted to the DB and to [AppDatabase.setOutboundQueue]. Not in
-  /// [entries] until promoted — the chat paints them after the live agent turn.
-  final List<ChatMessage> outboundQueue = [];
+  /// Read-only view — mutating it goes through [OutboundQueue].
+  List<ChatMessage> get outboundQueue => _queue.messages;
+
+  // --- What [OutboundQueue] reads back from the runtime. The queue decides
+  // what to send and when; the turn, the transport and the transcript are
+  // this class's, so it answers for them here rather than being poked at.
+
+  @override
+  bool get isDisposed => _disposed;
+
+  @override
+  bool get isClosed => closed;
+
+  @override
+  bool get isReconnecting => reconnecting;
+
+  @override
+  bool get skipAutoDrain => _skipAutoDrain;
+
+  @override
+  bool get sessionPromptActive => _session.isPromptActive;
+
+  @override
+  void notifyQueue() => notifyListeners();
+
+  @override
+  void notifyQueueUi() => _notifyUi(immediate: true);
+
+  @override
+  void notifyLocalChange() => onLocalChange?.call(chatId);
 
   /// Serialises prompt turns so a force-run cannot interleave with an old one.
   Future<void> _promptTail = Future<void>.value();
@@ -402,56 +431,8 @@ class ChatSessionRuntime extends ChangeNotifier {
   /// True while we intentionally recycle the host for Ask ↔ Full access.
   bool _restartingForPolicy = false;
 
-  /// User message was accepted locally but not confirmed delivered to the host.
-  /// Kept sticky across reconnect so we retry instead of silently dropping it.
-  bool _needsRedelivery = false;
-
-  /// Message ids the host has confirmed, newest last, so
-  /// [recoverTrailingUserPromptIfStuck] does not keep offering a message that
-  /// was delivered.
-  ///
-  /// Kept on disk, not just in memory. The host refuses a repeat, but only
-  /// after the app has sent it — so the message still shows as going out
-  /// again, the chat still locks on "Agent is busy", and the device still
-  /// spends a round trip to be told what it already knew. A relaunch is
-  /// exactly when this list matters, which is exactly when an in-memory one
-  /// is empty.
-  final List<String> _deliveredUserIds = [];
-
-  void _rememberDelivered(String messageId) {
-    if (messageId.isEmpty) return;
-    if (_deliveredUserIds.contains(messageId)) return;
-    _deliveredUserIds.add(messageId);
-    if (_deliveredUserIds.length > 200) _deliveredUserIds.removeAt(0);
-    unawaited(_persistDeliveredUserIds());
-  }
-
-  Future<void> _persistDeliveredUserIds() async {
-    try {
-      await _db.setDeliveredUserIds(
-        chatId,
-        List<String>.unmodifiable(_deliveredUserIds),
-      );
-    } catch (e) {
-      SafeLog.d('persist delivered ids failed', e);
-    }
-  }
-
   /// Read back what this device already handed to the host.
-  Future<void> restoreDeliveredUserIds() async {
-    try {
-      final stored = await _db.getDeliveredUserIds(chatId);
-      for (final id in stored) {
-        if (!_deliveredUserIds.contains(id)) _deliveredUserIds.add(id);
-      }
-    } catch (e) {
-      SafeLog.d('restore delivered ids failed', e);
-    }
-  }
-
-  /// Queued ids that must be sent with `force`, because the session that was
-  /// credited with running them is gone.
-  final Set<String> _forceOnRedelivery = {};
+  Future<void> restoreDeliveredUserIds() => _queue.restoreDeliveredUserIds();
 
   /// Prompt epoch whose send was refused as a repeat, so [_sendPrompt] can
   /// tell "the host took it" from "the host had already run it" when it
@@ -997,103 +978,35 @@ class ChatSessionRuntime extends ChangeNotifier {
   }
 
   /// Reload the durable outbound queue and drop those rows from [entries].
-  ///
-  /// Entries the host has already confirmed, or older than
-  /// [trailingRecoveryWindow], are retired here rather than sent: the host
-  /// refuses them as repeats anyway, and each attempt first re-stamps the
-  /// bubble to "now" and pushes it back into the shared transcript — which is
-  /// the "random old message before my real one" every reconnect showed.
-  Future<void> restoreOutboundQueue() async {
-    final stored = await _db.getOutboundQueue(chatId);
-    await restoreDeliveredUserIds();
-    final queued = pruneStaleOutbound(
-      stored,
-      delivered: _deliveredUserIds.toSet(),
-      maxAge: trailingRecoveryWindow,
-    );
-    if (queued.length != stored.length) {
-      SafeLog.d(
-        'retired ${stored.length - queued.length} stale queued message(s) '
-        'for $chatId',
-      );
-      await _db.setOutboundQueue(chatId, List.unmodifiable(queued));
-    }
-    outboundQueue
-      ..clear()
-      ..addAll(queued);
-    if (queued.isEmpty) {
-      _notifyUi(immediate: true);
-      return;
-    }
-    final ids = {for (final m in queued) m.id};
-    entries.removeWhere(
-      (e) => e.messageId != null && ids.contains(e.messageId),
-    );
-    _rebuildToolEntryIndexes();
-    _notifyUi(immediate: true);
-  }
+  Future<void> restoreOutboundQueue() => _queue.restore();
 
   /// Fold another device's still-pending sends into this runtime's queue.
-  ///
-  /// The catalog sync writes an imported queue straight to SQLite. A live
-  /// runtime holds its queue in memory and rewrites that row wholesale on its
-  /// next persist, so the other device's message was dropped without ever
-  /// being seen. Whenever a runtime exists, the merge has to happen here
-  /// first; the row is written from memory afterwards.
-  ///
-  /// Delivery is left to the periodic sweep ([retryPendingOutbound]) rather
-  /// than kicked off here: an import is not a reason to barge into a turn.
-  Future<void> absorbImportedQueue(List<ChatMessage> imported) async {
-    if (imported.isEmpty || _disposed) return;
-    final merged = mergeImportedOutbound(
-      local: List<ChatMessage>.from(outboundQueue),
-      imported: imported,
-      delivered: _deliveredUserIds.toSet(),
-      maxAge: trailingRecoveryWindow,
-    );
-    if (merged.length == outboundQueue.length) return;
-    final added = merged.length - outboundQueue.length;
-    outboundQueue
-      ..clear()
-      ..addAll(merged);
-    // Queued bubbles are painted from the queue, not the transcript; leaving a
-    // copy in [entries] would show the message twice.
-    final ids = {for (final m in merged) m.id};
-    entries.removeWhere(
-      (e) => e.messageId != null && ids.contains(e.messageId),
-    );
-    _rebuildToolEntryIndexes();
-    await _persistOutboundQueue();
-    SafeLog.d('absorbed $added imported queued message(s) for $chatId');
-    _notifyUi(immediate: true);
-  }
+  Future<void> absorbImportedQueue(List<ChatMessage> imported) =>
+      _queue.absorbImported(imported);
 
   /// Drop queued messages the host has already recorded.
+  Future<int> reconcileOutboundQueue() => _queue.reconcile();
+
+  /// Ids the host already holds, or null when nothing could answer.
   ///
-  /// `prompt()` on the host writes the user turn to its transcript and acks
-  /// *before* the long ACP call, so a bridge that dies around the ack leaves
-  /// the app believing a delivered message never landed. It gets requeued,
-  /// and the next reconnect sends it again — which reads as the agent
-  /// starting work on its own, out of nowhere.
-  ///
-  /// Both sides key the turn on the same id, so the host's transcript is a
-  /// definitive answer to "did you already get this?". A failed check returns
-  /// 0 rather than blocking delivery: resending is recoverable, losing a
-  /// message is not.
-  Future<int> reconcileOutboundQueue() async {
-    if (outboundQueue.isEmpty || _disposed) return 0;
+  /// Normally read from the ADSM session's transcript; [hostMessageIdsProbe]
+  /// stands in for it so the reconcile can be driven without a host on the
+  /// other end. Null, not an empty set: "the host has nothing of ours" and
+  /// "we could not ask" must not read the same, or a failed check would retire
+  /// the queue.
+  @override
+  Future<Set<String>?> hostMessageIds() async {
     final probe = hostMessageIdsProbe;
     if (probe != null) {
       try {
-        return await _dropLanded(await probe());
+        return await probe();
       } catch (e) {
         SafeLog.d('outbound reconcile probe failed', e);
-        return 0;
+        return null;
       }
     }
     final session = _session;
-    if (session is! AdsmSession) return 0;
-    Set<String> hostIds;
+    if (session is! AdsmSession) return null;
     try {
       var known = session.hostTranscript;
       if (known.isEmpty) {
@@ -1102,93 +1015,21 @@ class ChatSessionRuntime extends ChangeNotifier {
           maxBytes: kTranscriptChunkBytes,
         );
       }
-      hostIds = {for (final m in known) m.id};
+      return {for (final m in known) m.id};
     } catch (e) {
       SafeLog.d('outbound reconcile pull failed', e);
-      return 0;
+      return null;
     }
-    return _dropLanded(hostIds);
-  }
-
-  /// Remove everything in [hostIds] from the queue; returns how many went.
-  Future<int> _dropLanded(Set<String> hostIds) async {
-    if (hostIds.isEmpty) return 0;
-    // "The host has it" means it landed in the host transcript, which is
-    // written before the prompt is forwarded. A message queued for forced
-    // redelivery is there precisely because it landed and was never run, so
-    // the transcript is no evidence for it.
-    bool landedFor(ChatMessage m) =>
-        hostIds.contains(m.id) && !_forceOnRedelivery.contains(m.id);
-    final landed = outboundQueue.where(landedFor).toList();
-    if (landed.isEmpty) return 0;
-    SafeLog.d(
-      'dropping ${landed.length} queued message(s) the host already has '
-      'for $chatId',
-    );
-    outboundQueue.removeWhere(landedFor);
-    if (outboundQueue.isEmpty) {
-      _needsRedelivery = false;
-      deliveryError = null;
-    }
-    await _persistOutboundQueue();
-    notifyListeners();
-    return landed.length;
-  }
-
-  /// Reconcile first, then send whatever genuinely never landed.
-  void _resumeOutboundAfterReconcile() {
-    unawaited(() async {
-      await reconcileOutboundQueue();
-      if (_disposed || closed) return;
-      resumeOutboundQueue();
-    }());
   }
 
   /// True when a queued prompt is waiting and nothing is in the way.
-  ///
-  /// The host refuses a prompt while a turn is running, so a message sent
-  /// mid-turn lands back on the queue. Every other drain point fires on an
-  /// event — focus, reconnect, turn_complete — and a message that misses all
-  /// of them used to sit queued indefinitely while the chat looked sent.
-  bool get hasUndeliveredOutbound =>
-      !_disposed &&
-      !closed &&
-      !reconnecting &&
-      !promptInFlight &&
-      !remoteTurnActive &&
-      !sendingToHost &&
-      outboundQueue.isNotEmpty;
+  bool get hasUndeliveredOutbound => _queue.hasUndelivered;
 
   /// Periodic safety net for [hasUndeliveredOutbound]; see the status sweep.
-  void retryPendingOutbound() {
-    if (!hasUndeliveredOutbound) return;
-    SafeLog.d('retrying ${outboundQueue.length} queued message(s) for $chatId');
-    resumeOutboundQueue();
-  }
+  void retryPendingOutbound() => _queue.retryPending();
 
   /// If the agent is idle and work is waiting, start the next queued prompt.
-  void resumeOutboundQueue() {
-    if (_disposed || closed || promptInFlight || outboundQueue.isEmpty) return;
-    final next = outboundQueue.removeAt(0);
-    _claimTurnForDrain();
-    unawaited(_persistOutboundQueue());
-    _notifyUi(immediate: true);
-    unawaited(() async {
-      final promoted = await _promoteQueuedMessage(next);
-      await _runPrompt(
-        promoted.content,
-        userMessageId: promoted.id,
-        // The promoted stamp, not the original: the row on this device was
-        // just restamped to sort after the turn that finished, and telling the
-        // host the old clock put the same message somewhere else in the thread
-        // on every other device.
-        userCreatedAt: promoted.createdAt,
-        // Not consumed here: a send that fails in transit keeps its claim,
-        // so the retry is still forced and reconcile still spares it.
-        force: _forceOnRedelivery.contains(next.id),
-      );
-    }());
-  }
+  void resumeOutboundQueue() => _queue.resume();
 
   /// Take the turn before the first `await` of a drain.
   ///
@@ -1198,19 +1039,25 @@ class ChatSessionRuntime extends ChangeNotifier {
   /// refused the loser with "already running", which bounced its message back
   /// onto the queue for the next sweep to race again. [enqueueOrPrompt] has
   /// claimed the turn synchronously for the same reason since 0.7.11.
-  void _claimTurnForDrain() {
+  @override
+  void claimTurnForDrain() {
     promptInFlight = true;
     sendingToHost = true;
     activityLabel = 'Sending to host…';
   }
 
-  Future<void> _persistOutboundQueue() async {
-    try {
-      await _db.setOutboundQueue(chatId, List.unmodifiable(outboundQueue));
-    } catch (e) {
-      SafeLog.d('persist outbound queue failed', e);
-    }
-  }
+  @override
+  Future<void> sendQueuedPrompt(ChatMessage promoted, {required bool force}) =>
+      _runPrompt(
+        promoted.content,
+        userMessageId: promoted.id,
+        // The promoted stamp, not the original: the row on this device was
+        // just restamped to sort after the turn that finished, and telling the
+        // host the old clock put the same message somewhere else in the thread
+        // on every other device.
+        userCreatedAt: promoted.createdAt,
+        force: force,
+      );
 
   /// Drop a hung prompt chain so Force run / send can make progress again.
   void _breakPromptChain() {
@@ -1298,7 +1145,7 @@ class ChatSessionRuntime extends ChangeNotifier {
     onTransportReady?.call(chatId);
     // Pick up anything that was waiting while the socket was down.
     if (!remoteTurnActive && !promptInFlight) {
-      _resumeOutboundAfterReconcile();
+      _queue.resumeAfterReconcile();
       unawaited(recoverTrailingUserPromptIfStuck());
     }
   }
@@ -1346,14 +1193,14 @@ class ChatSessionRuntime extends ChangeNotifier {
       promptInFlight = false;
       sendingToHost = false;
       activityLabel = null;
-      if (!_needsRedelivery && outboundQueue.isEmpty) {
+      if (!_queue.needsRedelivery && outboundQueue.isEmpty) {
         deliveryError = null;
       }
       if (hasActiveTools) {
         unawaited(_finalizeStaleTools(reason: 'reconnect-daemon-$st'));
       }
       notifyListeners();
-      if (!closed && st.isNotEmpty) _resumeOutboundAfterReconcile();
+      if (!closed && st.isNotEmpty) _queue.resumeAfterReconcile();
       return;
     }
     final idleFor = chat?.sinceLastEvent;
@@ -1375,89 +1222,29 @@ class ChatSessionRuntime extends ChangeNotifier {
     notifyListeners();
   }
 
-  /// Nothing to recover while a turn, a send or a queue is already in play.
-  bool get _trailingRecoveryBlocked =>
-      _disposed ||
-      closed ||
-      promptInFlight ||
-      remoteTurnActive ||
-      sendingToHost ||
-      outboundQueue.isNotEmpty ||
-      _session.isPromptActive;
-
-  /// Whether the host has already taken [messageId], re-reading the stored ids
-  /// first: Archon can relay a prompt into this chat from outside the runtime,
-  /// and that write must not be missed.
-  Future<bool> _hostAlreadyHas(String messageId) async {
-    await restoreDeliveredUserIds();
-    return _deliveredUserIds.contains(messageId);
-  }
-
-  /// If the transcript ends on a user bubble, the host is idle, and nothing is
-  /// queued — the last send likely failed after the bubble was painted. Re-queue
-  /// it once so reconnect actually delivers instead of "error then silence".
+  /// The trailing user bubble, if the transcript ends on one.
   ///
-  /// "Likely" is doing real work there: a turn the user stopped, and one that
-  /// ended before the agent said anything, also leave the transcript on a user
-  /// bubble. Those were delivered, and re-sending them on every reconnect is
-  /// how an old message turns up again days later and the agent starts working
-  /// on it unasked. So we only recover a bubble the host is not known to have
-  /// taken, and only while it is new enough to plausibly be a lost send.
-  Future<void> recoverTrailingUserPromptIfStuck() async {
-    if (_trailingRecoveryBlocked) return;
-    ChatMessage? lastUser;
+  /// A tool row or an assistant answer after it means the host did receive it,
+  /// so there is nothing to recover; a system row (a thought, a turn footer)
+  /// says nothing either way and is stepped over.
+  @override
+  ChatMessage? trailingUserMessage() {
     for (var i = entries.length - 1; i >= 0; i--) {
       final e = entries[i];
-      if (e.tool != null) return;
+      if (e.tool != null) return null;
       final m = e.message;
       if (m == null) continue;
       if (m.role == MessageRole.system) continue;
-      if (m.role == MessageRole.assistant) return;
-      if (m.role == MessageRole.user) {
-        lastUser = m;
-        break;
-      }
+      if (m.role == MessageRole.assistant) return null;
+      if (m.role == MessageRole.user) return m;
     }
-    if (lastUser == null) return;
-    // Already confirmed on the host this run — the reply simply has not come
-    // back yet. Re-sending it is what made every reconnect repeat a question.
-    if (_deliveredUserIds.contains(lastUser.id)) return;
-    final target = lastUser;
-    final age = DateTime.now().difference(target.createdAt);
-    // Avoid racing a send that just landed.
-    if (age < const Duration(seconds: 12)) return;
-    // Past the window this is history, not an interrupted send: the queue is
-    // durable, so a delivery that failed in this app run was already parked
-    // there. Leave the bubble alone rather than surprise the user with it.
-    if (age > trailingRecoveryWindow) {
-      SafeLog.d(
-        'leaving trailing user message ${target.id} alone — '
-        '${age.inHours}h old, chat=$chatId',
-      );
-      return;
-    }
-    if (await _hostAlreadyHas(target.id)) {
-      SafeLog.d(
-        'trailing user message ${target.id} already reached the host '
-        '— not resending, chat=$chatId',
-      );
-      return;
-    }
-    // The DB read above is an async gap; a turn may have started under it.
-    if (_trailingRecoveryBlocked ||
-        !entries.any((e) => e.messageId == target.id)) {
-      return;
-    }
-    SafeLog.d(
-      'recovering undelivered trailing user message '
-      '${target.id} chat=$chatId',
-    );
-    _needsRedelivery = true;
-    deliveryError = 'Last message may not have reached the host. Retrying…';
-    await _requeueUndeliveredUser(target.id);
-    notifyListeners();
-    resumeOutboundQueue();
+    return null;
   }
+
+  /// If the transcript ends on a user bubble the host never took, re-queue it
+  /// once; see [OutboundQueue.recoverTrailingUserPromptIfStuck].
+  Future<void> recoverTrailingUserPromptIfStuck() =>
+      _queue.recoverTrailingUserPromptIfStuck();
 
   /// Store the live ACP session id so the next launch can resume this
   /// conversation instead of starting a fresh one.
@@ -1502,7 +1289,7 @@ class ChatSessionRuntime extends ChangeNotifier {
     remoteTurnActive = false;
     sendingToHost = false;
     activityLabel = null;
-    await _reclaimTurnLostWithSession();
+    await _queue.reclaimTurnLostWithSession();
     notifyListeners();
     if (!_suspended && sessionFactory != null && !closed) {
       closed = true;
@@ -1510,22 +1297,15 @@ class ChatSessionRuntime extends ChangeNotifier {
     }
   }
 
-  /// Hand back whatever this turn was asked, after the session running it
-  /// turned out not to exist.
+  /// The trailing run of user bubbles, newest first.
   ///
-  /// The host records a prompt id as run before it forwards the prompt, so a
-  /// message lost this way is marked delivered on both sides while no agent
-  /// ever saw it. Left alone the chat swallows it: sent, never answered, and
-  /// never offered again. It goes back on the queue to be re-sent with
-  /// `force`, which is honest — the session credited with running it is gone.
-  ///
-  /// Only the trailing run of user bubbles counts. The walk used to stop at
-  /// the first non-empty assistant message and skip everything else on the
-  /// way, so a turn the agent answered with tool calls alone — no text to
-  /// stop on — was invisible, and every question before it was force-resent
-  /// as well. Any progress recorded after a user message means the host did
-  /// receive it.
-  Future<void> _reclaimTurnLostWithSession() async {
+  /// Only the trailing run counts. The walk used to stop at the first
+  /// non-empty assistant message and skip everything else on the way, so a
+  /// turn the agent answered with tool calls alone — no text to stop on — was
+  /// invisible, and every question before it was force-resent as well. Any
+  /// progress recorded after a user message means the host did receive it.
+  @override
+  List<ChatMessage> trailingUserRun() {
     final lost = <ChatMessage>[];
     for (var i = entries.length - 1; i >= 0; i--) {
       final entry = entries[i];
@@ -1535,19 +1315,7 @@ class ChatSessionRuntime extends ChangeNotifier {
       if (m.role != MessageRole.user) break;
       lost.add(m);
     }
-    if (lost.isEmpty) return;
-    var forgot = false;
-    for (final m in lost) {
-      if (_deliveredUserIds.remove(m.id)) forgot = true;
-      _forceOnRedelivery.add(m.id);
-    }
-    if (forgot) await _persistDeliveredUserIds();
-    // Each requeue goes to the head, so walking newest-first leaves them in
-    // the queue in the order they were written.
-    for (final m in lost) {
-      await _requeueUndeliveredUser(m.id);
-    }
-    _needsRedelivery = true;
+    return lost;
   }
 
   /// The app is going into the background — stop fighting for a socket the OS
@@ -1564,7 +1332,7 @@ class ChatSessionRuntime extends ChangeNotifier {
     unawaited(_writeAssistantProgress());
 
     // If we were mid-delivery, park the user bubble so resume can re-send.
-    if (sendingToHost && !_needsRedelivery) {
+    if (sendingToHost && !_queue.needsRedelivery) {
       ChatMessage? lastUser;
       for (var i = entries.length - 1; i >= 0; i--) {
         final m = entries[i].message;
@@ -1576,8 +1344,8 @@ class ChatSessionRuntime extends ChangeNotifier {
         if (m.role == MessageRole.assistant) break;
       }
       if (lastUser != null) {
-        _needsRedelivery = true;
-        unawaited(_requeueUndeliveredUser(lastUser.id));
+        _queue.needsRedelivery = true;
+        unawaited(_queue.requeueUndelivered(lastUser.id));
       }
     }
 
@@ -1662,7 +1430,7 @@ class ChatSessionRuntime extends ChangeNotifier {
   /// chat showed it as sent. One attempt covers that; `_unfocusedWakeSpent`
   /// stops a switched-off host from being dialled forever in the background.
   bool get _mayWakeUnfocusedToDrain =>
-      !_unfocusedWakeSpent && (outboundQueue.isNotEmpty || _needsRedelivery);
+      !_unfocusedWakeSpent && (outboundQueue.isNotEmpty || _queue.needsRedelivery);
 
   bool _unfocusedWakeSpent = false;
 
@@ -1987,11 +1755,11 @@ class ChatSessionRuntime extends ChangeNotifier {
         remoteTurnActive ||
         sendingToHost ||
         (closed && sessionFactory != null)) {
-      outboundQueue.add(message);
+      _queue.add(message);
       _writesInFlight++;
       try {
         await _db.insertMessage(message);
-        await _persistOutboundQueue();
+        await _queue.persist();
         onLocalChange?.call(chatId);
       } catch (e) {
         SafeLog.d('persist queued message failed', e);
@@ -2043,21 +1811,15 @@ class ChatSessionRuntime extends ChangeNotifier {
   /// of the queue. The cancelled turn's partial answer is kept in the
   /// transcript.
   Future<void> forceRun({String? messageId}) async {
-    ChatMessage? target;
-    if (messageId != null) {
-      final idx = outboundQueue.indexWhere((m) => m.id == messageId);
-      if (idx >= 0) target = outboundQueue.removeAt(idx);
-    } else if (outboundQueue.isNotEmpty) {
-      target = outboundQueue.removeAt(0);
-    }
+    final target = _queue.take(messageId: messageId);
     if (target == null) {
       notifyListeners();
       return;
     }
 
     // Promote first so the bubble never vanishes if cancel/prompt hangs.
-    await _persistOutboundQueue();
-    final promoted = await _promoteQueuedMessage(target);
+    await _queue.persist();
+    final promoted = await promoteQueuedMessage(target);
     notifyListeners();
 
     _skipAutoDrain = true;
@@ -2091,26 +1853,13 @@ class ChatSessionRuntime extends ChangeNotifier {
     );
   }
 
-  Future<void> removeFromQueue(String messageId) async {
-    final before = outboundQueue.length;
-    outboundQueue.removeWhere((m) => m.id == messageId);
-    if (outboundQueue.length == before) return;
-    notifyListeners();
-    try {
-      await _persistOutboundQueue();
-      await _db.deleteMessage(messageId);
-      onLocalChange?.call(chatId);
-    } catch (e) {
-      SafeLog.d('delete queued message failed', e);
-    }
-  }
+  Future<void> removeFromQueue(String messageId) => _queue.remove(messageId);
 
   String? _streamMessageId(String? streamId) =>
       streamSegmentMessageId(chatId, streamId);
 
   bool _knowsMessage(String id) =>
-      entries.any((e) => e.messageId == id) ||
-      outboundQueue.any((m) => m.id == id);
+      entries.any((e) => e.messageId == id) || _queue.contains(id);
 
   /// A message sent into this chat from another device. The host fans every
   /// accepted prompt out to all devices, messenger-style; this device's own
@@ -2140,7 +1889,8 @@ class ChatSessionRuntime extends ChangeNotifier {
   ///
   /// Returns the row as stored, so the send can carry the same clock the
   /// transcript got.
-  Future<ChatMessage> _promoteQueuedMessage(ChatMessage message) async {
+  @override
+  Future<ChatMessage> promoteQueuedMessage(ChatMessage message) async {
     for (final e in entries) {
       if (e.messageId == message.id) return e.message ?? message;
     }
@@ -2177,7 +1927,7 @@ class ChatSessionRuntime extends ChangeNotifier {
     final epoch = _promptEpoch;
     final run = _promptTail.then((_) {
       if (epoch != _promptEpoch) {
-        return _abandonSupersededPrompt(userMessageId);
+        return _queue.abandonSupersededPrompt(userMessageId);
       }
       return _runPromptBody(
         text,
@@ -2188,26 +1938,6 @@ class ChatSessionRuntime extends ChangeNotifier {
     });
     _promptTail = run.catchError((Object _) {});
     return run;
-  }
-
-  /// A prompt that never ran because Force run / reconnect broke the chain.
-  ///
-  /// This used to return silently. The bubble was already in the transcript,
-  /// nothing had been sent, and nothing was left holding the message: the chat
-  /// showed a question the agent never received and never would. Park it so
-  /// the next drain picks it up.
-  ///
-  /// Busy chrome is deliberately untouched — [_breakPromptChain] released the
-  /// claim when it bumped the epoch, and the run that superseded this one owns
-  /// it now.
-  Future<void> _abandonSupersededPrompt(String? userMessageId) async {
-    if (userMessageId == null || _deliveredUserIds.contains(userMessageId)) {
-      return;
-    }
-    SafeLog.d('prompt superseded before it ran — requeued for $chatId');
-    _needsRedelivery = true;
-    await _requeueUndeliveredUser(userMessageId);
-    notifyListeners();
   }
 
   Future<void> _runPromptBody(
@@ -2221,8 +1951,8 @@ class ChatSessionRuntime extends ChangeNotifier {
       // Bubble may already be in the transcript — park it for reconnect instead
       // of silently returning (common when Android pauses mid-send).
       if (userMessageId != null) {
-        _needsRedelivery = true;
-        await _requeueUndeliveredUser(userMessageId);
+        _queue.needsRedelivery = true;
+        await _queue.requeueUndelivered(userMessageId);
       }
       promptInFlight = false;
       sendingToHost = false;
@@ -2257,7 +1987,7 @@ class ChatSessionRuntime extends ChangeNotifier {
           // The transport went away, or Force run took over, between retries.
           // Returning here dropped the message: its bubble is in the
           // transcript and no one is holding it any more.
-          if (!_disposed) await _abandonSupersededPrompt(userMessageId);
+          if (!_disposed) await _queue.abandonSupersededPrompt(userMessageId);
           return;
         }
         try {
@@ -2304,7 +2034,7 @@ class ChatSessionRuntime extends ChangeNotifier {
         _duplicateRefusedEpoch = null;
         sendingToHost = false;
         deliveryError = null;
-        _needsRedelivery = false;
+        _queue.needsRedelivery = false;
         return;
       }
 
@@ -2313,12 +2043,12 @@ class ChatSessionRuntime extends ChangeNotifier {
       // send `promptAccepted` would otherwise leave no trace that this device
       // handed the message over, and recovery would offer it again next launch.
       if (userMessageId != null) {
-        _rememberDelivered(userMessageId);
-        _forceOnRedelivery.remove(userMessageId);
+        _queue.rememberDelivered(userMessageId);
+        _queue.clearForced(userMessageId);
       }
       sendingToHost = false;
       deliveryError = null;
-      _needsRedelivery = false;
+      _queue.needsRedelivery = false;
       activityLabel = 'Thinking';
       promptInFlight = true;
       remoteTurnActive = true;
@@ -2330,7 +2060,7 @@ class ChatSessionRuntime extends ChangeNotifier {
         // silent, so reconnect does not mistake the bubble for a lost send.
         // ADSM also says so through `promptAccepted`; a transport that sends
         // no such event is covered here.
-        _rememberDelivered(userMessageId);
+        _queue.rememberDelivered(userMessageId);
       }
 
       // The turn is already over: either it finished while the send was still
@@ -2356,9 +2086,9 @@ class ChatSessionRuntime extends ChangeNotifier {
         promptInFlight = true;
         sendingToHost = false;
         activityLabel = 'Working on host…';
-        _needsRedelivery = true;
+        _queue.needsRedelivery = true;
         if (userMessageId != null) {
-          await _requeueUndeliveredUser(userMessageId);
+          await _queue.requeueUndelivered(userMessageId);
         }
         _armHostBusyWatchdog();
         _notifyUi();
@@ -2390,19 +2120,19 @@ class ChatSessionRuntime extends ChangeNotifier {
       // the transcript that no queue and no turn was holding.
       final superseded = epoch != _promptEpoch;
       if (superseded) {
-        await _abandonSupersededPrompt(userMessageId);
+        await _queue.abandonSupersededPrompt(userMessageId);
       } else {
         sendingToHost = false;
         if (transportFailed) {
           promptInFlight = false;
           remoteTurnActive = false;
           _settleBusyWatchdog();
-          _needsRedelivery = true;
+          _queue.needsRedelivery = true;
           if (userMessageId != null) {
-            await _requeueUndeliveredUser(userMessageId);
+            await _queue.requeueUndelivered(userMessageId);
           }
           notifyListeners();
-          if (!closed) _drainOutboundQueue();
+          if (!closed) _queue.drain();
         } else if (closed && !transportFailed) {
           // Bridge dropped via background handoff. Durable host may still be
           // mid-turn — keep the working indicator until idle arrives.
@@ -2415,7 +2145,7 @@ class ChatSessionRuntime extends ChangeNotifier {
           promptInFlight = false;
           _settleBusyWatchdog();
           notifyListeners();
-          if (!closed) _drainOutboundQueue();
+          if (!closed) _queue.drain();
         } else {
           // Delivered; turn still running on host — keep busy chrome, and
           // keep something watching it. Busy with no watchdog armed is how a
@@ -2427,9 +2157,10 @@ class ChatSessionRuntime extends ChangeNotifier {
     }
   }
 
-  /// Move a failed prompt back onto the outbound queue so reconnect / Force
-  /// run can deliver it. Keeps the DB row; only the in-memory transcript moves.
-  Future<void> _requeueUndeliveredUser(String messageId) async {
+  /// Lift [messageId] out of the live transcript so the queue can hold it
+  /// again. Keeps the DB row; only the in-memory transcript moves.
+  @override
+  ChatMessage? takeTranscriptMessage(String messageId) {
     ChatMessage? msg;
     for (final e in entries) {
       if (e.messageId == messageId && e.message != null) {
@@ -2437,18 +2168,24 @@ class ChatSessionRuntime extends ChangeNotifier {
         break;
       }
     }
-    if (msg == null) return;
+    if (msg == null) return null;
     entries.removeWhere((e) => e.messageId == messageId);
     _rebuildToolEntryIndexes();
-    if (!outboundQueue.any((m) => m.id == messageId)) {
-      outboundQueue.insert(0, msg);
-    }
-    try {
-      await _persistOutboundQueue();
-    } catch (e) {
-      SafeLog.d('persist requeue after failed delivery failed', e);
-    }
+    return msg;
   }
+
+  @override
+  void dropTranscriptRows(Set<String> ids) {
+    if (ids.isEmpty) return;
+    entries.removeWhere(
+      (e) => e.messageId != null && ids.contains(e.messageId),
+    );
+    _rebuildToolEntryIndexes();
+  }
+
+  @override
+  bool transcriptHas(String messageId) =>
+      entries.any((e) => e.messageId == messageId);
 
   Future<void> _flushTurnBuffers() async {
     if (assistantBuffer.trim().isEmpty && thoughtBuffer.trim().isNotEmpty) {
@@ -2624,7 +2361,7 @@ class ChatSessionRuntime extends ChangeNotifier {
       sendingToHost = false;
       activityLabel = null;
       notifyListeners();
-      if (!closed) _drainOutboundQueue();
+      if (!closed) _queue.drain();
       return;
     }
 
@@ -2640,7 +2377,7 @@ class ChatSessionRuntime extends ChangeNotifier {
     sendingToHost = false;
     activityLabel = null;
     _notifyUi(immediate: true);
-    if (!closed) _drainOutboundQueue();
+    if (!closed) _queue.drain();
   }
 
   /// True when this turn already produced visible progress (answer / tools).
@@ -2692,7 +2429,7 @@ class ChatSessionRuntime extends ChangeNotifier {
           'Lost contact with the host — status may be stale. Tap Retry or check VPN.';
     }
     _notifyUi(immediate: true);
-    if (!closed) _drainOutboundQueue();
+    if (!closed) _queue.drain();
   }
 
   Future<void> _watchdogUnstickPrompt() async {
@@ -2727,7 +2464,7 @@ class ChatSessionRuntime extends ChangeNotifier {
       deliveryError = null;
     }
     notifyListeners();
-    if (!closed) _drainOutboundQueue();
+    if (!closed) _queue.drain();
   }
 
   /// Mark leftover pending/running tools finished so [isWorking] can clear.
@@ -2743,7 +2480,7 @@ class ChatSessionRuntime extends ChangeNotifier {
       if (!_session.isPromptActive) promptInFlight = false;
       activityLabel = null;
       notifyListeners();
-      if (!closed && !promptInFlight) _drainOutboundQueue();
+      if (!closed && !promptInFlight) _queue.drain();
       return;
     }
     SafeLog.d(
@@ -2764,7 +2501,7 @@ class ChatSessionRuntime extends ChangeNotifier {
       activityLabel = 'Thinking';
     }
     notifyListeners();
-    if (!closed && !promptInFlight) _drainOutboundQueue();
+    if (!closed && !promptInFlight) _queue.drain();
   }
 
   /// Stand the watchdog down only if the chat has actually stopped looking
@@ -2841,7 +2578,7 @@ class ChatSessionRuntime extends ChangeNotifier {
     if (closed && sessionFactory != null && !_suspended) {
       _scheduleReconnect(immediate: true);
     } else {
-      _drainOutboundQueue();
+      _queue.drain();
     }
   }
 
@@ -2899,27 +2636,27 @@ class ChatSessionRuntime extends ChangeNotifier {
       case AcpUpdateKind.promptAccepted:
         sendingToHost = false;
         deliveryError = null;
-        if (update.text.isNotEmpty) _rememberDelivered(update.text);
+        if (update.text.isNotEmpty) _queue.rememberDelivered(update.text);
         activityLabel = 'Thinking';
         _noteHostActivity();
         _notifyUi(immediate: true);
       case AcpUpdateKind.promptDuplicate:
         // The host already ran this message. It is delivered, so clear the
         // retry chrome — but nothing new is coming, so do not claim Thinking.
-        if (update.text.isNotEmpty) _rememberDelivered(update.text);
+        if (update.text.isNotEmpty) _queue.rememberDelivered(update.text);
         // The refusal travels up the update stream, which runs a turn of the
         // loop before `prompt()`'s caller resumes. Mark the epoch so the send
         // path knows not to put the busy chrome straight back.
         _duplicateRefusedEpoch = _promptEpoch;
         sendingToHost = false;
         deliveryError = null;
-        _needsRedelivery = false;
+        _queue.needsRedelivery = false;
         if (!_session.isPromptActive) {
           promptInFlight = false;
           remoteTurnActive = false;
           activityLabel = null;
           _settleBusyWatchdog();
-          if (!closed) _drainOutboundQueue();
+          if (!closed) _queue.drain();
         }
         _notifyUi(immediate: true);
       case AcpUpdateKind.daemonStatus:
@@ -2950,7 +2687,7 @@ class ChatSessionRuntime extends ChangeNotifier {
           } else {
             promptInFlight = false;
             _notifyUi(immediate: true);
-            if (!closed) _drainOutboundQueue();
+            if (!closed) _queue.drain();
           }
         } else if (st == 'waiting_permission') {
           if (_suppressHostRunning) break;
@@ -3118,7 +2855,7 @@ class ChatSessionRuntime extends ChangeNotifier {
         } else if (!_session.isPromptActive) {
           promptInFlight = false;
           _notifyUi(immediate: true);
-          if (!closed) _drainOutboundQueue();
+          if (!closed) _queue.drain();
         } else {
           _notifyUi(immediate: true);
         }
@@ -3170,31 +2907,6 @@ class ChatSessionRuntime extends ChangeNotifier {
       _writesInFlight--;
     }
     notifyListeners();
-  }
-
-  void _drainOutboundQueue() {
-    if (_skipAutoDrain ||
-        _disposed ||
-        closed ||
-        promptInFlight ||
-        outboundQueue.isEmpty) {
-      return;
-    }
-    final next = outboundQueue.removeAt(0);
-    _claimTurnForDrain();
-    unawaited(_persistOutboundQueue());
-    notifyListeners();
-    unawaited(() async {
-      final promoted = await _promoteQueuedMessage(next);
-      await _runPrompt(
-        promoted.content,
-        userMessageId: promoted.id,
-        // See [resumeOutboundQueue]: the host must be told the stamp this
-        // device wrote, or the bubble sorts differently on other devices.
-        userCreatedAt: promoted.createdAt,
-        force: _forceOnRedelivery.contains(next.id),
-      );
-    }());
   }
 
   Future<void> commitThought() async {
