@@ -1,4 +1,5 @@
 import 'agent_provider.dart';
+import 'iso_time.dart';
 
 enum ChatStatus { idle, running, error, dead }
 
@@ -21,6 +22,7 @@ class Chat {
     this.status = ChatStatus.idle,
     this.sortOrder = 0,
     this.titleUpdatedAt,
+    this.modelUpdatedAt,
     required this.createdAt,
     required this.updatedAt,
   });
@@ -72,6 +74,13 @@ class Chat {
   /// a rename on another device.
   final DateTime? titleUpdatedAt;
 
+  /// When [modelId] was last chosen, mirroring [titleUpdatedAt].
+  ///
+  /// Arbitrating the model by [updatedAt] let the *busiest* device win: every
+  /// ADSM status tick bumps `updated_at`, so a phone that never touched the
+  /// picker could push its stale model over the one just selected elsewhere.
+  final DateTime? modelUpdatedAt;
+
   final DateTime createdAt;
   final DateTime updatedAt;
 
@@ -90,7 +99,7 @@ class Chat {
         'acp_session_id': acpSessionId,
         'journal_offset': journalOffset,
         'model_id': modelId,
-        'last_read_at': lastReadAt?.toIso8601String(),
+        'last_read_at': isoUtcOrNull(lastReadAt),
         'last_auto_number': lastAutoNumber,
         'lines_added': linesAdded,
         'lines_removed': linesRemoved,
@@ -98,9 +107,10 @@ class Chat {
         'code_delta_day': codeDeltaDay,
         'status': status.name,
         'sort_order': sortOrder,
-        'title_updated_at': titleUpdatedAt?.toIso8601String(),
-        'created_at': createdAt.toIso8601String(),
-        'updated_at': updatedAt.toIso8601String(),
+        'title_updated_at': isoUtcOrNull(titleUpdatedAt),
+        'model_updated_at': isoUtcOrNull(modelUpdatedAt),
+        'created_at': isoUtc(createdAt),
+        'updated_at': isoUtc(updatedAt),
       };
 
   factory Chat.fromMap(Map<String, Object?> map) => Chat(
@@ -112,7 +122,7 @@ class Chat {
         acpSessionId: map['acp_session_id'] as String?,
         journalOffset: (map['journal_offset'] as int?) ?? 0,
         modelId: map['model_id'] as String?,
-        lastReadAt: DateTime.tryParse((map['last_read_at'] as String?) ?? ''),
+        lastReadAt: tryParseLocal(map['last_read_at']),
         lastAutoNumber: map['last_auto_number'] as int?,
         linesAdded: (map['lines_added'] as int?) ?? 0,
         linesRemoved: (map['lines_removed'] as int?) ?? 0,
@@ -123,10 +133,10 @@ class Chat {
           orElse: () => ChatStatus.idle,
         ),
         sortOrder: (map['sort_order'] as int?) ?? 0,
-        titleUpdatedAt:
-            DateTime.tryParse((map['title_updated_at'] as String?) ?? ''),
-        createdAt: DateTime.parse(map['created_at']! as String),
-        updatedAt: DateTime.parse(map['updated_at']! as String),
+        titleUpdatedAt: tryParseLocal(map['title_updated_at']),
+        modelUpdatedAt: tryParseLocal(map['model_updated_at']),
+        createdAt: parseLocal(map['created_at']! as String),
+        updatedAt: parseLocal(map['updated_at']! as String),
       );
 
   Chat copyWith({
@@ -148,6 +158,7 @@ class Chat {
     ChatStatus? status,
     int? sortOrder,
     DateTime? titleUpdatedAt,
+    DateTime? modelUpdatedAt,
     DateTime? updatedAt,
   }) =>
       Chat(
@@ -173,6 +184,7 @@ class Chat {
         status: status ?? this.status,
         sortOrder: sortOrder ?? this.sortOrder,
         titleUpdatedAt: titleUpdatedAt ?? this.titleUpdatedAt,
+        modelUpdatedAt: modelUpdatedAt ?? this.modelUpdatedAt,
         createdAt: createdAt,
         updatedAt: updatedAt ?? this.updatedAt,
       );

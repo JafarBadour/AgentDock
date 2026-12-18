@@ -1,3 +1,5 @@
+import 'iso_time.dart';
+
 class Repo {
   const Repo({
     required this.id,
@@ -21,7 +23,7 @@ class Repo {
         'name': name,
         'remote_path': remotePath,
         'sort_order': sortOrder,
-        'created_at': createdAt.toIso8601String(),
+        'created_at': isoUtc(createdAt),
       };
 
   factory Repo.fromMap(Map<String, Object?> map) => Repo(
@@ -30,7 +32,7 @@ class Repo {
         name: map['name']! as String,
         remotePath: map['remote_path']! as String,
         sortOrder: (map['sort_order'] as int?) ?? 0,
-        createdAt: DateTime.parse(map['created_at']! as String),
+        createdAt: parseLocal(map['created_at']! as String),
       );
 
   Repo copyWith({String? name, String? remotePath, int? sortOrder}) => Repo(

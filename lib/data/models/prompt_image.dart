@@ -62,6 +62,67 @@ abstract final class ChatImageCodec {
 
   static const maxImagesPerPrompt = 5;
 
+  /// The only directory under app documents an image marker may name.
+  static const imageRoot = 'chat_images';
+
+  /// True when [relativePath] stays inside `<documents>/chat_images/`.
+  ///
+  /// Markers arrive from the host (an imported outbound queue entry, a pulled
+  /// transcript), so the path in one is attacker-controlled. Joined blind,
+  /// `../../../Library/.../secrets/ssh_private_key` would have been read off
+  /// disk and base64'd straight into the next `session/prompt`.
+  static bool isSafeRelativePath(String relativePath) {
+    final raw = relativePath.trim().replaceAll('\\', '/');
+    if (raw.isEmpty) return false;
+    // Absolute, and Windows drive / UNC forms p.posix does not call absolute.
+    if (raw.startsWith('/') || RegExp(r'^[A-Za-z]:').hasMatch(raw)) return false;
+    final normalized = p.posix.normalize(raw);
+    if (normalized.startsWith('..')) return false;
+    final parts = p.posix.split(normalized);
+    return parts.length >= 2 && parts.first == imageRoot;
+  }
+
+  /// Absolute path for a marker, or null when it escapes [imageRoot].
+  static String? resolveSafe(String docsPath, String relativePath) {
+    if (!isSafeRelativePath(relativePath)) return null;
+    final normalized = p.posix.normalize(
+      relativePath.trim().replaceAll('\\', '/'),
+    );
+    return p.join(docsPath, p.joinAll(p.posix.split(normalized)));
+  }
+
+  /// Remove a chat's stored images; called when its row goes away.
+  static Future<void> deleteChatImages(String chatId) async {
+    if (chatId.isEmpty || chatId.contains('/') || chatId.contains('\\')) return;
+    try {
+      final docs = await getApplicationDocumentsDirectory();
+      final dir = Directory(p.join(docs.path, imageRoot, chatId));
+      if (await dir.exists()) await dir.delete(recursive: true);
+    } catch (_) {
+      // A locked/missing directory must never block deleting the chat itself.
+    }
+  }
+
+  /// Drop `chat_images/<id>/` directories with no chat row left.
+  ///
+  /// Deletes before this shipped left the files behind forever; on a phone
+  /// that is the one directory in the app that only ever grows.
+  static Future<int> sweepOrphanImageDirs(Set<String> liveChatIds) async {
+    var removed = 0;
+    try {
+      final docs = await getApplicationDocumentsDirectory();
+      final root = Directory(p.join(docs.path, imageRoot));
+      if (!await root.exists()) return 0;
+      await for (final entity in root.list()) {
+        if (entity is! Directory) continue;
+        if (liveChatIds.contains(p.basename(entity.path))) continue;
+        await entity.delete(recursive: true);
+        removed++;
+      }
+    } catch (_) {}
+    return removed;
+  }
+
   /// Transfer cap for an image the device could not decode (HEIC on some
   /// platforms, TIFF, …). Those go as-is and ADSM `images.py` converts them;
   /// everything decodable is shrunk on the device first ([ImageFit]).
@@ -166,12 +227,14 @@ abstract final class ChatImageCodec {
   ) async {
     final images = <ChatImageRef>[];
     final text = content.replaceAllMapped(markerRe, (m) {
-      images.add(
-        ChatImageRef(
-          relativePath: m.group(1)!.trim(),
-          mimeType: m.group(2)!.trim(),
-        ),
-      );
+      final relative = m.group(1)!.trim();
+      // Drop the marker from the text either way; an escaping path just does
+      // not become a readable image. See [isSafeRelativePath].
+      if (isSafeRelativePath(relative)) {
+        images.add(
+          ChatImageRef(relativePath: relative, mimeType: m.group(2)!.trim()),
+        );
+      }
       return '';
     }).trim();
 
@@ -185,7 +248,7 @@ abstract final class ChatImageCodec {
         ChatImageRef(
           relativePath: img.relativePath,
           mimeType: img.mimeType,
-          absolutePath: p.join(docs.path, img.relativePath),
+          absolutePath: resolveSafe(docs.path, img.relativePath),
         ),
     ];
     return (text: text, images: resolved);
@@ -200,10 +263,11 @@ abstract final class ChatImageCodec {
   static List<ChatImageRef> listRefs(String content) {
     return [
       for (final m in markerRe.allMatches(content))
-        ChatImageRef(
-          relativePath: m.group(1)!.trim(),
-          mimeType: m.group(2)!.trim(),
-        ),
+        if (isSafeRelativePath(m.group(1)!.trim()))
+          ChatImageRef(
+            relativePath: m.group(1)!.trim(),
+            mimeType: m.group(2)!.trim(),
+          ),
     ];
   }
 
@@ -213,7 +277,10 @@ abstract final class ChatImageCodec {
     final docs = await getApplicationDocumentsDirectory();
     final out = <PromptImage>[];
     for (final ref in refs) {
-      final path = ref.absolutePath ?? p.join(docs.path, ref.relativePath);
+      // Always re-derive from the relative path: a caller may be passing a
+      // ref whose absolutePath came straight off a host-supplied marker.
+      final path = resolveSafe(docs.path, ref.relativePath);
+      if (path == null) continue;
       final file = File(path);
       if (!await file.exists()) continue;
       final bytes = await file.readAsBytes();

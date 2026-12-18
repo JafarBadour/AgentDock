@@ -109,7 +109,7 @@ void main() {
       expect(done.enabled, isFalse);
       expect(done.isDone, isTrue);
       expect(done.note, 'CI green since 14:02');
-      expect(done.doneAt, DateTime.utc(2026, 9, 30, 14, 2));
+      expect(done.doneAt, DateTime.utc(2026, 9, 30, 14, 2).toLocal());
     });
 
     test('a new goal clears the note from the last one', () {

@@ -39,7 +39,8 @@ void main() {
     final rows = await db.listMessagesChronological('c');
     expect(rows.map((m) => m.id), ['tool', 'reply']);
     expect(rows.first.content, 'finished');
-    expect(rows.first.createdAt, t0);
+    // Stored UTC, handed back as the same instant in device-local time.
+    expect(rows.first.createdAt, t0.toLocal());
     await (await db.database).close();
   });
 }

@@ -1,4 +1,5 @@
 import 'inline_images.dart';
+import 'iso_time.dart';
 
 enum MessageRole { user, assistant, system, tool }
 
@@ -22,7 +23,7 @@ class ChatMessage {
     'chat_id': chatId,
     'role': role.name,
     'content': content,
-    'created_at': createdAt.toIso8601String(),
+    'created_at': isoUtc(createdAt),
   };
 
   factory ChatMessage.fromMap(Map<String, Object?> map) {
@@ -37,7 +38,7 @@ class ChatMessage {
       role: role,
       // Host copies and older local rows may still carry inline image blobs.
       content: role == MessageRole.tool ? stripInlineImages(content) : content,
-      createdAt: DateTime.parse(map['created_at']! as String),
+      createdAt: parseLocal(map['created_at']! as String),
     );
   }
 }

@@ -118,18 +118,38 @@ void main() {
     expect(all.single.content, 'partial then the rest of the turn');
   });
 
-  test('merge skips same role+content under a different host id', () async {
+  test('merge skips an agent reply repeated under a different host id',
+      () async {
     final at = DateTime(2026, 1, 1, 10);
-    await db.insertMessage(_msg('phone-u1', 'hello from phone', at));
+    await db.insertMessage(
+      _msg('phone-a1', 'here is the answer', at, role: MessageRole.assistant),
+    );
 
     final changed = await db.mergeMessages('chat-1', [
-      _msg('adsm-u1', 'hello from phone', at),
-      _msg('adsm-a1', 'host reply', at, role: MessageRole.assistant),
+      _msg('adsm-a1', 'here is the answer', at, role: MessageRole.assistant),
+      _msg('adsm-a2', 'host reply', at, role: MessageRole.assistant),
     ]);
 
-    expect(changed, 1, reason: 'only the assistant is new');
+    expect(changed, 1, reason: 'only the second reply is new');
     final all = await db.listMessages('chat-1');
-    expect(all.map((m) => m.id).toList(), ['phone-u1', 'adsm-a1']);
+    expect(all.map((m) => m.id).toList(), ['phone-a1', 'adsm-a2']);
+  });
+
+  test('merge keeps two identical user sends, like the host does', () async {
+    // host/adsm/transcript.py excludes role=user from its same-body window:
+    // a user turn carries a stable id minted once, and "yes" genuinely recurs.
+    // Folding them here left the device showing one bubble where the host and
+    // the agent both saw two.
+    final at = DateTime(2026, 1, 1, 10);
+    await db.insertMessage(_msg('phone-u1', 'yes', at));
+
+    final changed = await db.mergeMessages('chat-1', [
+      _msg('phone-u2', 'yes', at.add(const Duration(minutes: 3))),
+    ]);
+
+    expect(changed, 1);
+    final all = await db.listMessages('chat-1');
+    expect(all.map((m) => m.id).toList(), ['phone-u1', 'phone-u2']);
   });
 
   test('reconnect merge restores host transcript without duplicates', () async {
@@ -272,13 +292,30 @@ void main() {
         _msg(
           'a1',
           'answer',
-          DateTime(2026, 1, 1, 10),
+          DateTime.now().subtract(const Duration(minutes: 5)),
           role: MessageRole.assistant,
         ),
       );
       expect(await db.unreadCounts(), {'chat-1': 1});
 
       await db.markChatRead('chat-1');
+
+      expect(await db.unreadCounts(), isEmpty);
+    });
+
+    test('a reply older than the badge window no longer counts', () async {
+      // The badge poll runs every ~8 s; unbounded it counted every assistant
+      // row ever stored, on every tick, for any chat never marked read.
+      await db.insertMessage(
+        _msg(
+          'a1',
+          'answered last spring',
+          DateTime.now().subtract(
+            AppDatabase.unreadWindow + const Duration(days: 1),
+          ),
+          role: MessageRole.assistant,
+        ),
+      );
 
       expect(await db.unreadCounts(), isEmpty);
     });

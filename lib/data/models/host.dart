@@ -1,3 +1,5 @@
+import 'iso_time.dart';
+
 class Host {
   const Host({
     required this.id,
@@ -33,7 +35,7 @@ class Host {
         'port': port,
         'jump_host_id': jumpHostId,
         'sort_order': sortOrder,
-        'created_at': createdAt.toIso8601String(),
+        'created_at': isoUtc(createdAt),
       };
 
   factory Host.fromMap(Map<String, Object?> map) => Host(
@@ -44,7 +46,7 @@ class Host {
         port: map['port']! as int,
         jumpHostId: map['jump_host_id'] as String?,
         sortOrder: (map['sort_order'] as int?) ?? 0,
-        createdAt: DateTime.parse(map['created_at']! as String),
+        createdAt: parseLocal(map['created_at']! as String),
       );
 
   Host copyWith({

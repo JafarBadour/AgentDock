@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
@@ -11,9 +12,14 @@ import 'safe_log.dart';
 /// Secrets storage.
 ///
 /// - **Android / iOS:** platform keystore / keychain.
-/// - **macOS / desktop:** mode-0600 files under Application Support only.
-///   Unsigned macOS builds spam Keychain password dialogs (-128 / -34018);
-///   we never touch Keychain on desktop so the OS never asks.
+/// - **Windows:** DPAPI, **Linux:** libsecret — both via `FlutterSecureStorage`.
+/// - **macOS only:** mode-0600 files under Application Support. Unsigned macOS
+///   builds spam Keychain password dialogs (-128 / -34018 / -25308), so that
+///   one platform never touches Keychain and the OS never asks.
+///
+/// The file fallback used to cover all three desktops, which left SSH private
+/// keys and host passwords as plaintext files on Windows and Linux even though
+/// both have a working OS keystore in the dependency tree.
 class SecureStore {
   SecureStore({FlutterSecureStorage? storage})
     : _storage =
@@ -38,14 +44,46 @@ class SecureStore {
   static const _deepgramLanguage = 'deepgram_language';
   static const _archonMicDevice = 'archon_mic_device';
   static const _hostPasswordPrefix = 'host_password_';
+  static const _mcpEnvPrefix = 'mcp_env_';
+
+  /// Storage key for one MCP server's `env` value.
+  ///
+  /// The env key is base64url-encoded because on desktop this becomes a
+  /// filename, and an MCP env key is free-form user input.
+  static String mcpEnvKey(String mcpId, String envKey) =>
+      '$_mcpEnvPrefix${mcpId}_${base64Url.encode(utf8.encode(envKey))}';
+
+  /// API tokens live in MCP `env` far more often than not, and `env_json` is
+  /// plaintext in `~/Documents/agentic_phone.db`. Only the *keys* stay there.
+  Future<void> saveMcpEnvValue(String mcpId, String envKey, String value) =>
+      _write(mcpEnvKey(mcpId, envKey), value);
+
+  Future<String?> readMcpEnvValue(String mcpId, String envKey) =>
+      _read(mcpEnvKey(mcpId, envKey));
+
+  Future<void> deleteMcpEnvValue(String mcpId, String envKey) =>
+      _delete(mcpEnvKey(mcpId, envKey));
 
   final FlutterSecureStorage _storage;
 
-  /// Desktop always uses files. Mobile uses keystore unless a write fails once.
-  bool? _useFileFallback =
-      (!kIsWeb && (Platform.isMacOS || Platform.isLinux || Platform.isWindows))
+  /// macOS and web use files. Everything else uses the OS keystore unless a
+  /// write fails once.
+  bool? _useFileFallback = prefersFileBackend(
+    isWeb: kIsWeb,
+    isMacOS: !kIsWeb && Platform.isMacOS,
+  )
       ? true
       : null;
+
+  /// Which platforms store secrets as files rather than in the OS keystore.
+  ///
+  /// Only macOS: its Keychain refuses an ad-hoc-signed build with -25308 and
+  /// prompts on every access. Windows (DPAPI) and Linux (libsecret) work.
+  @visibleForTesting
+  static bool prefersFileBackend({
+    required bool isWeb,
+    required bool isMacOS,
+  }) => isWeb || isMacOS;
 
   Future<void> saveSshPrivateKey(String pem) =>
       _write(_sshPrivateKey, pem.trim());
@@ -165,9 +203,20 @@ class SecureStore {
   Future<String?> readGcpSpeechApiKey() async {
     final stored = await _read(_gcpSpeechApiKey);
     if (stored != null && stored.trim().isNotEmpty) return stored.trim();
-    final fromEnv = Platform.environment['GEMINI_API_KEY']?.trim();
+    return _devFallbackKey('GEMINI_API_KEY');
+  }
+
+  /// A key from the process environment or a project `.env`, **debug only**.
+  ///
+  /// A release build has no business reading `.env` out of its working
+  /// directory: on desktop that is wherever the user launched the app from, so
+  /// any folder could feed it a key — and a shipped app that silently picks up
+  /// an environment variable makes "which key am I billing?" unanswerable.
+  Future<String?> _devFallbackKey(String name) async {
+    if (!kDebugMode) return null;
+    final fromEnv = Platform.environment[name]?.trim();
     if (fromEnv != null && fromEnv.isNotEmpty) return fromEnv;
-    return _readDotEnvValue('GEMINI_API_KEY');
+    return _readDotEnvValue(name);
   }
 
   Future<bool> hasGcpSpeechApiKey() async {
@@ -176,6 +225,7 @@ class SecureStore {
   }
 
   /// Best-effort `KEY=value` from a local `.env` (flutter run / tests only).
+  /// Reached through [_devFallbackKey], which gates it on [kDebugMode].
   Future<String?> _readDotEnvValue(String key) async {
     try {
       for (final path in ['.env', '../.env']) {
@@ -213,9 +263,7 @@ class SecureStore {
   Future<String?> readDeepgramApiKey() async {
     final stored = await _read(_deepgramApiKey);
     if (stored != null && stored.trim().isNotEmpty) return stored.trim();
-    final fromEnv = Platform.environment['DEEPGRAM_API_KEY']?.trim();
-    if (fromEnv != null && fromEnv.isNotEmpty) return fromEnv;
-    return _readDotEnvValue('DEEPGRAM_API_KEY');
+    return _devFallbackKey('DEEPGRAM_API_KEY');
   }
 
   Future<bool> hasDeepgramApiKey() async {
@@ -282,11 +330,35 @@ class SecureStore {
       return _fileRead(key);
     }
     try {
-      return await _storage.read(key: key);
+      final value = await _storage.read(key: key);
+      if (value != null) return value;
+      return await _adoptLegacyFileSecret(key);
     } catch (e) {
       SafeLog.d('Keystore read failed, switching to file fallback', e);
       _useFileFallback = true;
       return _fileRead(key);
+    }
+  }
+
+  /// Move a Windows/Linux secret written by the old file fallback into the OS
+  /// keystore, once, on first read.
+  ///
+  /// Without this, switching those platforms to DPAPI/libsecret would read as
+  /// "your SSH key is gone" to everyone who already had one.
+  Future<String?> _adoptLegacyFileSecret(String key) async {
+    if (kIsWeb || !(Platform.isWindows || Platform.isLinux)) return null;
+    try {
+      final file = await _secretFile(key);
+      if (!await file.exists()) return null;
+      final value = await file.readAsString();
+      if (value.isEmpty) return null;
+      await _storage.write(key: key, value: value);
+      await file.delete();
+      SafeLog.d('Moved a file-stored secret into the OS keystore');
+      return value;
+    } catch (e) {
+      SafeLog.d('legacy file secret adoption failed', e);
+      return null;
     }
   }
 
@@ -310,7 +382,8 @@ class SecureStore {
       _useFileFallback = true;
       return true;
     }
-    // Phone OS: keystore. Never probe Keychain on desktop (set in field init).
+    // Phone OS, Windows, Linux: keystore. macOS and web are decided in the
+    // field initializer ([prefersFileBackend]).
     _useFileFallback = false;
     return false;
   }
@@ -363,7 +436,17 @@ class SecureStore {
     final file = await _secretFile(key);
     await file.writeAsString(value, flush: true);
     if (!Platform.isWindows) {
-      await Process.run('chmod', ['600', file.path]);
+      // An unchecked chmod left the file at the umask default (0644) and
+      // reported success — every other account on the machine could read the
+      // SSH private key. Fail the write instead of lying about it.
+      final result = await Process.run('chmod', ['600', file.path]);
+      if (result.exitCode != 0) {
+        await file.delete().catchError((_) => file);
+        throw StateError(
+          'Could not restrict permissions on the secrets file; '
+          'nothing was stored (chmod exit ${result.exitCode}).',
+        );
+      }
     }
   }
 
