@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Backup / device-transfer exclusions.
+
+  `android:allowBackup="false"` already stops cloud backup, but on Android 12+
+  device-to-device transfer is governed separately by this file, so without it
+  a phone-to-phone migration would copy the app's private data onto a device
+  that was never unlocked by the keystore that encrypted it.
+
+  What is excluded and why:
+   - `FlutterSecureStorage.xml` — flutter_secure_storage's SharedPreferences
+     file. The values are AES-encrypted under an Android Keystore key that does
+     NOT leave the device, so a copy is useless ciphertext at best and a
+     confusing half-restore at worst (the app reads a key it cannot decrypt).
+   - `app_flutter/` — getApplicationDocumentsDirectory(): the metadata SQLite DB
+     (`agentic_phone.db`, which holds host/repo/chat rows and MCP `env` values
+     in plaintext) and `chat_images/`.
+-->
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude domain="sharedpref" path="FlutterSecureStorage.xml"/>
+        <exclude domain="root" path="app_flutter"/>
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="sharedpref" path="FlutterSecureStorage.xml"/>
+        <exclude domain="root" path="app_flutter"/>
+    </device-transfer>
+</data-extraction-rules>
