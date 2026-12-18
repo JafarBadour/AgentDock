@@ -8,9 +8,11 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../data/local/app_database.dart';
 import '../data/models/agent_provider.dart';
+import '../data/models/archon_brief.dart';
 import '../data/models/chat.dart';
 import '../data/models/chat_message.dart';
 import '../data/models/host.dart';
+import '../data/models/iso_time.dart';
 import '../data/models/repo.dart';
 import '../data/secure/safe_log.dart';
 import 'mcp_deploy_service.dart';
@@ -36,6 +38,10 @@ class AgentDockRecord {
     this.acpSessionId,
     this.journalOffset = 0,
     this.modelId,
+    this.modelUpdatedAt,
+    this.archonManaged = false,
+    this.archonGoal,
+    this.archonNote,
   });
 
   final String id;
@@ -70,6 +76,18 @@ class AgentDockRecord {
   /// Last model id chosen for this chat, re-applied on reconnect.
   final String? modelId;
 
+  /// When [modelId] was chosen. Its own clock, like [titleUpdatedAt]: status
+  /// churn bumps [updatedAt] every turn, so arbitrating the model by that let
+  /// the busiest device's stale pick win.
+  final DateTime? modelUpdatedAt;
+
+  /// Archon's brief for this agent, published so the host-side manager can
+  /// read what the user asked for. Field names are contract: `archon_managed`,
+  /// `archon_goal`, `archon_note`.
+  final bool archonManaged;
+  final String? archonGoal;
+  final String? archonNote;
+
   Map<String, Object?> toJson() => {
     'id': id,
     'title': title,
@@ -78,11 +96,12 @@ class AgentDockRecord {
     'repo_name': repoName,
     'tmux_session': tmuxSession,
     'status': status,
-    'created_at': createdAt.toIso8601String(),
-    'updated_at': updatedAt.toIso8601String(),
-    if (titleUpdatedAt != null)
-      'title_updated_at': titleUpdatedAt!.toIso8601String(),
-    'last_read_at': lastReadAt?.toIso8601String(),
+    // Always UTC: devices and the host compare these as text, and a naive
+    // local stamp from one phone sorts hours away from the host's own rows.
+    'created_at': isoUtc(createdAt),
+    'updated_at': isoUtc(updatedAt),
+    if (titleUpdatedAt != null) 'title_updated_at': isoUtc(titleUpdatedAt!),
+    'last_read_at': isoUtcOrNull(lastReadAt),
     if (outboundQueue.isNotEmpty)
       'outbound_queue': outboundQueue
           .map((m) => m.toMap())
@@ -90,6 +109,10 @@ class AgentDockRecord {
     if (acpSessionId != null) 'acp_session_id': acpSessionId,
     if (journalOffset > 0) 'journal_offset': journalOffset,
     if (modelId != null) 'model_id': modelId,
+    if (modelUpdatedAt != null) 'model_updated_at': isoUtc(modelUpdatedAt!),
+    'archon_managed': archonManaged,
+    if (archonGoal != null) 'archon_goal': archonGoal,
+    if (archonNote != null) 'archon_note': archonNote,
   };
 
   factory AgentDockRecord.fromJson(Map<String, dynamic> json) {
@@ -103,20 +126,18 @@ class AgentDockRecord {
       repoName: (json['repo_name'] as String?) ?? 'repo',
       tmuxSession: json['tmux_session'] as String?,
       status: (json['status'] as String?) ?? ChatStatus.idle.name,
-      createdAt:
-          DateTime.tryParse(json['created_at'] as String? ?? '') ??
-          DateTime.now(),
-      updatedAt:
-          DateTime.tryParse(json['updated_at'] as String? ?? '') ??
-          DateTime.now(),
-      titleUpdatedAt: DateTime.tryParse(
-        json['title_updated_at'] as String? ?? '',
-      ),
-      lastReadAt: DateTime.tryParse(json['last_read_at'] as String? ?? ''),
+      createdAt: tryParseLocal(json['created_at']) ?? DateTime.now(),
+      updatedAt: tryParseLocal(json['updated_at']) ?? DateTime.now(),
+      titleUpdatedAt: tryParseLocal(json['title_updated_at']),
+      lastReadAt: tryParseLocal(json['last_read_at']),
       outboundQueue: _parseOutboundQueue(json['outbound_queue']),
       acpSessionId: json['acp_session_id'] as String?,
       journalOffset: (json['journal_offset'] as int?) ?? 0,
       modelId: json['model_id'] as String?,
+      modelUpdatedAt: tryParseLocal(json['model_updated_at']),
+      archonManaged: json['archon_managed'] == true,
+      archonGoal: json['archon_goal'] as String?,
+      archonNote: json['archon_note'] as String?,
     );
   }
 
@@ -136,6 +157,7 @@ class AgentDockRecord {
     Chat chat,
     Repo repo, {
     List<ChatMessage> outboundQueue = const [],
+    ArchonBrief? archon,
   }) {
     return AgentDockRecord(
       id: chat.id,
@@ -153,6 +175,10 @@ class AgentDockRecord {
       acpSessionId: chat.acpSessionId,
       journalOffset: chat.journalOffset,
       modelId: chat.modelId,
+      modelUpdatedAt: chat.modelUpdatedAt,
+      archonManaged: archon?.enabled ?? false,
+      archonGoal: archon?.goal,
+      archonNote: archon?.note,
     );
   }
 
@@ -172,6 +198,7 @@ class AgentDockRecord {
       ),
       sortOrder: sortOrder,
       titleUpdatedAt: titleUpdatedAt ?? updatedAt,
+      modelUpdatedAt: modelUpdatedAt,
       createdAt: createdAt,
       updatedAt: updatedAt,
       lastReadAt: lastReadAt,
@@ -217,17 +244,62 @@ class AgentDockRecord {
         (acpSessionId == null || !local.updatedAt.isAfter(remote.updatedAt))) {
       acpSessionId = remote.acpSessionId;
     }
-    var modelId = local.modelId;
-    if (remote.modelId != null &&
-        (modelId == null || !local.updatedAt.isAfter(remote.updatedAt))) {
-      modelId = remote.modelId;
-    }
+    // The model has its own clock, exactly like the title. Arbitrating it by
+    // `updated_at` meant whichever device posted the most status churn won:
+    // open the chat on a second phone and the model you just picked on the
+    // first was replaced by that phone's older one.
+    final modelId = mergedModelId(local, remote);
     return local.copyWith(
       acpSessionId: acpSessionId,
       journalOffset: max(local.journalOffset, remote.journalOffset),
       modelId: modelId,
+      modelUpdatedAt: modelId == local.modelId
+          ? local.modelUpdatedAt
+          : (remote.modelUpdatedAt ?? local.modelUpdatedAt),
     );
   }
+
+  /// Pick the newer model id using [AgentDockRecord.modelUpdatedAt].
+  ///
+  /// With no remote clock (a record written before this field) the local model
+  /// is kept whenever there is one, so an un-clocked host record cannot undo a
+  /// deliberate local pick.
+  @visibleForTesting
+  static String? mergedModelId(Chat local, AgentDockRecord remote) {
+    if (remote.modelId == null) return local.modelId;
+    if (local.modelId == null) return remote.modelId;
+    final lAt = local.modelUpdatedAt;
+    final rAt = remote.modelUpdatedAt;
+    if (rAt != null && (lAt == null || !lAt.isAfter(rAt))) {
+      return remote.modelId;
+    }
+    return local.modelId;
+  }
+}
+
+/// One read of a host's `agents/` directory.
+class HostAgentPull {
+  const HostAgentPull({
+    required this.records,
+    required this.listed,
+    this.malformedRecords = 0,
+  });
+
+  final List<AgentDockRecord> records;
+
+  /// The directory existed and the listing loop ran to completion.
+  final bool listed;
+
+  /// Files that were present but unreadable as a record.
+  final int malformedRecords;
+
+  /// Whether "this chat has no record on the host" may be read as "it was
+  /// deleted". Needs a listing that worked *and* produced something: a host
+  /// whose `agents/` reads empty is far more often a wrong `$HOME`, a reset
+  /// machine, or a truncated command than a user who deleted every agent, and
+  /// acting on it costs the entire local transcript for that host.
+  bool get trustworthyForPruning =>
+      listed && records.isNotEmpty && malformedRecords == 0;
 }
 
 /// Sync agents + transcripts via `$HOME/.agentdock` on each SSH host.
@@ -454,7 +526,12 @@ class AgentDockService {
       );
 
       final root = await _root(host);
-      final record = AgentDockRecord.fromChat(chat, repo, outboundQueue: queue);
+      final record = AgentDockRecord.fromChat(
+        chat,
+        repo,
+        outboundQueue: queue,
+        archon: await _db.archonBrief(chatId),
+      );
       final agentJson = const JsonEncoder.withIndent(
         '  ',
       ).convert(record.toJson());
@@ -587,7 +664,8 @@ class AgentDockService {
       ..remove('updated_at')
       ..remove('acp_session_id')
       ..remove('journal_offset')
-      ..remove('model_id');
+      ..remove('model_id')
+      ..remove('model_updated_at');
     final meta = jsonEncode(json);
     if (_pushedMeta[record.id] == meta) return;
     _pushedMeta[record.id] = meta;
@@ -600,7 +678,11 @@ class AgentDockService {
     required Repo repo,
   }) async {
     final root = await _root(host);
-    final record = AgentDockRecord.fromChat(chat, repo);
+    final record = AgentDockRecord.fromChat(
+      chat,
+      repo,
+      archon: await _db.archonBrief(chat.id),
+    );
     final payload = const JsonEncoder.withIndent('  ').convert(record.toJson());
     final q = SshService.shellQuote;
     // Creating/updating clears any delete tombstone from another device.
@@ -643,30 +725,32 @@ class AgentDockService {
     );
   }
 
+  /// How long a delete tombstone is kept. Past this, a device that has been
+  /// offline longer than a month may resurrect the agent — a fair trade
+  /// against a `deleted/` directory that only ever grows.
+  static const tombstoneLifetime = Duration(days: 30);
+
   /// Agent ids tombstoned under `~/.agentdock/deleted/` (deleted on any device).
+  ///
+  /// The id is the filename, so this lists rather than `cat`s: every sync used
+  /// to read the full body of every tombstone the host had ever written, and
+  /// nothing but `id` was used.
   Future<Set<String>> pullDeletedAgentIds(Host host) async {
     final root = await _root(host);
     final q = SshService.shellQuote;
+    final days = tombstoneLifetime.inDays;
     final script =
-        'for f in ${q('$root/deleted')}/*.json; do '
-        '[ -f "\$f" ] || continue; '
-        'echo ${q(_marker)}; '
-        'cat "\$f"; '
-        'done';
+        'd=${q('$root/deleted')}; '
+        '[ -d "\$d" ] || exit 0; '
+        'find "\$d" -name ${q('*.json')} -mtime +$days -delete 2>/dev/null; '
+        'ls -1 "\$d" 2>/dev/null || true';
     final raw = await _ssh.exec(host, 'sh -c ${q(script)}');
     final out = <String>{};
-    for (final chunk in raw.split(_marker)) {
-      final trimmed = chunk.trim();
-      if (trimmed.isEmpty) continue;
-      try {
-        final decoded = jsonDecode(trimmed);
-        if (decoded is Map) {
-          final id = decoded['id']?.toString();
-          if (id != null && id.isNotEmpty) out.add(id);
-        }
-      } catch (e) {
-        SafeLog.d('agentdock deleted record parse failed', e);
-      }
+    for (final line in raw.split('\n')) {
+      final name = line.trim();
+      if (!name.endsWith('.json')) continue;
+      final id = name.substring(0, name.length - '.json'.length);
+      if (id.isNotEmpty) out.add(id);
     }
     return out;
   }
@@ -686,31 +770,57 @@ class AgentDockService {
   }
 
   /// Read every agent record for [host] in one round trip.
-  Future<List<AgentDockRecord>> pullAgents(Host host) async {
+  Future<List<AgentDockRecord>> pullAgents(Host host) async =>
+      (await pullHostAgents(host)).records;
+
+  /// Marker the remote script prints once it has actually listed `agents/`.
+  ///
+  /// Without it an empty result is indistinguishable from a working host with
+  /// no agents, a `$HOME` that resolved to the wrong place, a cleaned
+  /// directory, or a shell that failed before the loop — and
+  /// [_pruneDeletedLocals] reads "no remote records" as "the user deleted
+  /// every agent", deleting the chats and cascading to their messages.
+  static const _listedMarker = '===AGENTDOCK-LISTED===';
+
+  /// Agent records plus whether the listing itself can be trusted.
+  Future<HostAgentPull> pullHostAgents(Host host) async {
     final root = await _root(host);
     final q = SshService.shellQuote;
+    final dir = '$root/agents';
     final script =
-        'for f in ${q('$root/agents')}/*.json; do '
+        'd=${q(dir)}; '
+        '[ -d "\$d" ] || exit 0; '
+        'echo ${q(_listedMarker)}; '
+        'for f in "\$d"/*.json; do '
         '[ -f "\$f" ] || continue; '
         'echo ${q(_marker)}; '
         'cat "\$f"; '
         'done';
     final raw = await _ssh.exec(host, 'sh -c ${q(script)}');
+    final listed = raw.contains(_listedMarker);
 
     final out = <AgentDockRecord>[];
-    for (final chunk in raw.split(_marker)) {
+    var malformed = 0;
+    for (final chunk in raw.split(_marker).skip(1)) {
       final trimmed = chunk.trim();
       if (trimmed.isEmpty) continue;
       try {
         final decoded = jsonDecode(trimmed);
         if (decoded is Map) {
           out.add(AgentDockRecord.fromJson(Map<String, dynamic>.from(decoded)));
+        } else {
+          malformed++;
         }
       } catch (e) {
+        malformed++;
         SafeLog.d('agentdock agent record parse failed', e);
       }
     }
-    return out;
+    return HostAgentPull(
+      records: out,
+      listed: listed,
+      malformedRecords: malformed,
+    );
   }
 
   Future<List<ChatMessage>> pullMessages(Host host, String chatId) async {
@@ -787,26 +897,52 @@ class AgentDockService {
   /// [probes]: also refresh remote MCP / skill state (slow; off for live
   /// updates, which only need the chat records).
   Future<int> syncHostCatalog(Host host, {bool probes = true}) async {
-    final remote = await pullAgents(host).timeout(const Duration(seconds: 12));
+    final pull = await pullHostAgents(
+      host,
+    ).timeout(const Duration(seconds: 12));
+    final remote = pull.records;
     final deletedIds = await pullDeletedAgentIds(
       host,
     ).timeout(const Duration(seconds: 8), onTimeout: () => <String>{});
     var merged = 0;
     final remoteIds = <String>{};
+    // One read of this host's repos and chats for the whole sweep. Per-record
+    // `findOrCreateRepoByPath` + `getChat` made a refresh O(chats) queries on a
+    // 1 s debounce, all decoded on Flutter's isolate.
+    final repos = await _db.listRepos(hostId: host.id);
+    final reposByPath = {
+      for (final repo in repos) normalizePath(repo.remotePath): repo,
+    };
+    final hostRepoIds = {for (final repo in repos) repo.id};
+    final localChats = <String, Chat>{
+      for (final chat in await _db.listAllChats())
+        if (hostRepoIds.contains(chat.repoId)) chat.id: chat,
+    };
     for (final record in remote) {
-      if (record.repoPath.isEmpty) continue;
+      if (record.repoPath.isEmpty) {
+        // A record we cannot place still proves the agent exists on the host.
+        // Skipping it before this line is what made one malformed file enough
+        // to have every local chat on the host reaped as "deleted remotely".
+        remoteIds.add(record.id);
+        continue;
+      }
       // Prefer deletion: a tombstone wins over a leftover/resurrected JSON.
       if (deletedIds.contains(record.id)) {
         unawaited(_reapResurrectedAgent(host, record.id));
         continue;
       }
       remoteIds.add(record.id);
-      final repo = await _db.findOrCreateRepoByPath(
-        hostId: host.id,
-        remotePath: record.repoPath,
-        name: record.repoName,
-      );
-      final local = await _db.getChat(record.id);
+      var repo = reposByPath[normalizePath(record.repoPath)];
+      if (repo == null) {
+        repo = await _db.findOrCreateRepoByPath(
+          hostId: host.id,
+          remotePath: record.repoPath,
+          name: record.repoName,
+        );
+        reposByPath[normalizePath(repo.remotePath)] = repo;
+        hostRepoIds.add(repo.id);
+      }
+      final local = localChats[record.id];
       if (local == null) {
         final sort = await _db.nextChatSortOrder(repo.id);
         await _db.upsertChat(record.toChat(repoId: repo.id, sortOrder: sort));
@@ -858,9 +994,10 @@ class AgentDockService {
     }
 
     merged += await _pruneDeletedLocals(
-      host: host,
+      chats: localChats.values.toList(growable: false),
       deletedIds: deletedIds,
       remoteIds: remoteIds,
+      pruneMissing: pull.trustworthyForPruning,
     );
     if (!probes) return merged;
     try {
@@ -902,33 +1039,36 @@ class AgentDockService {
 
   /// Drop local chats deleted remotely, and any leftover row whose host record
   /// is gone (with a short grace window for brand-new unpushed agents).
+  ///
+  /// [pruneMissing] gates only the second, inferred case. A tombstone is an
+  /// explicit "this was deleted" and is always honoured; "no record came back"
+  /// is a guess, and an empty or partial read of `agents/` makes it a wrong
+  /// one that costs the user every chat on the host.
   Future<int> _pruneDeletedLocals({
-    required Host host,
+    required List<Chat> chats,
     required Set<String> deletedIds,
     required Set<String> remoteIds,
+    required bool pruneMissing,
   }) async {
-    final repos = await _db.listRepos(hostId: host.id);
     var pruned = 0;
     final now = DateTime.now();
-    for (final repo in repos) {
-      final chats = await _db.listChats(repo.id);
-      for (final chat in chats) {
-        final tombstoned = deletedIds.contains(chat.id);
-        final missing = !remoteIds.contains(chat.id);
-        if (!tombstoned && !missing) continue;
-        if (!tombstoned && missing) {
-          // Brand-new local create may not have landed on the host yet.
-          final age = now.difference(chat.createdAt);
-          if (age < const Duration(minutes: 2)) continue;
-        }
-        await _db.deleteChat(chat.id);
-        _pushedLines.remove(chat.id);
-        _pushedPrefixHash.remove(chat.id);
-        _dirtyChats.remove(chat.id);
-        _pushTimers.remove(chat.id)?.cancel();
-        onChatRemoved?.call(chat.id);
-        pruned++;
+    for (final chat in chats) {
+      final tombstoned = deletedIds.contains(chat.id);
+      final missing = !remoteIds.contains(chat.id);
+      if (!tombstoned && !missing) continue;
+      if (!tombstoned) {
+        if (!pruneMissing) continue;
+        // Brand-new local create may not have landed on the host yet.
+        final age = now.difference(chat.createdAt);
+        if (age < const Duration(minutes: 2)) continue;
       }
+      await _db.deleteChat(chat.id);
+      _pushedLines.remove(chat.id);
+      _pushedPrefixHash.remove(chat.id);
+      _dirtyChats.remove(chat.id);
+      _pushTimers.remove(chat.id)?.cancel();
+      onChatRemoved?.call(chat.id);
+      pruned++;
     }
     return pruned;
   }
