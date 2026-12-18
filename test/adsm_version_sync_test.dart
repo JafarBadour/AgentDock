@@ -89,6 +89,38 @@ void main() {
     // run, so a reconnect cannot make the agent answer the same question
     // twice. No new method — the behaviour rides `session.prompt`, which is
     // why the version had to move for hosts to receive it.
+    // 0.7.14 adds `lastEventAgeSec` to the agent snapshot — how long the
+    // worker has produced nothing — so a device can show a `running` that
+    // outlived its work as idle. No new method; the field rides
+    // `agents.list`, which is why the version had to move.
+    '0.7.14': [
+      'agents.delete',
+      'agents.ensure',
+      'agents.list',
+      'agents.stop',
+      'archon.log',
+      'archon.relay',
+      'archon.reply',
+      'archon.routes',
+      'chats.fork',
+      'chats.notify',
+      'daemon.shutdown',
+      'daemon.status',
+      'ping',
+      'schedules.delete',
+      'schedules.list',
+      'schedules.run_now',
+      'schedules.upsert',
+      'session.cancel',
+      'session.prompt',
+      'session.refresh_models',
+      'session.respond_permission',
+      'session.set_mode',
+      'session.set_model',
+      'session.subscribe',
+      'transcript.pull',
+      'transcript.sync',
+    ],
     '0.7.13': [
       'agents.delete',
       'agents.ensure',

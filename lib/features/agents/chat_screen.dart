@@ -2262,81 +2262,116 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
 
     return Padding(
       padding: const EdgeInsets.only(bottom: 8),
-      child: Row(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        mainAxisSize: MainAxisSize.min,
         children: [
-          AnimatedBuilder(
-            animation: _voicePulse,
-            builder: (context, child) {
-              final t = _voicePulse.value;
-              return Container(
-                width: 10,
-                height: 10,
-                decoration: BoxDecoration(
-                  shape: BoxShape.circle,
-                  color: (cancel ? theme.colorScheme.error : Colors.red)
-                      .withValues(alpha: 0.45 + 0.55 * t),
-                  boxShadow: [
-                    BoxShadow(
-                      color: Colors.red.withValues(alpha: 0.25 + 0.35 * t),
-                      blurRadius: 6 + 8 * t,
-                      spreadRadius: 1 + 2 * t,
+          Row(
+            children: [
+              AnimatedBuilder(
+                animation: _voicePulse,
+                builder: (context, child) {
+                  final t = _voicePulse.value;
+                  return Container(
+                    width: 10,
+                    height: 10,
+                    decoration: BoxDecoration(
+                      shape: BoxShape.circle,
+                      color: (cancel ? theme.colorScheme.error : Colors.red)
+                          .withValues(alpha: 0.45 + 0.55 * t),
+                      boxShadow: [
+                        BoxShadow(
+                          color: Colors.red.withValues(alpha: 0.25 + 0.35 * t),
+                          blurRadius: 6 + 8 * t,
+                          spreadRadius: 1 + 2 * t,
+                        ),
+                      ],
                     ),
-                  ],
+                  );
+                },
+              ),
+              const SizedBox(width: 8),
+              Text(
+                _fmtVoiceElapsed(_voiceElapsedSec),
+                style: theme.textTheme.labelLarge?.copyWith(
+                  fontFeatures: const [FontFeature.tabularFigures()],
+                  fontWeight: FontWeight.w700,
                 ),
-              );
-            },
-          ),
-          const SizedBox(width: 8),
-          Text(
-            _fmtVoiceElapsed(_voiceElapsedSec),
-            style: theme.textTheme.labelLarge?.copyWith(
-              fontFeatures: const [FontFeature.tabularFigures()],
-              fontWeight: FontWeight.w700,
-            ),
-          ),
-          const SizedBox(width: 12),
-          Expanded(
-            child: Text(
-              label,
-              style: theme.textTheme.labelMedium?.copyWith(
-                color: cancel
-                    ? theme.colorScheme.error
-                    : theme.colorScheme.onSurfaceVariant,
-                fontWeight: FontWeight.w600,
               ),
-            ),
-          ),
-          if (!locked && !cancel)
-            Opacity(
-              opacity: (_voiceDragDx / _voiceCancelThreshold).clamp(0.0, 1.0),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Icon(
-                    Icons.chevron_left,
-                    size: 18,
-                    color: theme.colorScheme.error,
+              const SizedBox(width: 12),
+              Expanded(
+                child: Text(
+                  label,
+                  style: theme.textTheme.labelMedium?.copyWith(
+                    color: cancel
+                        ? theme.colorScheme.error
+                        : theme.colorScheme.onSurfaceVariant,
+                    fontWeight: FontWeight.w600,
                   ),
-                  Text(
-                    'Cancel',
-                    style: theme.textTheme.labelSmall?.copyWith(
-                      color: theme.colorScheme.error,
-                    ),
+                ),
+              ),
+              if (!locked && !cancel)
+                Opacity(
+                  opacity: (_voiceDragDx / _voiceCancelThreshold).clamp(
+                    0.0,
+                    1.0,
                   ),
-                ],
-              ),
-            ),
-          if (lockHint || locked)
-            Padding(
-              padding: const EdgeInsets.only(left: 8),
-              child: Icon(
-                Icons.lock,
-                size: 16,
-                color: theme.colorScheme.primary,
-              ),
-            ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(
+                        Icons.chevron_left,
+                        size: 18,
+                        color: theme.colorScheme.error,
+                      ),
+                      Text(
+                        'Cancel',
+                        style: theme.textTheme.labelSmall?.copyWith(
+                          color: theme.colorScheme.error,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              if (lockHint || locked)
+                Padding(
+                  padding: const EdgeInsets.only(left: 8),
+                  child: Icon(
+                    Icons.lock,
+                    size: 16,
+                    color: theme.colorScheme.primary,
+                  ),
+                ),
+            ],
+          ),
+          _liveWordsPreview(theme),
         ],
       ),
+    );
+  }
+
+  /// The words recognised so far, under the recording row while the mic is
+  /// held. Without this nothing showed until release, so a long dictation
+  /// was a leap of faith — and a misheard opening went unnoticed until the
+  /// whole thing landed in the composer.
+  Widget _liveWordsPreview(ThemeData theme) {
+    return ValueListenableBuilder<String>(
+      valueListenable: _speech.liveWords,
+      builder: (context, words, _) {
+        final tail = GcpSpeechService.tailForPreview(words);
+        if (tail.isEmpty) return const SizedBox.shrink();
+        return Padding(
+          padding: const EdgeInsets.only(top: 6, left: 18),
+          child: Text(
+            tail,
+            maxLines: 3,
+            overflow: TextOverflow.ellipsis,
+            style: theme.textTheme.bodyMedium?.copyWith(
+              color: theme.colorScheme.onSurfaceVariant,
+            ),
+          ),
+        );
+      },
     );
   }
 

@@ -605,9 +605,16 @@ class Worker:
         self._turn_task: Optional[asyncio.Task[None]] = None
         # Used by the daemon idle reaper (monotonic seconds).
         self.last_activity = time.monotonic()
+        # The last thing the agent said or did, text included. Devices read
+        # its age off the snapshot to tell a turn that is still producing
+        # from one whose `running` outlived the work — the status flag stays
+        # up when an agent process dies or a turn ends without the journal
+        # saying so, and a spinner that never stops reads as "still going".
+        self.last_event = time.monotonic()
 
     def touch_activity(self) -> None:
         self.last_activity = time.monotonic()
+        self.last_event = time.monotonic()
 
     def _hydrate_launch_fields(self) -> None:
         """Fill cwd/binary/provider from the on-disk agent record when missing."""
@@ -693,6 +700,7 @@ class Worker:
             "loadSession": self.load_session,
             "lastError": self.last_error,
             "tmuxSession": paths.tmux_session_name(self.chat_id),
+            "lastEventAgeSec": int(time.monotonic() - self.last_event),
         }
 
     async def ensure(
@@ -2065,6 +2073,7 @@ class Worker:
             await self._set_status(self.chat_id, protocol.STATUS_RUNNING, None)
 
     async def _emit_event(self, kind: str, **payload: Any) -> None:
+        self.last_event = time.monotonic()
         if kind not in ("text", "thought", "activity"):
             self.touch_activity()
         turn = self._turn_assistant_id
