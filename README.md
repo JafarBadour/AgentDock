@@ -91,6 +91,25 @@ irm https://raw.githubusercontent.com/JafarBadour/AgentDock/main/scripts/windows
 
 Details: [`scripts/README.md`](scripts/README.md).
 
+## Releases
+
+Tagging `vX.Y.Z` builds Android, macOS, Windows, Linux and unsigned iOS, after
+`flutter analyze`, `flutter test` and the host suite pass — the tag cannot
+publish artifacts from code CI has not checked. The app's version comes from the
+tag; **ADSM's `0.7.x` is a separate number** and must bump whenever host
+behaviour changes, or already-provisioned hosts are judged up to date and never
+receive the new daemon.
+
+Downloading a macOS build: unless the release says it is notarized, macOS
+quarantines it and reports the app as *"damaged"*. After unzipping:
+
+```bash
+xattr -d com.apple.quarantine /Applications/AgentHorde.app
+```
+
+Full process, signing keys and the secrets CI expects:
+[`docs/RELEASE.md`](docs/RELEASE.md).
+
 ## Security
 
 - Secrets only in `flutter_secure_storage` (Android Keystore / iOS Keychain)
@@ -124,13 +143,18 @@ Use JDK 17+ for Android Gradle if your machine requires it.
 ```bash
 flutter test
 
-# ADSM. tests/ has no __init__.py, so name the modules rather than discovering.
-cd host && PYTHONPATH="$PWD/..:$PWD" python3 -m unittest \
-  adsm.tests.test_fork adsm.tests.test_images adsm.tests.test_multi_device \
-  adsm.tests.test_process_hygiene adsm.tests.test_protocol \
-  adsm.tests.test_transcript adsm.tests.test_worker_codex \
-  adsm.tests.test_worker_hydrate adsm.test_config_options
+# ADSM + Archon. What CI runs; pytest discovers, so a new test file needs no
+# edit here. Run from host/ with the repo root on PYTHONPATH — tests/ has no
+# __init__.py, and some modules import `host.…`.
+cd host && PYTHONPATH="$PWD/..:$PWD" python3 -m pytest -q
+
+# pip install pytest, if you don't have it. `python3 -m unittest` can run
+# individual modules but skips adsm/tests/conftest.py, whose autouse fixture
+# repoints HOME — several tests then persist into your real ~/.agentdock.
 ```
+
+Both run on every pull request, plus `flutter analyze` — see
+[`docs/RELEASE.md`](docs/RELEASE.md#what-ci-checks) for the analyzer baseline.
 
 ## Layout
 
@@ -142,6 +166,7 @@ scripts/           Remote installers (cursor-acp, claude-acp, codex-acp, install
 test/              Dart tests
 integration_test/  Dart integration tests
 tool/              Dev utilities (ACP model probe)
+docs/              Release process, Archon design notes, reviews
 binaries/          Local build artifacts (gitignored)
 ```
 
