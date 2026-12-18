@@ -76,6 +76,47 @@ void main() {
     expect(find.text('Exploring 8 files…'), findsOneWidget);
   });
 
+  testWidgets('it grows with the text scale instead of clipping the label', (
+    tester,
+  ) async {
+    // The strip is one line of text inside 32 fixed pixels, so at the
+    // accessibility sizes it clipped the very label that says what the agent
+    // is doing. [TranscriptView.overlayHeight] has to be handed the same
+    // number, or the newest transcript line hides behind the strip.
+    Future<double> heightAt(double scale) async {
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildAppTheme(),
+          home: MediaQuery(
+            data: MediaQueryData(textScaler: TextScaler.linear(scale)),
+            child: Scaffold(
+              backgroundColor: AppColors.deep,
+              body: Column(
+                children: const [
+                  Spacer(),
+                  AgentActivityStrip(
+                    animate: false,
+                    label: Text('Ran a command…'),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      );
+      return tester.getSize(find.byType(AgentActivityStrip)).height;
+    }
+
+    expect(await heightAt(1), AgentActivityStrip.height);
+    final big = await heightAt(2);
+    expect(big, greaterThan(AgentActivityStrip.height));
+    expect(tester.takeException(), isNull);
+
+    // And the published height matches what it actually lays out at.
+    final context = tester.element(find.byType(AgentActivityStrip));
+    expect(AgentActivityStrip.heightFor(context), big);
+  });
+
   testWidgets('settles when the dots are off', (tester) async {
     await tester.pumpWidget(
       _host(const AgentActivityStrip(animate: false, label: Text('Thinking…'))),

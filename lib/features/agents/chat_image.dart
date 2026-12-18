@@ -178,15 +178,38 @@ class _ChatImageState extends ConsumerState<ChatImage> {
 
     final inline = _inline;
     final path = _localPath;
+    // The box is at most [kChatImageMaxHeight] tall, so decode to that and no
+    // more: a 16 MP JPEG an agent posted decoded full-size is hundreds of MB
+    // resident and evicts every other row's bitmap from the image cache.
+    final maxPx = (kChatImageMaxHeight * MediaQuery.devicePixelRatioOf(context))
+        .round();
     if (inline != null) {
       return _frame(
-        Image.memory(inline, fit: BoxFit.contain, errorBuilder: _broken),
+        Image(
+          image: ResizeImage(
+            MemoryImage(inline),
+            height: maxPx,
+            policy: ResizeImagePolicy.fit,
+            allowUpscaling: false,
+          ),
+          fit: BoxFit.contain,
+          errorBuilder: _broken,
+        ),
         onTap: null,
       );
     }
     if (path != null) {
       return _frame(
-        Image.file(File(path), fit: BoxFit.contain, errorBuilder: _broken),
+        Image(
+          image: ResizeImage(
+            FileImage(File(path)),
+            height: maxPx,
+            policy: ResizeImagePolicy.fit,
+            allowUpscaling: false,
+          ),
+          fit: BoxFit.contain,
+          errorBuilder: _broken,
+        ),
         onTap: _open,
       );
     }

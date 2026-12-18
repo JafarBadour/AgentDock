@@ -16,6 +16,7 @@ import '../../data/models/host.dart';
 import '../../data/models/repo.dart';
 import '../../data/secure/safe_log.dart';
 import '../../services/chat_session_runtime.dart';
+import 'agent_row_activity.dart';
 import 'agent_status_indicators.dart';
 import 'new_agent_flow.dart';
 
@@ -813,9 +814,11 @@ class _NestedAgentRow extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return ListenableBuilder(
-      listenable: runtime ?? Listenable.merge(const []),
-      builder: (context, _) => _build(context),
+    // Coalesced: listening to the runtime itself rebuilt this row on every
+    // raw ACP delta, dozens a second, while the chat beside it streamed.
+    return AgentRowActivityBuilder(
+      runtime: runtime,
+      builder: _build,
     );
   }
 
@@ -863,12 +866,12 @@ class _NestedAgentRow extends StatelessWidget {
     if (choice == 'delete') onDelete();
   }
 
-  Widget _build(BuildContext context) {
+  Widget _build(BuildContext context, AgentRowActivity activity) {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
-    final working = runtime?.isWorking ?? false;
-    final live = runtime != null && !runtime!.closed && !runtime!.reconnecting;
-    final reconnecting = runtime?.reconnecting ?? false;
+    final working = activity.working;
+    final live = activity.live;
+    final reconnecting = activity.reconnecting;
     final Color rowColor;
     if (selected) {
       rowColor = AppColors.agentSelected;
@@ -1186,9 +1189,11 @@ class _PhoneChatCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return ListenableBuilder(
-      listenable: runtime ?? Listenable.merge(const []),
-      builder: (context, _) => _build(context),
+    // Coalesced: listening to the runtime itself rebuilt this row on every
+    // raw ACP delta, dozens a second, while the chat beside it streamed.
+    return AgentRowActivityBuilder(
+      runtime: runtime,
+      builder: _build,
     );
   }
 
@@ -1236,12 +1241,12 @@ class _PhoneChatCard extends StatelessWidget {
     if (choice == 'delete') onDelete();
   }
 
-  Widget _build(BuildContext context) {
+  Widget _build(BuildContext context, AgentRowActivity activity) {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
-    final working = runtime?.isWorking ?? false;
-    final live = runtime != null && !runtime!.closed && !runtime!.reconnecting;
-    final reconnecting = runtime?.reconnecting ?? false;
+    final working = activity.working;
+    final live = activity.live;
+    final reconnecting = activity.reconnecting;
     final Color rowColor;
     if (selected) {
       rowColor = AppColors.agentSelected;
@@ -1334,11 +1339,10 @@ class _PhoneChatCard extends StatelessWidget {
                   const SizedBox(height: 6),
                   Builder(
                     builder: (context) {
-                      final explore = runtime?.turnExploreStats;
-                      if (explore != null && explore.isNotEmpty) {
+                      if (activity.hasExplore) {
                         return ExploreStatsLabel(
-                          files: explore.fileCount,
-                          searches: explore.searchCount,
+                          files: activity.exploreFiles,
+                          searches: activity.exploreSearches,
                           showEllipsis: true,
                           style: theme.textTheme.labelSmall?.copyWith(
                             color: AppColors.accent.withValues(alpha: 0.9),

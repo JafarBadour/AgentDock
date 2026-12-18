@@ -395,4 +395,69 @@ void main() {
       expect(entries.single.tool, isNull);
     });
   });
+
+  group('transcriptBlocksCacheKey', () {
+    // The key used to fingerprint only the last entry, so anything that
+    // settled *behind* the newest row kept painting its old state.
+    test('a parallel tool finishing behind the tail changes the key', () {
+      final tail = _tool('t-tail', status: 'in_progress');
+      final before = [
+        _user('u1'),
+        _tool('t-a', status: 'in_progress'),
+        _tool('t-b', status: 'in_progress'),
+        tail,
+      ];
+      final after = [
+        _user('u1'),
+        _tool('t-a', status: 'completed'),
+        _tool('t-b', status: 'in_progress'),
+        tail,
+      ];
+      expect(
+        transcriptBlocksCacheKey(before, openTurnActive: true),
+        isNot(transcriptBlocksCacheKey(after, openTurnActive: true)),
+      );
+    });
+
+    test('a turn backfilled above the tail changes the key', () {
+      // Reconnect replay inserts older rows; the tail entry, its length and
+      // the entry count past the insert are all unchanged for the old key.
+      final thin = [_user('u1'), _assistant('a1', 'ok'), _user('u2')];
+      final backfilled = [
+        _user('u1'),
+        _assistant('a-replayed', 'ok'),
+        _user('u2'),
+      ];
+      expect(
+        transcriptBlocksCacheKey(thin, openTurnActive: false),
+        isNot(transcriptBlocksCacheKey(backfilled, openTurnActive: false)),
+      );
+    });
+
+    test('an unchanged transcript still memoizes', () {
+      final entries = [
+        _user('u1'),
+        _tool('t-a'),
+        _tool('t-b'),
+        _assistant('a1'),
+      ];
+      expect(
+        transcriptBlocksCacheKey(entries, openTurnActive: false),
+        transcriptBlocksCacheKey(
+          [_user('u1'), _tool('t-a'), _tool('t-b'), _assistant('a1')],
+          openTurnActive: false,
+        ),
+      );
+    });
+
+    test('streaming stdout growth stays in the same bucket', () {
+      // What the bucketing is for: live output must not rebuild every block.
+      final a = [_user('u1'), _tool('t-a', output: 'x' * 100)];
+      final b = [_user('u1'), _tool('t-a', output: 'x' * 200)];
+      expect(
+        transcriptBlocksCacheKey(a, openTurnActive: true),
+        transcriptBlocksCacheKey(b, openTurnActive: true),
+      );
+    });
+  });
 }

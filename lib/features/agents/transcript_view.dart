@@ -144,15 +144,36 @@ class _TranscriptViewState extends State<TranscriptView> {
   /// Committed block list last handed to [warmChatMarkdown].
   List<ChatBlock>? _warmedBlocks;
 
-  /// Parse every committed message on a background isolate, so rows only
+  /// Block keys already warmed, for the blocks currently resident.
+  ///
+  /// Rebuilt from each snapshot rather than grown forever, so it stays the
+  /// size of the transcript window and history paged back in is re-warmed
+  /// (the parse cache is LRU and may have dropped it).
+  Set<String> _warmedKeys = const {};
+
+  /// Parse newly committed messages on a background isolate, so rows only
   /// pay for text layout when they scroll in.
+  ///
+  /// Only the blocks this snapshot added are warmed. Rescanning all of
+  /// history — `displayText`'s `replaceAll`, `listRefs`' `allMatches` and the
+  /// auto-run prefix match, per message — ran on *every* committed message,
+  /// so a long chat paid O(history) regex work per reply; the parse cache then
+  /// threw almost all of it away as already-present.
   void _warmMarkdown(TranscriptSnapshot snap) {
     if (identical(_warmedBlocks, snap.blocks)) return;
     _warmedBlocks = snap.blocks;
-    final texts = <String>[
-      for (final b in snap.blocks)
-        if (b.entry?.message case final m?) ChatBubble.bodyTextFor(m.role, m.content),
-    ];
+    final nextKeys = <String>{};
+    final texts = <String>[];
+    for (final b in snap.blocks) {
+      final key = b.key;
+      final fresh = nextKeys.add(key) && !_warmedKeys.contains(key);
+      if (!fresh) continue;
+      final m = b.entry?.message;
+      if (m == null) continue;
+      texts.add(ChatBubble.bodyTextFor(m.role, m.content, id: m.id));
+    }
+    _warmedKeys = nextKeys;
+    if (texts.isEmpty) return;
     unawaited(warmChatMarkdown(texts));
   }
 
@@ -213,10 +234,46 @@ class _TranscriptViewState extends State<TranscriptView> {
         hasMoreOlder: live.hasMoreOlder,
       );
     }
-    final delta = (live.blocks.length + live.tailCount) -
-        (next.blocks.length + next.tailCount);
-    _newWhileFrozen.value = delta < 0 ? 0 : delta;
+    // Rows merged in by a "load earlier" are painted, so they are seen, not
+    // new — recording them silently first is what keeps a prepend from
+    // cancelling out the badge.
+    _recordRows(next, count: false);
+    _recordRows(live, count: true);
     if (!identical(next, frozen)) setState(() => _frozen = next);
+  }
+
+  /// Row identities the reader has already been shown (or already counted).
+  Set<String> _seenRows = const {};
+
+  /// Row identity for the badge: the id, without the row-kind prefix.
+  ///
+  /// A queued prompt and the user bubble it is promoted into are one row to
+  /// the reader (`queued:<id>` → `entry:<id>`); counting both reported two new
+  /// messages for one.
+  static String _rowIdentity(Key key) {
+    final s = key is ValueKey<String> ? key.value : key.toString();
+    final colon = s.indexOf(':');
+    return colon < 0 ? s : s.substring(colon + 1);
+  }
+
+  /// Fold [snap]'s rows into [_seenRows], bumping the badge for rows that are
+  /// new when [count].
+  ///
+  /// Counting by identity rather than by `blocks.length + tailCount` is the
+  /// whole fix: a streamed reply *moves* from the tail into the block list
+  /// when it commits, so the arithmetic difference was zero and the badge read
+  /// 0 for a reply that had fully landed. An identity, once counted, stays
+  /// counted until the reader comes back to the live end.
+  void _recordRows(TranscriptSnapshot snap, {required bool count}) {
+    final rows = snap.tailCount + snap.blocks.length;
+    if (rows == 0) return;
+    final seen = _seenRows.isEmpty ? <String>{} : _seenRows;
+    var added = 0;
+    for (var i = 0; i < rows; i++) {
+      if (seen.add(_rowIdentity(_keyAt(snap, i))) && count) added++;
+    }
+    _seenRows = seen;
+    if (added > 0) _newWhileFrozen.value += added;
   }
 
   void _setFollowing(bool follow) {
@@ -225,8 +282,11 @@ class _TranscriptViewState extends State<TranscriptView> {
     setState(() {
       // Freezing keeps the live rows' text fixed (no re-parse); shimmer and
       // auto-expand are driven by [_following] instead.
-      _frozen = follow ? null : widget.snapshot.value;
-      if (follow) _newWhileFrozen.value = 0;
+      final frozen = follow ? null : widget.snapshot.value;
+      _frozen = frozen;
+      _newWhileFrozen.value = 0;
+      _seenRows = const {};
+      if (frozen != null) _recordRows(frozen, count: false);
     });
   }
 
@@ -407,7 +467,55 @@ class _TranscriptViewState extends State<TranscriptView> {
         onTap: widget.onLoadOlder,
       );
     }
-    return KeyedSubtree(key: key, child: RepaintBoundary(child: body));
+    // Who is speaking is the one thing a screen reader could not recover from
+    // this list: user and agent bubbles differ only by fill colour and inset,
+    // so the whole transcript read as one undifferentiated stream of text.
+    final label = _rowSemanticsLabel(snap, i);
+    return KeyedSubtree(
+      key: key,
+      child: RepaintBoundary(
+        child: label == null
+            ? body
+            : Semantics(container: true, label: label, child: body),
+      ),
+    );
+  }
+
+  /// "You said" / "Agent said" / … for the row at list [index].
+  ///
+  /// Null where the row's own widget already announces itself — [ThinkingFold]
+  /// and [ToolCallGroupCard] carry a `button` + expanded state, and a second
+  /// container label over them would just be read twice.
+  String? _rowSemanticsLabel(TranscriptSnapshot snap, int index) {
+    final tail = snap.tailCount;
+    if (index < tail) {
+      final chrono = tail - 1 - index;
+      var cursor = 0;
+      if (snap.hasLiveThinking) {
+        if (chrono == cursor) return null;
+        cursor++;
+      }
+      if (snap.hasLiveAssistant) {
+        if (chrono == cursor) {
+          return snap.streaming ? 'Agent is replying' : 'Agent said';
+        }
+        cursor++;
+      }
+      return 'You said, queued';
+    }
+    final b = index - tail;
+    if (b >= snap.blocks.length) return null; // "load earlier" button
+    final block = snap.blocks[snap.blocks.length - 1 - b];
+    if (block.thinkingOnly != null) return null;
+    if (block.tools != null) return null;
+    final entry = block.entry;
+    if (entry?.tool != null) return null;
+    return switch (entry?.message?.role) {
+      MessageRole.user => 'You said',
+      MessageRole.assistant => 'Agent said',
+      MessageRole.system => 'Note',
+      _ => null,
+    };
   }
 
   Widget _buildTailRow(TranscriptSnapshot snap, int chrono) {
@@ -438,6 +546,7 @@ class _TranscriptViewState extends State<TranscriptView> {
       role: MessageRole.user,
       text: m.content,
       at: m.createdAt,
+      messageId: m.id,
       queued: true,
     );
   }
@@ -474,7 +583,12 @@ class _TranscriptViewState extends State<TranscriptView> {
       );
     } else {
       final m = block.entry!.message!;
-      final bubble = ChatBubble(role: m.role, text: m.content, at: m.createdAt);
+      final bubble = ChatBubble(
+        role: m.role,
+        text: m.content,
+        at: m.createdAt,
+        messageId: m.id,
+      );
       final thinking = block.thinking;
       body = (thinking != null && thinking.isNotEmpty)
           ? Column(
@@ -646,37 +760,44 @@ class _ThinkingFoldState extends State<ThinkingFold> {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  InkWell(
-                    borderRadius: BorderRadius.circular(8),
-                    onTap: () => setState(() => _expanded = !_expanded),
-                    child: Row(
-                      children: [
-                        Icon(
-                          Icons.psychology_alt_outlined,
-                          size: 16,
-                          color: labelColor,
-                        ),
-                        const SizedBox(width: 6),
-                        Expanded(
-                          child: Shimmer(
-                            enabled: widget.streaming && widget.animate,
-                            child: Text(
-                              widget.streaming ? 'Thinking…' : 'Thinking',
-                              style: theme.textTheme.labelMedium?.copyWith(
-                                color: labelColor,
-                                fontWeight: FontWeight.w600,
+                  Semantics(
+                    button: true,
+                    expanded: _expanded,
+                    label: widget.streaming
+                        ? 'Agent reasoning, in progress'
+                        : 'Agent reasoning',
+                    child: InkWell(
+                      borderRadius: BorderRadius.circular(8),
+                      onTap: () => setState(() => _expanded = !_expanded),
+                      child: Row(
+                        children: [
+                          Icon(
+                            Icons.psychology_alt_outlined,
+                            size: 16,
+                            color: labelColor,
+                          ),
+                          const SizedBox(width: 6),
+                          Expanded(
+                            child: Shimmer(
+                              enabled: widget.streaming && widget.animate,
+                              child: Text(
+                                widget.streaming ? 'Thinking…' : 'Thinking',
+                                style: theme.textTheme.labelMedium?.copyWith(
+                                  color: labelColor,
+                                  fontWeight: FontWeight.w600,
+                                ),
                               ),
                             ),
                           ),
-                        ),
-                        Icon(
-                          _expanded
-                              ? Icons.expand_less_rounded
-                              : Icons.expand_more_rounded,
-                          size: 18,
-                          color: labelColor,
-                        ),
-                      ],
+                          Icon(
+                            _expanded
+                                ? Icons.expand_less_rounded
+                                : Icons.expand_more_rounded,
+                            size: 18,
+                            color: labelColor,
+                          ),
+                        ],
+                      ),
                     ),
                   ),
                   if (_expanded) ...[
@@ -711,6 +832,7 @@ class ChatBubble extends StatelessWidget {
     this.streaming = false,
     this.queued = false,
     this.at,
+    this.messageId,
   });
 
   final MessageRole role;
@@ -719,25 +841,73 @@ class ChatBubble extends StatelessWidget {
   final bool queued;
   final DateTime? at;
 
+  /// Memo key for [derive]. Null for the streaming tail, whose text grows on
+  /// every flush and would otherwise fill the cache with its own prefixes.
+  final String? messageId;
+
+  /// Everything a bubble derives from raw message content.
+  ///
+  /// `build` used to run `listRefs` (a regex `allMatches`), `displayText` (a
+  /// `replaceAll` of the same regex), the auto-run prefix match *and*
+  /// `bodyTextFor` — which repeats the last two — on every row build, i.e.
+  /// on every scroll frame that recycled the row. One pass now, memoized by
+  /// message id.
+  static ({String body, List<ChatImageRef> images, int? autoNumber}) derive(
+    MessageRole role,
+    String text, {
+    String? id,
+  }) {
+    if (id == null) return _derive(role, text);
+    // Length is part of the key so a streamed segment that grows under one id
+    // is not served its own prefix.
+    final key = '$id|${text.length}';
+    final hit = _deriveCache[key];
+    if (hit != null) return hit;
+    final value = _derive(role, text);
+    // Plain bound, not LRU: this is a parse of the resident window, and the
+    // markdown AST cache behind it is what actually costs memory.
+    if (_deriveCache.length > 600) _deriveCache.clear();
+    return _deriveCache[key] = value;
+  }
+
+  static final _deriveCache =
+      <String, ({String body, List<ChatImageRef> images, int? autoNumber})>{};
+
+  static ({String body, List<ChatImageRef> images, int? autoNumber}) _derive(
+    MessageRole role,
+    String text,
+  ) {
+    if (role == MessageRole.system) {
+      return (
+        body: HostNoticeMessage.display(text),
+        images: const <ChatImageRef>[],
+        autoNumber: null,
+      );
+    }
+    final stripped = ChatImageCodec.displayText(text);
+    if (role != MessageRole.user) {
+      return (body: stripped, images: const <ChatImageRef>[], autoNumber: null);
+    }
+    return (
+      body: AutoRunTag.displayBody(stripped),
+      images: ChatImageCodec.listRefs(text),
+      autoNumber: AutoRunTag.parseNumber(stripped),
+    );
+  }
+
   /// Exactly the markdown this bubble renders for [text] — also what
   /// [TranscriptView] pre-parses in the background.
-  static String bodyTextFor(MessageRole role, String text) {
-    if (role == MessageRole.system) return HostNoticeMessage.display(text);
-    final stripped = ChatImageCodec.displayText(text);
-    return role == MessageRole.user
-        ? AutoRunTag.displayBody(stripped)
-        : stripped;
-  }
+  static String bodyTextFor(MessageRole role, String text, {String? id}) =>
+      derive(role, text, id: id).body;
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final isUser = role == MessageRole.user;
-    final imageRefs =
-        isUser ? ChatImageCodec.listRefs(text) : const <ChatImageRef>[];
-    final stripped = ChatImageCodec.displayText(text);
-    final autoNumber = isUser ? AutoRunTag.parseNumber(stripped) : null;
-    final bodyText = bodyTextFor(role, text);
+    final derived = derive(role, text, id: messageId);
+    final imageRefs = derived.images;
+    final autoNumber = derived.autoNumber;
+    final bodyText = derived.body;
 
     if (role == MessageRole.system) {
       // A host notice is the host speaking, not the agent thinking — give it
@@ -774,7 +944,10 @@ class ChatBubble extends StatelessWidget {
 
     final desktop = useDesktopShell(context);
     final onText = isUser ? AppColors.onBubbleUser : AppColors.chatAgentText;
-    final metaColor = AppColors.chatMeta;
+    // The user pill is lighter than the canvas, so the shared meta grey fell
+    // to 4.17:1 inside it.
+    final metaColor =
+        isUser ? AppColors.chatMetaOnBubble : AppColors.chatMeta;
     final bodyStyle = theme.textTheme.bodyMedium?.copyWith(
       color: onText,
       height: 1.45,
@@ -918,11 +1091,15 @@ class _MetaIconButton extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    // 28 px is under the minimum touch target on both phone platforms, and
+    // these sit directly under the message text where a mis-hit lands on the
+    // transcript instead. Desktop keeps the dense version.
+    final min = useDesktopShell(context) ? 28.0 : 44.0;
     return IconButton(
       tooltip: tooltip,
       visualDensity: VisualDensity.compact,
       padding: EdgeInsets.zero,
-      constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
+      constraints: BoxConstraints(minWidth: min, minHeight: min),
       onPressed: onPressed,
       icon: Icon(icon, size: size, color: color.withValues(alpha: 0.85)),
     );
@@ -954,6 +1131,36 @@ class _BubbleImages extends StatefulWidget {
   State<_BubbleImages> createState() => _BubbleImagesState();
 }
 
+/// The app documents directory, resolved once per process.
+///
+/// Every bubble with an attachment used to `await
+/// getApplicationDocumentsDirectory()` — a platform-channel round trip — and
+/// then `setState` with the answer, on each row that scrolled in. The path
+/// cannot change while the app runs, so the first row pays for it and the
+/// rest read it synchronously in `build`.
+abstract final class ChatDocumentsDir {
+  static String? _path;
+  static Future<String>? _inFlight;
+
+  /// Null until [ensure] has completed at least once.
+  static String? get path => _path;
+
+  static Future<String> ensure() {
+    final known = _path;
+    if (known != null) return Future<String>.value(known);
+    return _inFlight ??= getApplicationDocumentsDirectory().then((dir) {
+      _inFlight = null;
+      return _path = dir.path;
+    });
+  }
+
+  @visibleForTesting
+  static set debugPath(String? value) {
+    _path = value;
+    _inFlight = null;
+  }
+}
+
 class _BubbleImagesState extends State<_BubbleImages> {
   List<String?> _paths = const [];
 
@@ -979,15 +1186,25 @@ class _BubbleImagesState extends State<_BubbleImages> {
     if (!same) _resolve();
   }
 
-  Future<void> _resolve() async {
-    final docs = await getApplicationDocumentsDirectory();
-    if (!mounted) return;
-    setState(() {
-      _paths = [
+  List<String?> _pathsFor(String docs) => [
         for (final r in widget.refs)
-          r.absolutePath ?? p.join(docs.path, r.relativePath),
+          r.absolutePath ?? p.join(docs, r.relativePath),
       ];
-    });
+
+  void _resolve() {
+    final known = ChatDocumentsDir.path;
+    if (known != null) {
+      // No await, no setState: the row lays out with its thumbnails on the
+      // first frame instead of flashing a placeholder.
+      _paths = _pathsFor(known);
+      return;
+    }
+    unawaited(
+      ChatDocumentsDir.ensure().then((docs) {
+        if (!mounted) return;
+        setState(() => _paths = _pathsFor(docs));
+      }),
+    );
   }
 
   @override

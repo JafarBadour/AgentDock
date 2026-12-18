@@ -50,6 +50,52 @@ import 'transcript_view.dart';
 import '../../services/transcript_budget.dart';
 import '../../services/transcript_parse.dart';
 
+/// What a mic-button release should do, given where the recorder is.
+///
+/// Separated from the widget because the bug it fixes is invisible in the
+/// widget: the release handler used to be wired only while `_recordingVoice`,
+/// so a tap released *during* startup had no handler to run at all and the
+/// recorder came up latched on, with no Stop button anywhere.
+@visibleForTesting
+enum VoiceRelease {
+  /// Nothing is running — the press never opened the mic.
+  ignore,
+
+  /// The recorder is still starting: remember the release and apply it when
+  /// it comes up.
+  deferRelease,
+
+  /// As [deferRelease], but the finger had already slid into the cancel zone.
+  deferCancel,
+
+  /// Throw the recording away.
+  cancel,
+
+  /// Hands-free: keep recording until Stop.
+  lock,
+
+  /// Stop and transcribe.
+  finish,
+}
+
+/// Decide what a mic release means. Pure — see [VoiceRelease].
+@visibleForTesting
+VoiceRelease voiceReleaseAction({
+  required bool starting,
+  required bool recording,
+  required bool cancelArmed,
+  required bool lockArmed,
+  required bool locked,
+}) {
+  if (starting && !recording) {
+    return cancelArmed ? VoiceRelease.deferCancel : VoiceRelease.deferRelease;
+  }
+  if (!recording) return VoiceRelease.ignore;
+  if (cancelArmed) return VoiceRelease.cancel;
+  if (lockArmed || locked) return VoiceRelease.lock;
+  return VoiceRelease.finish;
+}
+
 class ChatScreen extends ConsumerStatefulWidget {
   const ChatScreen({super.key, required this.chatId});
 
@@ -421,7 +467,14 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
     }
   }
 
-  void _bindRuntime(ChatSessionRuntime runtime) {
+  /// Attach this screen to [runtime].
+  ///
+  /// [jumpToLatest] only when the user's own action caused the bind (send,
+  /// deferred flush, /compress). Every bind used to scroll to the live end,
+  /// and a bind happens on adoption too — reconnect, a sibling device
+  /// attaching, the post-frame adopt in `build` — so a reader scrolled up in
+  /// history was yanked to the bottom by a flapping bridge they could not see.
+  void _bindRuntime(ChatSessionRuntime runtime, {bool jumpToLatest = false}) {
     if (_runtimeListener != null && _runtime != null) {
       _runtime!.removeListener(_runtimeListener!);
     }
@@ -495,7 +548,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
     _publishTranscript();
     _chromeUiEpoch.value++;
     _transcriptUiEpoch.value++;
-    _jumpToLatest();
+    if (jumpToLatest) _jumpToLatest();
     // Coming back to a chat whose turn already finished should drain the queue.
     runtime.resumeOutboundQueue();
     unawaited(runtime.recoverTrailingUserPromptIfStuck());
@@ -1315,7 +1368,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
     }
     _deferredSendText = null;
     _deferredSendImages = const [];
-    _bindRuntime(runtime);
+    _bindRuntime(runtime, jumpToLatest: true);
     try {
       await runtime.enqueueOrPrompt(text, images: images);
       _jumpToLatest();
@@ -1695,7 +1748,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
     if (live != null && !live.closed) {
       setState(() => _sending = true);
       try {
-        _bindRuntime(live);
+        _bindRuntime(live, jumpToLatest: true);
         await live.enqueueOrPrompt(text, images: images);
         _jumpToLatest();
       } catch (e) {
@@ -1797,7 +1850,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
         }
         return;
       }
-      _bindRuntime(runtime);
+      _bindRuntime(runtime, jumpToLatest: true);
       const compressPrompt =
           'Summarize this conversation for a future agent that will continue '
           'the work. Include goals, decisions, open tasks, key file paths, '
@@ -2003,24 +2056,34 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
       _transcribeEpoch++;
       setState(() => _transcribingVoice = false);
     }
-    final speech = ref.read(gcpSpeechServiceProvider);
-    final available = await speech.isAvailable();
-    if (!mounted) return;
-    if (!available) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text(
-            'Speech recognition unavailable — enable mic + speech permissions.',
-          ),
-        ),
-      );
-      return;
-    }
-
+    // Armed before the first await, not after `speech.start()`: a quick tap
+    // released during the permission probe used to leave no record of the
+    // release at all, so the recorder came up to a finger that was already
+    // gone and latched on with no Stop button anywhere.
     _voiceStarting = true;
     _voiceReleasePending = false;
     _voiceCancelPending = false;
     try {
+      final speech = ref.read(gcpSpeechServiceProvider);
+      final available = await speech.isAvailable();
+      if (!mounted) return;
+      if (!available) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text(
+              'Speech recognition unavailable — enable mic + speech permissions.',
+            ),
+          ),
+        );
+        return;
+      }
+      // Released (or dragged to cancel) while we were asking — don't open the
+      // mic at all.
+      if (_voiceCancelPending || _voiceReleasePending) {
+        _voiceCancelPending = false;
+        _voiceReleasePending = false;
+        return;
+      }
       await speech.start();
       if (!mounted) {
         await speech.cancel();
@@ -2091,30 +2154,42 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
   }
 
   Future<void> _onVoicePointerUp() async {
-    if (_voiceStarting && !_recordingVoice) {
-      _voiceReleasePending = true;
-      if (_voiceCancelArmed) _voiceCancelPending = true;
-      return;
+    final action = voiceReleaseAction(
+      starting: _voiceStarting,
+      recording: _recordingVoice,
+      cancelArmed: _voiceCancelArmed,
+      lockArmed: _voiceLockArmed,
+      locked: _voiceLocked,
+    );
+    switch (action) {
+      case VoiceRelease.ignore:
+        return;
+      case VoiceRelease.deferCancel:
+        _voiceReleasePending = true;
+        _voiceCancelPending = true;
+        return;
+      case VoiceRelease.deferRelease:
+        _voiceReleasePending = true;
+        return;
+      case VoiceRelease.cancel:
+        await _cancelVoiceRecord();
+        return;
+      case VoiceRelease.lock:
+        if (!_voiceLocked) {
+          HapticFeedback.lightImpact();
+          setState(() {
+            _voiceLocked = true;
+            _voiceLockArmed = false;
+            _voiceCancelArmed = false;
+            _voiceDragDx = 0;
+            _voiceDragDy = 0;
+          });
+        }
+        return;
+      case VoiceRelease.finish:
+        await _finishVoiceRecord();
+        return;
     }
-    if (!_recordingVoice) return;
-    if (_voiceCancelArmed) {
-      await _cancelVoiceRecord();
-      return;
-    }
-    if (_voiceLockArmed || _voiceLocked) {
-      if (!_voiceLocked) {
-        HapticFeedback.lightImpact();
-        setState(() {
-          _voiceLocked = true;
-          _voiceLockArmed = false;
-          _voiceCancelArmed = false;
-          _voiceDragDx = 0;
-          _voiceDragDy = 0;
-        });
-      }
-      return;
-    }
-    await _finishVoiceRecord();
   }
 
   Future<void> _cancelVoiceRecord() async {
@@ -2500,6 +2575,14 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
     );
   }
 
+  /// Diameter of the composer's circular buttons (send / mic).
+  ///
+  /// 36 px is below every platform's minimum touch target, and these two sit
+  /// side by side at the very bottom of a phone screen where the thumb is
+  /// least accurate — a mis-hit sends instead of recording. Desktop keeps the
+  /// compact circle: the pointer is exact and the composer row is short.
+  double get _composerButtonSize => useDesktopShell(context) ? 36 : 44;
+
   /// Filled circle inside the composer: Send, Queue, or Stop.
   Widget _buildInlinePrimaryButton({
     required ThemeData theme,
@@ -2552,8 +2635,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
                   unawaited(_send());
                 },
           child: SizedBox(
-            width: 36,
-            height: 36,
+            width: _composerButtonSize,
+            height: _composerButtonSize,
             child: Center(
               child: busy
                   ? SizedBox(
@@ -2593,8 +2676,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
           child: InkWell(
             onTap: busy ? null : () => unawaited(_finishVoiceRecord()),
             child: SizedBox(
-              width: 36,
-              height: 36,
+              width: _composerButtonSize,
+              height: _composerButtonSize,
               child: Icon(
                 Icons.stop_rounded,
                 size: 20,
@@ -2611,15 +2694,14 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
       onPointerDown: busy || !_chat!.provider.isAvailable
           ? null
           : (_) => unawaited(_startVoiceHold()),
-      onPointerMove: !_recordingVoice
-          ? null
-          : (e) => _onVoiceDragUpdate(e.delta),
-      onPointerUp: !_recordingVoice
-          ? null
-          : (_) => unawaited(_onVoicePointerUp()),
-      onPointerCancel: !_recordingVoice
-          ? null
-          : (_) => unawaited(_onVoicePointerUp()),
+      // Release is always wired, never gated on [_recordingVoice]. Gating it
+      // here meant a quick tap — up before the recorder finished starting —
+      // had no handler to run, so recording latched on with no Stop button;
+      // [_onVoicePointerUp] does the gating (and defers a release that lands
+      // mid-startup).
+      onPointerMove: (e) => _onVoiceDragUpdate(e.delta),
+      onPointerUp: (_) => unawaited(_onVoicePointerUp()),
+      onPointerCancel: (_) => unawaited(_onVoicePointerUp()),
       child: AnimatedBuilder(
         animation: _voicePulse,
         builder: (context, _) {
@@ -2632,8 +2714,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
                 ? Offset(_voiceDragDx * 0.25, _voiceDragDy * 0.2)
                 : Offset.zero,
             child: SizedBox(
-              width: 36,
-              height: 36,
+              width: _composerButtonSize,
+              height: _composerButtonSize,
               child: Stack(
                 alignment: Alignment.center,
                 clipBehavior: Clip.none,
@@ -2663,8 +2745,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
                     shape: const CircleBorder(),
                     clipBehavior: Clip.antiAlias,
                     child: SizedBox(
-                      width: 36,
-                      height: 36,
+                      width: _composerButtonSize,
+                      height: _composerButtonSize,
                       child: Icon(
                         cancel ? Icons.delete_outline : Icons.mic_none_outlined,
                         size: 22,
@@ -3243,7 +3325,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
                   // Activity strip overlays the list so turn status cannot
                   // resize the scroll viewport; its height is reserved below
                   // so the newest line never hides behind it.
-                  overlayHeight: AgentActivityStrip.height,
+                  overlayHeight: AgentActivityStrip.heightFor(context),
                   overlay: ListenableBuilder(
                     listenable: _chromeUiEpoch,
                     builder: (context, _) {
@@ -3259,7 +3341,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
                 ),
               ),
               if (queue.isNotEmpty)
-                _OutboundQueueBar(
+                OutboundQueueBar(
                   queue: queue,
                   busy: streaming,
                   onForceRun: (id) => unawaited(_forceRun(messageId: id)),
@@ -3269,7 +3351,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
                   ),
                 ),
               if (runtime?.pendingPermission != null)
-                _PermissionPromptBar(
+                PermissionPromptBar(
                   request: runtime!.pendingPermission!,
                   onSelect: (optionId) {
                     runtime.resolvePermission(
@@ -3541,8 +3623,15 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
 }
 
 /// Pending outbound prompts while the agent is still on a turn.
-class _OutboundQueueBar extends StatelessWidget {
-  const _OutboundQueueBar({
+///
+/// Only the first [_inlineLimit] are listed. This bar sat in the body
+/// `Column` with no height bound, so ~8 queued follow-ups plus the keyboard
+/// squeezed the transcript to 0 px and overflowed the column — the user lost
+/// the conversation to the list of things they had asked about it.
+@visibleForTesting
+class OutboundQueueBar extends StatelessWidget {
+  const OutboundQueueBar({
+    super.key,
     required this.queue,
     required this.busy,
     required this.onForceRun,
@@ -3556,15 +3645,93 @@ class _OutboundQueueBar extends StatelessWidget {
   final VoidCallback onForceRunNext;
   final void Function(String id) onRemove;
 
+  /// Rows shown in the bar itself; the rest live behind "+N more".
+  static const int _inlineLimit = 2;
+
+  Future<void> _showAll(BuildContext context) async {
+    await showModalBottomSheet<void>(
+      context: context,
+      showDragHandle: true,
+      isScrollControlled: true,
+      builder: (ctx) {
+        final theme = Theme.of(ctx);
+        return SafeArea(
+          child: ConstrainedBox(
+            constraints: BoxConstraints(
+              maxHeight: MediaQuery.sizeOf(ctx).height * 0.7,
+            ),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(20, 0, 20, 8),
+                  child: Text(
+                    '${queue.length} queued ${queue.length == 1 ? 'message' : 'messages'}',
+                    style: theme.textTheme.titleSmall?.copyWith(
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                ),
+                Flexible(
+                  child: ListView.builder(
+                    shrinkWrap: true,
+                    itemCount: queue.length,
+                    itemBuilder: (context, i) {
+                      final m = queue[i];
+                      return ListTile(
+                        title: Text(
+                          m.content,
+                          maxLines: 4,
+                          overflow: TextOverflow.ellipsis,
+                          style: theme.textTheme.bodySmall,
+                        ),
+                        trailing: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            TextButton(
+                              onPressed: () {
+                                Navigator.pop(ctx);
+                                onForceRun(m.id);
+                              },
+                              child: const Text('Run'),
+                            ),
+                            IconButton(
+                              tooltip: 'Remove from queue',
+                              onPressed: () {
+                                Navigator.pop(ctx);
+                                onRemove(m.id);
+                              },
+                              icon: const Icon(Icons.close, size: 18),
+                            ),
+                          ],
+                        ),
+                      );
+                    },
+                  ),
+                ),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
+    final shown = queue.length <= _inlineLimit
+        ? queue
+        : queue.sublist(0, _inlineLimit);
+    final hidden = queue.length - shown.length;
     return Material(
       color: theme.colorScheme.surfaceContainerHighest.withValues(alpha: 0.55),
       child: Padding(
         padding: const EdgeInsets.fromLTRB(12, 8, 12, 8),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
+          mainAxisSize: MainAxisSize.min,
           children: [
             Row(
               children: [
@@ -3574,10 +3741,16 @@ class _OutboundQueueBar extends StatelessWidget {
                   color: theme.colorScheme.primary,
                 ),
                 const SizedBox(width: 6),
-                Text(
-                  busy ? 'Queued · agent is working' : 'Queued',
-                  style: theme.textTheme.labelMedium?.copyWith(
-                    fontWeight: FontWeight.w600,
+                Flexible(
+                  child: Text(
+                    busy
+                        ? 'Queued · agent is working'
+                        : 'Queued${queue.length > 1 ? ' · ${queue.length}' : ''}',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: theme.textTheme.labelMedium?.copyWith(
+                      fontWeight: FontWeight.w600,
+                    ),
                   ),
                 ),
                 const Spacer(),
@@ -3588,7 +3761,7 @@ class _OutboundQueueBar extends StatelessWidget {
               ],
             ),
             const SizedBox(height: 4),
-            for (final m in queue)
+            for (final m in shown)
               Padding(
                 padding: const EdgeInsets.only(bottom: 4),
                 child: Row(
@@ -3614,6 +3787,18 @@ class _OutboundQueueBar extends StatelessWidget {
                   ],
                 ),
               ),
+            if (hidden > 0)
+              Align(
+                alignment: Alignment.centerLeft,
+                child: TextButton(
+                  style: TextButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                    padding: const EdgeInsets.symmetric(horizontal: 8),
+                  ),
+                  onPressed: () => unawaited(_showAll(context)),
+                  child: Text('+$hidden more'),
+                ),
+              ),
           ],
         ),
       ),
@@ -3622,11 +3807,40 @@ class _OutboundQueueBar extends StatelessWidget {
 }
 
 /// Ask-mode approval strip — compact card above the composer.
-class _PermissionPromptBar extends StatelessWidget {
-  const _PermissionPromptBar({required this.request, required this.onSelect});
+///
+/// "Always" is the most consequential button in the app: it widens this
+/// agent's permissions for the rest of the session. This bar used to elide the
+/// title *and* the command to one line each with nothing tappable but the
+/// buttons, so the only way to find out what was being approved was to approve
+/// it. Tapping the text expands it in place; long-press opens the whole
+/// request (and the same buttons) in a sheet.
+@visibleForTesting
+class PermissionPromptBar extends StatefulWidget {
+  const PermissionPromptBar({
+    super.key,
+    required this.request,
+    required this.onSelect,
+  });
 
   final PendingPermissionRequest request;
   final void Function(String optionId) onSelect;
+
+  @override
+  State<PermissionPromptBar> createState() => _PermissionPromptBarState();
+}
+
+class _PermissionPromptBarState extends State<PermissionPromptBar> {
+  bool _expanded = false;
+
+  @override
+  void didUpdateWidget(covariant PermissionPromptBar oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    // A different request is a different decision — never let the previous
+    // one's expanded state make this one look already-read.
+    if (oldWidget.request.requestId != widget.request.requestId) {
+      _expanded = false;
+    }
+  }
 
   static String _shortLabel(PermissionOption o) {
     if (o.isAllowAlways) return 'Always';
@@ -3640,10 +3854,10 @@ class _PermissionPromptBar extends StatelessWidget {
     return n.length > 14 ? '${n.substring(0, 13)}…' : n;
   }
 
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final scheme = theme.colorScheme;
+  /// Allow → Always → Deny, so the primary action sits first.
+  static List<PermissionOption> _sortedOptions(
+    PendingPermissionRequest request,
+  ) {
     final options = request.options.isNotEmpty
         ? request.options
         : const [
@@ -3658,54 +3872,242 @@ class _PermissionPromptBar extends StatelessWidget {
               kind: 'reject_once',
             ),
           ];
+    return [...options]..sort((a, b) {
+      int rank(PermissionOption o) {
+        if (o.isAllowOnce) return 0;
+        if (o.isAllowAlways) return 1;
+        if (o.isReject) return 2;
+        return 3;
+      }
 
-    // Prefer Allow → Always → Deny so the primary action sits first.
-    final sorted = [...options]
-      ..sort((a, b) {
-        int rank(PermissionOption o) {
-          if (o.isAllowOnce) return 0;
-          if (o.isAllowAlways) return 1;
-          if (o.isReject) return 2;
-          return 3;
-        }
+      return rank(a).compareTo(rank(b));
+    });
+  }
 
-        return rank(a).compareTo(rank(b));
-      });
+  /// The whole request, unelided, with the same choices.
+  Future<void> _showDetails() async {
+    final request = widget.request;
+    final chosen = await showModalBottomSheet<String>(
+      context: context,
+      showDragHandle: true,
+      isScrollControlled: true,
+      builder: (ctx) {
+        final theme = Theme.of(ctx);
+        final desc = request.description?.trim();
+        return SafeArea(
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(20, 0, 20, 16),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    Icon(
+                      Icons.shield_outlined,
+                      size: 18,
+                      color: AppColors.accent,
+                    ),
+                    const SizedBox(width: 8),
+                    Text(
+                      'Permission request',
+                      style: theme.textTheme.titleSmall?.copyWith(
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 12),
+                Flexible(
+                  child: SingleChildScrollView(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        SelectableText(
+                          request.title.trim().isEmpty
+                              ? 'Allow this action?'
+                              : request.title.trim(),
+                          style: theme.textTheme.bodyMedium?.copyWith(
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                        if (desc != null && desc.isNotEmpty) ...[
+                          const SizedBox(height: 10),
+                          SelectableText(
+                            desc,
+                            style: theme.textTheme.bodySmall?.copyWith(
+                              fontFamily: 'monospace',
+                              color: theme.colorScheme.onSurfaceVariant,
+                            ),
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 16),
+                for (final o in _sortedOptions(request))
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 8),
+                    child: SizedBox(
+                      width: double.infinity,
+                      child: FilledButton(
+                        style: FilledButton.styleFrom(
+                          minimumSize: const Size(0, 48),
+                          backgroundColor: o.isReject
+                              ? theme.colorScheme.surfaceContainerHighest
+                              : o.isAllowAlways
+                              ? AppColors.accent.withValues(alpha: 0.2)
+                              : AppColors.accent,
+                          foregroundColor: o.isReject
+                              ? theme.colorScheme.onSurfaceVariant
+                              : o.isAllowAlways
+                              ? AppColors.accent
+                              : AppColors.deep,
+                        ),
+                        onPressed: () => Navigator.pop(ctx, o.optionId),
+                        child: Text(o.name.trim().isEmpty
+                            ? _shortLabel(o)
+                            : o.name.trim()),
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+    if (chosen != null) widget.onSelect(chosen);
+  }
 
-    final title = request.title.trim();
-    final desc = request.description?.trim();
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final desktop = useDesktopShell(context);
+    final sorted = _sortedOptions(widget.request);
+
+    final title = widget.request.title.trim();
+    final desc = widget.request.description?.trim();
     final hasDesc = desc != null && desc.isNotEmpty;
 
-    final allowStyle = FilledButton.styleFrom(
-      visualDensity: VisualDensity.compact,
-      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 5),
-      minimumSize: const Size(0, 28),
-      backgroundColor: AppColors.accent,
-      foregroundColor: AppColors.deep,
-      textStyle: theme.textTheme.labelMedium?.copyWith(
-        fontWeight: FontWeight.w700,
-      ),
-    );
-    final alwaysStyle = FilledButton.styleFrom(
-      visualDensity: VisualDensity.compact,
-      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-      minimumSize: const Size(0, 28),
-      backgroundColor: AppColors.accent.withValues(alpha: 0.2),
-      foregroundColor: AppColors.accent,
-      textStyle: theme.textTheme.labelMedium?.copyWith(
-        fontWeight: FontWeight.w600,
-      ),
+    // 28 px with `shrinkWrap` put the most consequential button in the app
+    // under every platform's minimum touch target. Phone gets 44; desktop,
+    // where the pointer is precise, keeps the compact strip.
+    final double minHeight = desktop ? 30 : 44;
+    ButtonStyle filled(Color background, Color foreground, double hPad) =>
+        FilledButton.styleFrom(
+          visualDensity: desktop ? VisualDensity.compact : null,
+          padding: EdgeInsets.symmetric(horizontal: hPad, vertical: 5),
+          minimumSize: Size(0, minHeight),
+          backgroundColor: background,
+          foregroundColor: foreground,
+          textStyle: theme.textTheme.labelMedium?.copyWith(
+            fontWeight: FontWeight.w700,
+          ),
+        );
+    final allowStyle = filled(AppColors.accent, AppColors.deep, 14);
+    final alwaysStyle = filled(
+      AppColors.accent.withValues(alpha: 0.2),
+      AppColors.accent,
+      12,
     );
     final denyStyle = TextButton.styleFrom(
-      visualDensity: VisualDensity.compact,
-      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
-      minimumSize: const Size(0, 28),
+      visualDensity: desktop ? VisualDensity.compact : null,
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+      minimumSize: Size(0, minHeight),
       foregroundColor: scheme.onSurfaceVariant,
       textStyle: theme.textTheme.labelMedium?.copyWith(
         fontWeight: FontWeight.w600,
+      ),
+    );
+
+    Widget optionButton(PermissionOption o) {
+      final label = _shortLabel(o);
+      if (o.isAllowOnce) {
+        return FilledButton(
+          style: allowStyle,
+          onPressed: () => widget.onSelect(o.optionId),
+          child: Text(label),
+        );
+      }
+      if (o.isAllowAlways) {
+        return FilledButton(
+          style: alwaysStyle,
+          onPressed: () => widget.onSelect(o.optionId),
+          child: Text(label),
+        );
+      }
+      return TextButton(
+        style: denyStyle,
+        onPressed: () => widget.onSelect(o.optionId),
+        child: Text(label),
+      );
+    }
+
+    final text = InkWell(
+      onTap: () => setState(() => _expanded = !_expanded),
+      onLongPress: () => unawaited(_showDetails()),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(vertical: 4),
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(
+                    title.isEmpty ? 'Allow this action?' : title,
+                    maxLines: _expanded ? null : 1,
+                    overflow: _expanded
+                        ? TextOverflow.clip
+                        : TextOverflow.ellipsis,
+                    style: theme.textTheme.labelLarge?.copyWith(
+                      color: scheme.onSurface,
+                      fontWeight: FontWeight.w600,
+                      height: 1.25,
+                    ),
+                  ),
+                  // The command preview is the whole point of the prompt, so
+                  // it stays on screen under the title rather than being the
+                  // first thing dropped.
+                  if (hasDesc)
+                    Text(
+                      desc,
+                      maxLines: _expanded ? null : 2,
+                      overflow: _expanded
+                          ? TextOverflow.clip
+                          : TextOverflow.ellipsis,
+                      style: theme.textTheme.labelSmall?.copyWith(
+                        color: scheme.onSurfaceVariant,
+                        fontFamily: 'monospace',
+                        height: 1.3,
+                      ),
+                    ),
+                  if (!_expanded)
+                    Text(
+                      'Tap to read it all · long-press for details',
+                      style: theme.textTheme.labelSmall?.copyWith(
+                        color: scheme.onSurfaceVariant.withValues(alpha: 0.7),
+                        fontSize: 10,
+                      ),
+                    ),
+                ],
+              ),
+            ),
+            Icon(
+              _expanded
+                  ? Icons.expand_less_rounded
+                  : Icons.expand_more_rounded,
+              size: 18,
+              color: scheme.onSurfaceVariant,
+            ),
+          ],
+        ),
       ),
     );
 
@@ -3718,74 +4120,52 @@ class _PermissionPromptBar extends StatelessWidget {
           ),
         ),
         child: Padding(
-          padding: const EdgeInsets.fromLTRB(10, 6, 8, 6),
-          child: Row(
-            crossAxisAlignment: CrossAxisAlignment.center,
-            children: [
-              Icon(
-                Icons.shield_outlined,
-                size: 14,
-                color: AppColors.accent.withValues(alpha: 0.95),
-              ),
-              const SizedBox(width: 8),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Text(
-                      title.isEmpty ? 'Allow this action?' : title,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: theme.textTheme.labelLarge?.copyWith(
-                        color: scheme.onSurface,
-                        fontWeight: FontWeight.w600,
-                        height: 1.15,
-                      ),
+          padding: const EdgeInsets.fromLTRB(10, 6, 10, 6),
+          child: LayoutBuilder(
+            builder: (context, constraints) {
+              final header = Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Padding(
+                    padding: const EdgeInsets.only(top: 6),
+                    child: Icon(
+                      Icons.shield_outlined,
+                      size: 14,
+                      color: AppColors.accent.withValues(alpha: 0.95),
                     ),
-                    if (hasDesc)
-                      Text(
-                        desc,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: theme.textTheme.labelSmall?.copyWith(
-                          color: scheme.onSurfaceVariant,
-                          height: 1.15,
-                        ),
-                      ),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(child: text),
+                ],
+              );
+              final buttons = [
+                for (var i = 0; i < sorted.length; i++) ...[
+                  if (i > 0) const SizedBox(width: 6),
+                  optionButton(sorted[i]),
+                ],
+              ];
+              // Wide shells keep the one-line strip; a phone gets the buttons
+              // on their own row so neither the text nor the targets shrink.
+              if (constraints.maxWidth >= 520) {
+                return Row(
+                  crossAxisAlignment: CrossAxisAlignment.center,
+                  children: [
+                    Expanded(child: header),
+                    const SizedBox(width: 8),
+                    ...buttons,
                   ],
-                ),
-              ),
-              const SizedBox(width: 8),
-              for (var i = 0; i < sorted.length; i++) ...[
-                if (i > 0) const SizedBox(width: 4),
-                Builder(
-                  builder: (context) {
-                    final o = sorted[i];
-                    final label = _shortLabel(o);
-                    if (o.isAllowOnce) {
-                      return FilledButton(
-                        style: allowStyle,
-                        onPressed: () => onSelect(o.optionId),
-                        child: Text(label),
-                      );
-                    }
-                    if (o.isAllowAlways) {
-                      return FilledButton(
-                        style: alwaysStyle,
-                        onPressed: () => onSelect(o.optionId),
-                        child: Text(label),
-                      );
-                    }
-                    return TextButton(
-                      style: denyStyle,
-                      onPressed: () => onSelect(o.optionId),
-                      child: Text(label),
-                    );
-                  },
-                ),
-              ],
-            ],
+                );
+              }
+              return Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  header,
+                  const SizedBox(height: 6),
+                  Row(mainAxisAlignment: MainAxisAlignment.end, children: buttons),
+                ],
+              );
+            },
           ),
         ),
       ),
