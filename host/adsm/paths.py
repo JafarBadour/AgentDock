@@ -31,6 +31,38 @@ def log_path() -> Path:
     return agentdock_root() / "adsm.log"
 
 
+def build_path() -> Path:
+    """Digest of the payload AgentHorde uploaded, written by the upload script.
+
+    `VERSION` only names a release, so two daemons both claiming 0.7.19 can be
+    different code — four behaviour-only fixes shipped to no host that way.
+    The app records the sha256 of exactly the bytes it wrote here, the daemon
+    reports it back as `build`, and the next connect uploads whenever the two
+    differ.
+    """
+    return agentdock_root() / "adsm.build"
+
+
+def read_build(default: str = "") -> str:
+    """The recorded build id, or [default] when the file is absent/unreadable.
+
+    Absent means an install that predates the digest (or a hand-installed
+    daemon): the app treats a build it does not recognise as stale and
+    uploads, which is the safe direction.
+    """
+    try:
+        raw = build_path().read_text(encoding="utf-8").strip()
+    except OSError:
+        return default
+    # One line of hex; anything else is a corrupt file, not a build.
+    token = raw.splitlines()[0].strip() if raw else ""
+    if not token or len(token) > 128 or not all(
+        c in "0123456789abcdefABCDEF" for c in token
+    ):
+        return default
+    return token.lower()
+
+
 def agents_dir() -> Path:
     return agentdock_root() / "agents"
 

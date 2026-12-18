@@ -237,6 +237,13 @@ class Daemon:
         # the idle reaper could be garbage-collected mid-flight.
         self._maintenance_task: Optional[asyncio.Task[None]] = None
         self._started_at = time.monotonic()
+        # The payload digest AgentHorde recorded when it uploaded this code,
+        # read once at start-up: the upload rewrites the file and restarts the
+        # daemon, so re-reading it per request could only ever report a build
+        # that is not the one running. Falls back to VERSION on hosts installed
+        # before the digest existed (install-adsm.sh, a hand-run `pip`), which
+        # the app reads as "not my build" and replaces.
+        self._build = paths.read_build(protocol.VERSION)
         self._stray_reaps = 0
 
     def request_shutdown(self) -> None:
@@ -724,7 +731,16 @@ class Daemon:
                 return
 
             if method == "ping":
-                result: Any = {"ok": True, "version": protocol.VERSION}
+                # `build` rides ping as well as daemon.status because the
+                # deployment gate runs before any bridge exists: ensureAdsm
+                # pings the socket from a one-shot shell and decides from that
+                # line alone whether to upload.
+                result: Any = {
+                    "ok": True,
+                    "version": protocol.VERSION,
+                    "build": self._build,
+                    "wire": protocol.WIRE,
+                }
             elif method == "daemon.status":
                 result = {
                     "pid": os.getpid(),
@@ -734,9 +750,11 @@ class Daemon:
                     # `version` only names the release; two daemons claiming
                     # 0.7.19 can still be different code, which is how four
                     # behaviour-only fixes shipped invisibly in one day.
-                    # [build] is the handle for that — a content digest later,
-                    # the version for now.
-                    "build": protocol.VERSION,
+                    # [build] is the content digest of the files the app
+                    # uploaded (~/.agentdock/adsm.build), and is what decides
+                    # whether this host is replaced on the next connect.
+                    "build": self._build,
+                    "wire": protocol.WIRE,
                     "uptimeSec": int(time.monotonic() - self._started_at),
                     "strayReaps": self._stray_reaps,
                 }
