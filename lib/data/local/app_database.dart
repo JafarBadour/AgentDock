@@ -1482,24 +1482,6 @@ CREATE TABLE IF NOT EXISTS skill_host_links (
     return (messages: messages, hasMore: keep > 0 && keep < olderCount);
   }
 
-  /// Stable chronological page without materializing the whole transcript.
-  Future<List<ChatMessage>> listMessagePage(
-    String chatId, {
-    required int offset,
-    int? limit,
-  }) async {
-    final db = await database;
-    final rows = await db.query(
-      'messages',
-      where: 'chat_id = ?',
-      whereArgs: [chatId],
-      orderBy: 'created_at ASC, rowid ASC',
-      limit: limit ?? -1,
-      offset: offset,
-    );
-    return rows.map(ChatMessage.fromMap).toList();
-  }
-
   /// Archon's brief for [chatId], or null when it was never set.
   Future<ArchonBrief?> archonBrief(String chatId) async {
     final db = await database;
