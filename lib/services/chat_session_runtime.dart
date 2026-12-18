@@ -22,6 +22,7 @@ import 'agent_recovery.dart';
 import 'adsm_client.dart';
 import 'agent_session.dart';
 import 'cursor_acp_service.dart';
+import 'outbound_queue_policy.dart';
 import 'ssh_service.dart';
 import 'transcript_budget.dart';
 import 'transcript_parse.dart';
@@ -901,8 +902,27 @@ class ChatSessionRuntime extends ChangeNotifier {
   }
 
   /// Reload the durable outbound queue and drop those rows from [entries].
+  ///
+  /// Entries the host has already confirmed, or older than
+  /// [trailingRecoveryWindow], are retired here rather than sent: the host
+  /// refuses them as repeats anyway, and each attempt first re-stamps the
+  /// bubble to "now" and pushes it back into the shared transcript — which is
+  /// the "random old message before my real one" every reconnect showed.
   Future<void> restoreOutboundQueue() async {
-    final queued = await _db.getOutboundQueue(chatId);
+    final stored = await _db.getOutboundQueue(chatId);
+    await restoreDeliveredUserIds();
+    final queued = pruneStaleOutbound(
+      stored,
+      delivered: _deliveredUserIds.toSet(),
+      maxAge: trailingRecoveryWindow,
+    );
+    if (queued.length != stored.length) {
+      SafeLog.d(
+        'retired ${stored.length - queued.length} stale queued message(s) '
+        'for $chatId',
+      );
+      await _db.setOutboundQueue(chatId, List.unmodifiable(queued));
+    }
     outboundQueue
       ..clear()
       ..addAll(queued);

@@ -14,6 +14,7 @@ import '../data/models/host.dart';
 import '../data/models/repo.dart';
 import '../data/secure/safe_log.dart';
 import 'mcp_deploy_service.dart';
+import 'outbound_queue_policy.dart';
 import 'skill_deploy_service.dart';
 import 'ssh_service.dart';
 
@@ -445,7 +446,12 @@ class AgentDockService {
       }
 
       final localCount = await _db.countMessages(chatId);
-      final queue = await _db.getOutboundQueue(chatId);
+      // Only what is still worth sending goes into the shared record. A stale
+      // entry pushed here is re-imported by every other device on the host.
+      final queue = pruneStaleOutbound(
+        await _db.getOutboundQueue(chatId),
+        delivered: (await _db.getDeliveredUserIds(chatId)).toSet(),
+      );
 
       final root = await _root(host);
       final record = AgentDockRecord.fromChat(chat, repo, outboundQueue: queue);
@@ -844,7 +850,7 @@ class AgentDockService {
       if (record.lastReadAt != null) {
         await _db.markChatRead(record.id, at: record.lastReadAt);
       }
-      await _db.setOutboundQueue(record.id, record.outboundQueue);
+      await _absorbImportedOutbound(record);
       // Catalog refresh intentionally stops at metadata. Pulling every full
       // transcript here made one refresh O(hosts × chats × transcript size)
       // and parsed all of that JSON on Flutter's UI isolate. The selected chat
@@ -874,6 +880,24 @@ class AgentDockService {
       SafeLog.d('remote skill probe ${host.alias} failed', e);
     }
     return merged;
+  }
+
+  /// Take over another device's still-pending sends without clobbering ours.
+  ///
+  /// This used to overwrite the local queue with the record's. The record is
+  /// written from whichever device pushed last, so a message the host refused
+  /// weeks ago bounced between phone and Mac indefinitely: imported, re-sent,
+  /// refused, pushed back. See [mergeImportedOutbound].
+  Future<void> _absorbImportedOutbound(AgentDockRecord record) async {
+    if (record.outboundQueue.isEmpty) return;
+    final local = await _db.getOutboundQueue(record.id);
+    final merged = mergeImportedOutbound(
+      local: local,
+      imported: record.outboundQueue,
+      delivered: (await _db.getDeliveredUserIds(record.id)).toSet(),
+    );
+    if (merged.length == local.length) return;
+    await _db.setOutboundQueue(record.id, merged);
   }
 
   /// Drop local chats deleted remotely, and any leftover row whose host record

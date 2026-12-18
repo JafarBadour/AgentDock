@@ -159,12 +159,16 @@ Future<AppDatabase> _dbWithChat() async {
   return db;
 }
 
-ChatMessage _queued() => ChatMessage(
-  id: 'queued-1',
+ChatMessage _queued({
+  String id = 'queued-1',
+  Duration age = const Duration(minutes: 5),
+}) => ChatMessage(
+  id: id,
   chatId: 'chat',
   role: MessageRole.user,
   content: 'did u finish?',
-  createdAt: DateTime.utc(2026, 10, 5, 6, 32, 47),
+  // Recent: restore retires anything older than the recovery window.
+  createdAt: DateTime.now().subtract(age),
 );
 
 void main() {
@@ -233,6 +237,72 @@ void main() {
     expect(session.prompts, ['did u finish?']);
 
     await runtime.disposeRuntime();
+  });
+
+  group('restoring the durable queue', () {
+    // Observed on 2026-12-18: 16 chats each carried one queued message from
+    // weeks earlier. Every connect re-sent it (the host logged "ignoring
+    // repeat"), after first re-stamping the bubble to now — so an old
+    // question kept appearing at the bottom of the chat, ahead of the real one.
+    test('retires a message older than the recovery window', () async {
+      final db = await _dbWithChat();
+      await db.setOutboundQueue('chat', [
+        _queued(id: 'stale', age: const Duration(days: 16)),
+        _queued(id: 'fresh'),
+      ]);
+      final session = _RecordingSession();
+      final runtime = ChatSessionRuntime(
+        chatId: 'chat',
+        session: session,
+        db: db,
+      );
+      await runtime.restoreOutboundQueue();
+
+      expect(runtime.outboundQueue.map((m) => m.id), ['fresh']);
+      expect((await db.getOutboundQueue('chat')).map((m) => m.id), [
+        'fresh',
+      ], reason: 'the retired entry must not come back on the next launch');
+
+      await runtime.disposeRuntime();
+    });
+
+    test('retires a message the host has already confirmed', () async {
+      final db = await _dbWithChat();
+      await db.setOutboundQueue('chat', [_queued()]);
+      await db.setDeliveredUserIds('chat', ['queued-1']);
+      final session = _RecordingSession();
+      final runtime = ChatSessionRuntime(
+        chatId: 'chat',
+        session: session,
+        db: db,
+      );
+      await runtime.restoreOutboundQueue();
+
+      expect(runtime.outboundQueue, isEmpty);
+      expect(runtime.hasUndeliveredOutbound, isFalse);
+      runtime.retryPendingOutbound();
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      expect(session.prompts, isEmpty, reason: 'nothing left to send');
+
+      await runtime.disposeRuntime();
+    });
+
+    test('keeps a recent unconfirmed message', () async {
+      final db = await _dbWithChat();
+      await db.setOutboundQueue('chat', [_queued()]);
+      final session = _RecordingSession();
+      final runtime = ChatSessionRuntime(
+        chatId: 'chat',
+        session: session,
+        db: db,
+      );
+      await runtime.restoreOutboundQueue();
+
+      expect(runtime.outboundQueue, hasLength(1));
+      expect(await db.getOutboundQueue('chat'), hasLength(1));
+
+      await runtime.disposeRuntime();
+    });
   });
 
   group('reconciling against what the host already has', () {
@@ -323,14 +393,12 @@ void main() {
       final db = await _dbWithChat();
       final session = _RecordingSession();
       var asked = 0;
-      final runtime = ChatSessionRuntime(
-        chatId: 'chat',
-        session: session,
-        db: db,
-      )..hostMessageIdsProbe = () async {
-        asked++;
-        return <String>{};
-      };
+      final runtime =
+          ChatSessionRuntime(chatId: 'chat', session: session, db: db)
+            ..hostMessageIdsProbe = () async {
+              asked++;
+              return <String>{};
+            };
       await runtime.restoreOutboundQueue();
 
       expect(await runtime.reconcileOutboundQueue(), 0);
@@ -509,7 +577,11 @@ void main() {
       );
       // Active tool writes are debounced before they land.
       await Future<void>.delayed(const Duration(milliseconds: 500));
-      expect(runtime.hasActiveTools, isTrue, reason: 'the host never closed it');
+      expect(
+        runtime.hasActiveTools,
+        isTrue,
+        reason: 'the host never closed it',
+      );
 
       await runtime.forceRun(messageId: 'queued-1');
       await Future<void>.delayed(const Duration(milliseconds: 150));
@@ -539,11 +611,7 @@ void main() {
       );
 
       final first = _RecordingSession();
-      final before = ChatSessionRuntime(
-        chatId: 'chat',
-        session: first,
-        db: db,
-      );
+      final before = ChatSessionRuntime(chatId: 'chat', session: first, db: db);
       before.startListening();
       await before.appendUserMessage(sent);
       await before.recoverTrailingUserPromptIfStuck();
@@ -553,11 +621,7 @@ void main() {
 
       // Relaunch: a brand new runtime over the same database.
       final second = _RecordingSession();
-      final after = ChatSessionRuntime(
-        chatId: 'chat',
-        session: second,
-        db: db,
-      );
+      final after = ChatSessionRuntime(chatId: 'chat', session: second, db: db);
       after.startListening();
       await after.restoreDeliveredUserIds();
       await after.hydrateFromMessagesAsync([sent]);
