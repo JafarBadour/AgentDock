@@ -100,6 +100,71 @@ class ReapStrayDaemonsTest(unittest.TestCase):
         self.assertTrue(is_daemon("/opt/homebrew/.../Python -m adsm serve"))
 
 
+class WindowsSweepTest(unittest.TestCase):
+    """Windows had no sweep at all, so a PC grew one daemon per restart.
+
+    `tasklist` cannot show a command line, so the listing comes from `wmic`
+    (PowerShell's CIM where wmic has been removed). The sample below is what
+    that command actually prints: a blank first line, a repeated header, and
+    quoted interpreter paths.
+    """
+
+    WMIC_CSV = (
+        "\r\n"
+        "Node,CommandLine,Name,ProcessId\r\n"
+        'DESKTOP-AH,"C:\\Program Files\\Python312\\python.exe" -m adsm serve,'
+        "python.exe,4312\r\n"
+        'DESKTOP-AH,"C:\\Program Files\\Python312\\pythonw.exe" -m adsm serve,'
+        "pythonw.exe,991\r\n"
+        "DESKTOP-AH,C:\\Python312\\python.exe -m adsm client,python.exe,7788\r\n"
+        'DESKTOP-AH,"C:\\Windows\\system32\\cmd.exe" /c python -m adsm serve,'
+        "cmd.exe,2211\r\n"
+        "DESKTOP-AH,,System Idle Process,0\r\n"
+    )
+
+    def test_the_cmdline_parser_reads_a_captured_wmic_table(self) -> None:
+        rows = process_hygiene.parse_windows_process_table(self.WMIC_CSV)
+        self.assertEqual([4312, 991, 7788, 2211, 0], [pid for pid, _n, _c in rows])
+        self.assertEqual("python.exe", rows[0][1])
+        self.assertIn("-m adsm serve", rows[0][2])
+
+    def test_only_the_daemons_in_that_table_are_strays(self) -> None:
+        with mock.patch.object(process_hygiene.os, "name", "nt"), mock.patch.object(
+            process_hygiene,
+            "_windows_process_table",
+            return_value=process_hygiene.parse_windows_process_table(self.WMIC_CSV),
+        ):
+            self.assertEqual([4312, 991], process_hygiene.list_adsm_daemon_pids())
+
+    def test_the_image_name_settles_what_the_lost_quotes_cannot(self) -> None:
+        is_daemon = process_hygiene.is_adsm_daemon_process
+        # CSV drops the quotes, so this path reads as two tokens.
+        self.assertTrue(
+            is_daemon(
+                "python.exe",
+                "C:\\Program Files\\Python312\\python.exe -m adsm serve",
+            )
+        )
+        # And a shell that merely launches one is still not a daemon.
+        self.assertFalse(
+            is_daemon("cmd.exe", "C:\\Windows\\cmd.exe /c python -m adsm serve")
+        )
+        self.assertFalse(is_daemon("python.exe", "python.exe -m adsm client"))
+
+    def test_windows_kills_hard_because_there_is_no_sigterm(self) -> None:
+        sent: list[tuple[int, int]] = []
+        with mock.patch.object(process_hygiene.os, "name", "nt"):
+            reaped = process_hygiene.reap_stray_daemons(
+                4016,
+                pids=[4016, 4312],
+                kill=lambda p, sig: sent.append((p, sig)),
+                sleep=lambda _s: None,
+                alive=lambda _p: False,
+            )
+        self.assertEqual([4312], reaped)
+        self.assertEqual([(4312, signal.SIGTERM)], sent)
+
+
 class PidFileOwnershipTest(unittest.TestCase):
     def test_owner_is_whoever_the_pid_file_names(self) -> None:
         paths.ensure_layout()
@@ -135,6 +200,9 @@ class SweepGuardTest(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
         self.d = daemon.Daemon.__new__(daemon.Daemon)
         self.d._last_stray_sweep = 0.0
+        # Counted for `daemon.status`, so the app can see a host that keeps
+        # growing siblings without reading the log.
+        self.d._stray_reaps = 0
         paths.ensure_layout()
 
     async def test_a_daemon_that_lost_the_pid_file_does_not_sweep(self) -> None:

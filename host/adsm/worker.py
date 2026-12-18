@@ -557,6 +557,45 @@ def segment_message_id(chat_id: str, turn_id: str, seq: int) -> str:
 # replays its trailing message, so this is generous; 500 ids is ~18 KB.
 _PROMPTED_ID_MEMORY = 500
 
+# A turn ends when the agent says so, not when a stopwatch does. The fixed
+# 600 s cap on `session/prompt` reported every long turn as failed while the
+# agent kept working — the review fleet's own 40-minute turns came back as
+# errors, and the host then let a new prompt in on top of a live ACP turn.
+# The wait is now activity-based: poll the future every
+# [_TURN_POLL_SECONDS], and give up only after [_TURN_IDLE_GIVEUP_SECONDS]
+# with nothing at all written to this chat's journal.
+_TURN_POLL_SECONDS = 60.0
+_TURN_IDLE_GIVEUP_SECONDS = 30 * 60.0
+
+# How often an attached, quiet worker may check that its agent is still
+# there. The journal is polled at 50 ms, but liveness used to be checked on
+# the same beat — `tmux has-session` forked 20×/s per open chat, 13 % of a
+# core each.
+_LIVENESS_EVERY_SECONDS = 5.0
+
+# Per-tool terminal buffers are keyed by tool call id and only popped when
+# that tool reports a final status; a cancelled turn never does, so the ids
+# of every abandoned tool used to stay resident for the life of the daemon.
+_TERM_BUFFER_MAX_TOOLS = 64
+# Permission prompts the phone never answered (it was cancelled, or the
+# device went away). Bounded for the same reason.
+_OPEN_PERMISSION_MAX = 32
+
+# How much of a journal written while the daemon was down is replayed into
+# the transcript on adopt. Enough for a long turn, not enough to re-ingest
+# the whole file.
+_JOURNAL_BACKFILL_MAX_BYTES = 2 * 1024 * 1024
+
+
+class TurnStalled(RuntimeError):
+    """The agent went silent for long enough that the host stopped waiting.
+
+    Distinct from a failed turn: the ACP turn may well still be live, so the
+    chat stays blocked rather than being handed back as idle.
+    """
+
+    code = protocol.ERR_TURN_STALLED
+
 
 class Worker:
     """Owns ACP JSON-RPC for one chatId."""
@@ -626,8 +665,23 @@ class Worker:
         self._lock = asyncio.Lock()
         self._attached = False
         self._journal_pos = 0
+        # Last offset written to `journal_pos`, so a 50 ms tail does not write
+        # the file on every poll.
+        self._journal_pos_saved = -1
+        self._journal_pos_saved_at = 0.0
+        # While replaying what the agent wrote while this daemon was down:
+        # persisted to the transcript, never broadcast as live events.
+        self._backfilling = False
+        self._backfill_until = 0
+        # When the journal last grew, and when liveness was last checked.
+        self._journal_touched_at = time.monotonic()
+        self._liveness_checked_at = 0.0
+        self._pane_pid: Optional[int] = None
         # Background ACP turn after early `session.prompt` accept reply.
         self._turn_task: Optional[asyncio.Task[None]] = None
+        # Set when a turn was given up on for silence. The ACP turn may still
+        # be live, so the next prompt is refused until it ends or is cancelled.
+        self._turn_abandoned = False
         # Used by the daemon idle reaper (monotonic seconds).
         self.last_activity = time.monotonic()
         # The last thing the agent said or did, text included. Devices read
@@ -1093,11 +1147,87 @@ class Worker:
                 raise RuntimeError(f"could not open FIFO {fifo}")
             self._input = _FifoInput(fd)
 
-        # Tail from current end so we don't re-ingest historical ACP into events.
-        self._journal_pos = journal.stat().st_size if journal.exists() else 0
+        # Where to pick the journal up. Seeking straight to the end threw away
+        # everything the agent wrote while this daemon was down — a restart in
+        # the middle of a turn lost the whole reply. The offset reached last
+        # time is kept next to `acp_session_id`, so an adopt resumes from
+        # there and replays the gap into the transcript (events suppressed;
+        # see [_backfilling]).
+        size = journal.stat().st_size if journal.exists() else 0
+        resume = self._stored_journal_pos()
+        gap = 0
+        if resume is not None and 0 < resume < size:
+            gap = size - resume
+            if gap > _JOURNAL_BACKFILL_MAX_BYTES:
+                # Past the trim floor: whatever is missing is older than the
+                # journal trimmer's own window, so replaying it would be
+                # replaying history, not this turn.
+                resume = size - _JOURNAL_BACKFILL_MAX_BYTES
+                gap = _JOURNAL_BACKFILL_MAX_BYTES
+            self._journal_pos = resume
+            self._backfilling = True
+            self._backfill_until = size
+            diag.log(
+                f"ADSM {self.chat_id}: replaying {gap} journal byte(s) the "
+                "agent wrote while the daemon was down"
+            )
+        else:
+            self._journal_pos = size
+            self._backfilling = False
+            self._backfill_until = 0
+        self._save_journal_pos(force=True)
         if self._tail_task is None or self._tail_task.done():
             self._tail_task = asyncio.create_task(self._tail_journal())
         self._attached = True
+
+    def _journal_pos_path(self) -> Path:
+        return self.dir / "journal_pos"
+
+    def _stored_journal_pos(self) -> Optional[int]:
+        try:
+            text = self._journal_pos_path().read_text(encoding="utf-8")
+        except OSError:
+            return None
+        try:
+            return max(0, int(text.strip()))
+        except ValueError:
+            return None
+
+    def _save_journal_pos(self, *, force: bool = False) -> None:
+        """Remember how far the tail got, for the next daemon.
+
+        Written at most every two seconds: the tail polls at 50 ms and this
+        is a file write.
+        """
+        if self._journal_pos == self._journal_pos_saved and not force:
+            return
+        now = time.monotonic()
+        if not force and now - self._journal_pos_saved_at < 2.0:
+            return
+        self._journal_pos_saved = self._journal_pos
+        self._journal_pos_saved_at = now
+        try:
+            self.dir.mkdir(parents=True, exist_ok=True)
+            self._journal_pos_path().write_text(
+                str(self._journal_pos), encoding="utf-8"
+            )
+        except OSError:
+            pass
+
+    def note_journal_trimmed(self, removed: int) -> None:
+        """The maintenance trimmer dropped [removed] leading bytes.
+
+        Without this the tail saw a smaller file than its own offset and
+        treated it as a restart, rewinding to 0 and replaying the trailing
+        2 MB the trimmer had just kept — every text and tool event in a long
+        chat arrived twice.
+        """
+        if removed <= 0:
+            return
+        self._journal_pos = max(0, self._journal_pos - removed)
+        if self._backfill_until:
+            self._backfill_until = max(0, self._backfill_until - removed)
+        self._save_journal_pos(force=True)
 
     async def _detach_fifo(self) -> None:
         """Close the write end so a recycled tmux worker can reopen cleanly."""
@@ -1106,6 +1236,7 @@ class Worker:
             self._input = None
         self._attached = False
         self._buffer = ""
+        self._pane_pid = None
         self._epoch = hex(int(time.time() * 1e6))[2:]
         for fut in list(self._pending.values()):
             if not fut.done():
@@ -1121,9 +1252,16 @@ class Worker:
                     continue
                 size = journal.stat().st_size
                 if size < self._journal_pos:
-                    # Truncated (restart).
-                    self._journal_pos = 0
+                    # A shrink is almost always the maintenance trimmer
+                    # rewriting out.jsonl in place to keep the trailing 2 MB,
+                    # not a restart. Rewinding to 0 there replayed that whole
+                    # window as live ACP — duplicate replies and tool cards in
+                    # every long chat. Only an emptied journal (what a fresh
+                    # tmux start writes) is a restart.
+                    self._journal_pos = 0 if size == 0 else size
+                    self._save_journal_pos(force=True)
                 if size > self._journal_pos:
+                    self._journal_touched_at = time.monotonic()
                     with journal.open("rb") as fh:
                         fh.seek(self._journal_pos)
                         chunk = fh.read()
@@ -1136,28 +1274,66 @@ class Worker:
                             line = line.strip()
                             if line:
                                 await self._handle_acp_line(line)
+                    if self._backfilling and self._journal_pos >= self._backfill_until:
+                        self._backfilling = False
+                        self._close_segment(dedupe=True)
+                    self._save_journal_pos()
                 else:
-                    # Check the agent process is still alive occasionally.
-                    alive = await asyncio.to_thread(self._tmux_alive)
-                    if not alive and self.status not in (
-                        protocol.STATUS_DEAD,
-                        protocol.STATUS_ERROR,
-                    ):
-                        await self._set_status(
-                            self.chat_id,
-                            protocol.STATUS_DEAD,
-                            "agent process ended",
-                        )
-                        await self._emit_event(
-                            "status", status=protocol.STATUS_DEAD
-                        )
-                        await self._emit_event("error", text="Agent process ended")
+                    if self._backfilling:
+                        self._backfilling = False
+                        self._close_segment(dedupe=True)
+                    await self._check_agent_alive()
                     await asyncio.sleep(0.05)
             except asyncio.CancelledError:
+                self._save_journal_pos(force=True)
                 raise
             except Exception as e:  # noqa: BLE001
                 self.last_error = str(e)
                 await asyncio.sleep(0.5)
+
+    async def _check_agent_alive(self) -> None:
+        """Notice a dead agent, without forking `tmux` twenty times a second."""
+        now = time.monotonic()
+        if now - self._liveness_checked_at < _LIVENESS_EVERY_SECONDS:
+            return
+        self._liveness_checked_at = now
+        alive = await asyncio.to_thread(self._agent_alive_cheap)
+        if not alive and self.status not in (
+            protocol.STATUS_DEAD,
+            protocol.STATUS_ERROR,
+        ):
+            await self._set_status(
+                self.chat_id,
+                protocol.STATUS_DEAD,
+                "agent process ended",
+            )
+            await self._emit_event("status", status=protocol.STATUS_DEAD)
+            await self._emit_event("error", text="Agent process ended")
+
+    def _agent_alive_cheap(self) -> bool:
+        """Liveness without a `tmux has-session` fork when we know the pid.
+
+        tmux already tells us the pane pid; signal 0 against it answers the
+        same question for free.
+        """
+        if IS_WINDOWS:
+            return winproc.alive(self.chat_id)
+        pid = self._pane_pid
+        if pid:
+            try:
+                os.kill(pid, 0)
+                return True
+            except PermissionError:
+                return True
+            except OSError:
+                self._pane_pid = None
+        pid = process_hygiene.tmux_pane_pid(
+            paths.tmux_session_name(self.chat_id)
+        )
+        if pid:
+            self._pane_pid = pid
+            return True
+        return agent_alive(self.chat_id)
 
     def _tmux_alive(self) -> bool:
         return agent_alive(self.chat_id)
@@ -1172,7 +1348,12 @@ class Worker:
         await asyncio.to_thread(self._write_raw, obj)
 
     async def _request(
-        self, method: str, params: dict[str, Any], timeout: float = 120.0
+        self,
+        method: str,
+        params: dict[str, Any],
+        timeout: float = 120.0,
+        *,
+        idle_timeout: Optional[float] = None,
     ) -> dict[str, Any]:
         key = f"{self._epoch}-{self._req_n}"
         self._req_n += 1
@@ -1185,11 +1366,37 @@ class Worker:
             {"jsonrpc": "2.0", "id": key, "method": method, "params": params}
         )
         try:
+            if idle_timeout is not None:
+                return await self._wait_while_working(fut, idle_timeout)
             return await asyncio.wait_for(fut, timeout=timeout)
         finally:
             if self._prompt_key == key:
                 self._prompt_key = None
             self._pending.pop(key, None)
+
+    async def _wait_while_working(
+        self, fut: "asyncio.Future[dict[str, Any]]", idle_timeout: float
+    ) -> dict[str, Any]:
+        """Wait on [fut] for as long as the agent is still writing anything.
+
+        The journal's mtime is the only honest signal that a turn is alive:
+        a 40-minute refactor streams tool calls the whole way through and
+        says nothing a timer can see. [asyncio.shield] keeps the poll from
+        cancelling the request it is waiting on.
+        """
+        poll = max(1.0, min(_TURN_POLL_SECONDS, idle_timeout))
+        self._journal_touched_at = time.monotonic()
+        while True:
+            try:
+                return await asyncio.wait_for(asyncio.shield(fut), poll)
+            except asyncio.TimeoutError:
+                quiet = time.monotonic() - self._journal_touched_at
+                if quiet >= idle_timeout:
+                    raise TurnStalled(
+                        "the agent has written nothing for "
+                        f"{int(quiet // 60)} min — it may still be working; "
+                        "cancel the turn to take the chat back"
+                    ) from None
 
     async def _notify(self, method: str, params: dict[str, Any]) -> None:
         await self._write({"jsonrpc": "2.0", "method": method, "params": params})
@@ -1603,6 +1810,11 @@ class Worker:
     def _turn_in_flight(self) -> bool:
         if self._turn_task is not None and not self._turn_task.done():
             return True
+        if self._turn_abandoned:
+            # The host stopped waiting, ACP did not stop working. A re-ensure
+            # must not reset this chat to idle, and nothing may poke mode or
+            # model on a session that could still be mid-turn.
+            return True
         return self.status in (
             protocol.STATUS_RUNNING,
             protocol.STATUS_WAITING_PERMISSION,
@@ -1983,6 +2195,7 @@ class Worker:
             return {
                 "accepted": False,
                 "duplicate": True,
+                "code": protocol.ERR_DUPLICATE_PROMPT,
                 "userMessageId": repeat_id,
                 "status": self.status,
             }
@@ -1998,9 +2211,21 @@ class Worker:
         if not self.acp_session_id:
             raise RuntimeError("ACP session not ready")
         if self._turn_task is not None and not self._turn_task.done():
-            raise RuntimeError(
-                "agent is already running a turn — wait for it to finish"
+            raise protocol.CodedError(
+                "agent is already running a turn — wait for it to finish",
+                code=protocol.ERR_TURN_IN_PROGRESS,
             )
+        if self._turn_abandoned and not force:
+            # The host stopped waiting on a silent turn, but ACP never ended
+            # it. Sending another prompt here injects it into a live turn,
+            # which is how a scheduled job's "are you done?" check landed in
+            # the middle of the work it was asking about.
+            raise protocol.CodedError(
+                "agent is already running a turn — wait for it to finish",
+                code=protocol.ERR_TURN_IN_PROGRESS,
+            )
+        # An explicit Force is the user saying they know, so stop refusing.
+        self._turn_abandoned = False
         blocks: list[dict[str, Any]] = []
         for img in images or []:
             if not isinstance(img, dict):
@@ -2084,15 +2309,35 @@ class Worker:
                 await self._set_status(self.chat_id, protocol.STATUS_IDLE, None)
                 await self._emit_event("status", status=protocol.STATUS_IDLE)
                 raise
+            except TurnStalled as e:
+                # Deliberately *not* reported as a finished turn: ACP never
+                # ended it, so handing the chat back as idle would let the
+                # next prompt land inside a turn the agent is still running.
+                self._turn_abandoned = True
+                self.last_error = str(e)
+                self._persist_assistant_turn()
+                await self._set_status(
+                    self.chat_id, protocol.STATUS_ERROR, str(e)
+                )
+                await self._emit_event(
+                    "error", text=str(e), code=protocol.ERR_TURN_STALLED
+                )
             except Exception as e:  # noqa: BLE001
                 self.last_error = str(e)
                 self._persist_assistant_turn()
                 await self._set_status(
                     self.chat_id, protocol.STATUS_ERROR, str(e)
                 )
-                await self._emit_event("error", text=str(e))
+                await self._emit_event(
+                    "error", text=str(e), code=protocol.error_code(e)
+                )
                 await self._set_status(self.chat_id, protocol.STATUS_IDLE, None)
                 await self._emit_event("status", status=protocol.STATUS_IDLE)
+            finally:
+                # Per-tool terminal buffers are only popped on a tool's final
+                # update, which a cancelled or failed turn never sends.
+                self._term_output.clear()
+                self._term_sent.clear()
 
         self._turn_task = asyncio.create_task(_run_turn())
         return {
@@ -2122,7 +2367,7 @@ class Worker:
                     "sessionId": self.acp_session_id,
                     "prompt": use_blocks,
                 },
-                timeout=600.0,
+                idle_timeout=_TURN_IDLE_GIVEUP_SECONDS,
             )
 
         try:
@@ -2143,7 +2388,24 @@ class Worker:
     def _persist_assistant_turn(self) -> None:
         self._close_segment()
 
+    async def wait_for_turn(self, *, timeout: Optional[float] = None) -> bool:
+        """Block until the turn started by [prompt] is over.
+
+        [prompt] returns as soon as the host has accepted the message — the
+        ACP turn runs on in the background. The scheduler read
+        `last_turn_text` straight after it and got an empty string, then sent
+        its "are you done?" prompt into the running turn, which came back as
+        "already running a turn" and recorded a lastError on every job.
+        Returns False if [timeout] expired with the turn still live.
+        """
+        task = self._turn_task
+        if task is None or task.done():
+            return True
+        done, _pending = await asyncio.wait({task}, timeout=timeout)
+        return bool(done)
+
     async def cancel(self) -> None:
+        self._turn_abandoned = False
         if not self.acp_session_id:
             return
         task = self._turn_task
@@ -2169,6 +2431,13 @@ class Worker:
             if not fut.done():
                 fut.set_result({"stopReason": "cancelled"})
         self._persist_assistant_turn()
+        # Nothing that was open belongs to the next turn: the tool buffers
+        # keyed by abandoned tool call ids never get their final update, and
+        # a permission prompt the user never answered can no longer be
+        # answered at all.
+        self._term_output.clear()
+        self._term_sent.clear()
+        self._open_permissions.clear()
         await self._emit_event("turn_complete", reason="cancelled")
         await self._set_status(self.chat_id, protocol.STATUS_IDLE, None)
         await self._emit_event("status", status=protocol.STATUS_IDLE)
@@ -2223,7 +2492,16 @@ class Worker:
             # Devices derive message ids from (turnId, seq) so every one of
             # them stores a streamed segment under the same id.
             payload.setdefault("turnId", turn)
-        seq = await self._emit({"chatId": self.chat_id, "kind": kind, **payload})
+        if self._backfilling:
+            # Replay of a journal written while the daemon was down. The text
+            # still has to reach the transcript — that is the whole point —
+            # but broadcasting it as live events would replay a finished turn
+            # onto every attached device.
+            seq: Optional[int] = None
+        else:
+            seq = await self._emit(
+                {"chatId": self.chat_id, "kind": kind, **payload}
+            )
         if kind == "text":
             if self._seg_id is None:
                 self._seg_id = (
@@ -2233,18 +2511,40 @@ class Worker:
                 )
             self._seg_text += str(payload.get("text") or "")
         elif kind in ("thought", "tool_start", "tool_update"):
-            self._close_segment()
+            self._close_segment(dedupe=self._backfilling)
 
-    def _close_segment(self) -> None:
-        """Persist the reply text streamed since the last cut, if any."""
+    def _close_segment(self, *, dedupe: bool = False) -> None:
+        """Persist the reply text streamed since the last cut, if any.
+
+        [dedupe] routes the row through the merging writer instead of a plain
+        append: a backfilled segment carries a locally minted id, so the copy
+        a device already pushed for the same text can only be recognised by
+        its body.
+        """
         seg_id, text = self._seg_id, self._seg_text.strip()
         self._seg_id, self._seg_text = None, ""
         if not seg_id or not text:
             return
         try:
-            transcript_store.append_message(
-                self.chat_id, role="assistant", content=text, message_id=seg_id
-            )
+            if dedupe:
+                transcript_store.upsert_messages(
+                    self.chat_id,
+                    [
+                        {
+                            "id": seg_id,
+                            "chat_id": self.chat_id,
+                            "role": "assistant",
+                            "content": text,
+                        }
+                    ],
+                )
+            else:
+                transcript_store.append_message(
+                    self.chat_id,
+                    role="assistant",
+                    content=text,
+                    message_id=seg_id,
+                )
         except Exception:  # noqa: BLE001
             pass
 
@@ -2275,6 +2575,12 @@ class Worker:
         if not method:
             return
         params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+
+        if self._backfilling and msg.get("id") is not None:
+            # A replayed request (permission, plan, question) was answered by
+            # the previous daemon or died with it; answering it again writes a
+            # reply the agent has no id for.
+            return
 
         if method in ("session/update",) or str(method).endswith("/update"):
             if self._replaying:
@@ -2349,6 +2655,9 @@ class Worker:
             state = str(update.get("state") or "").lower()
             stop = str(update.get("stopReason") or update.get("stop_reason") or "")
             if state == "idle" or stop:
+                # A turn the host gave up waiting on has now really ended, so
+                # the chat accepts prompts again without anyone cancelling.
+                self._turn_abandoned = False
                 self._persist_assistant_turn()
                 await self._emit_event(
                     "turn_complete", reason=stop or "end_turn"
@@ -2363,6 +2672,7 @@ class Worker:
 
         bare = update.get("stopReason") or update.get("stop_reason")
         if bare:
+            self._turn_abandoned = False
             self._persist_assistant_turn()
             await self._emit_event("turn_complete", reason=str(bare))
             return
@@ -2512,6 +2822,12 @@ class Worker:
         if final:
             self._term_output.pop(tid, None)
             self._term_sent.pop(tid, None)
+        elif len(self._term_output) > _TERM_BUFFER_MAX_TOOLS:
+            # A turn that ends any way but cleanly leaves its tools without a
+            # final update, so cap the ids kept: oldest out first.
+            for stale in list(self._term_output)[:-_TERM_BUFFER_MAX_TOOLS]:
+                self._term_output.pop(stale, None)
+                self._term_sent.pop(stale, None)
 
     async def _handle_permission(
         self, req_id: Any, params: dict[str, Any]
@@ -2586,6 +2902,11 @@ class Worker:
                 return
 
         rid = str(req_id)
+        # Prompts nobody answered (the turn was cancelled, the device went
+        # away) are never popped, so keep only the most recent few.
+        if len(self._open_permissions) >= _OPEN_PERMISSION_MAX:
+            for stale in list(self._open_permissions)[: -(_OPEN_PERMISSION_MAX - 1)]:
+                self._open_permissions.pop(stale, None)
         self._open_permissions[rid] = {
             "raw_id": req_id,
             "options": options,
@@ -2605,6 +2926,22 @@ class Worker:
     async def stop(
         self, delete_files: bool = False, *, reason: str = "stop() requested"
     ) -> None:
+        # `agents.stop` used to kill tmux and walk away, leaving [_turn_task]
+        # waiting on a future nothing would ever resolve and [_pending]
+        # un-failed. Ten minutes later the dead worker "resurrected": the
+        # prompt timed out, posted an error and an idle status into a chat the
+        # user had stopped, and the phone lit up as if the agent were back.
+        self._turn_abandoned = False
+        task = self._turn_task
+        self._turn_task = None
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+            except Exception:  # noqa: BLE001
+                pass
         if self._tail_task:
             self._tail_task.cancel()
             try:
@@ -2612,10 +2949,11 @@ class Worker:
             except asyncio.CancelledError:
                 pass
             self._tail_task = None
-        if self._input is not None:
-            self._input.close()
-            self._input = None
-        self._attached = False
+        # Fails every in-flight ACP request instead of leaving it hanging.
+        await self._detach_fifo()
+        self._term_output.clear()
+        self._term_sent.clear()
+        self._open_permissions.clear()
         await asyncio.to_thread(kill_agent, self.chat_id, reason)
         if delete_files:
             import shutil

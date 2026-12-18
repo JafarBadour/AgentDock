@@ -235,14 +235,20 @@ def trim_journal_file(
     *,
     max_bytes: int = JOURNAL_MAX_BYTES,
     keep_bytes: int = JOURNAL_KEEP_BYTES,
-) -> bool:
-    """If journal exceeds [max_bytes], keep only the trailing [keep_bytes]."""
+) -> int:
+    """If journal exceeds [max_bytes], keep only the trailing [keep_bytes].
+
+    Returns how many leading bytes were dropped (0 when nothing was trimmed),
+    because the worker tailing this file has to move its own offset down by
+    exactly that much — a shrink it cannot explain reads as a restart, and it
+    then replays the kept window as live ACP.
+    """
     try:
         size = path.stat().st_size
     except OSError:
-        return False
+        return 0
     if size <= max_bytes:
-        return False
+        return 0
     try:
         with path.open("rb") as fh:
             fh.seek(max(0, size - keep_bytes))
@@ -250,14 +256,30 @@ def trim_journal_file(
             fh.readline()
             data = fh.read()
         path.write_bytes(data)
-        return True
+        return max(0, size - len(data))
     except OSError:
-        return False
+        return 0
 
 
 # ---------------------------------------------------------------------------
 # Stray daemons
 # ---------------------------------------------------------------------------
+
+def _executable_token(args: str) -> str:
+    """The interpreter a command line starts with, quotes and all removed.
+
+    Windows reports `"C:\\Program Files\\Python\\python.exe" -m adsm serve`,
+    where a plain `split()` leaves `"C:\\Program` as the first token and the
+    daemon looks like something else entirely.
+    """
+    text = args.strip()
+    if text.startswith('"'):
+        end = text.find('"', 1)
+        head = text[1:end] if end > 0 else text[1:]
+    else:
+        head = text.split(None, 1)[0] if text else ""
+    return head.replace("\\", "/").rsplit("/", 1)[-1].lower()
+
 
 def is_adsm_daemon_cmdline(args: str) -> bool:
     """True for `<something>/python3.x -m adsm serve` and nothing else.
@@ -273,18 +295,121 @@ def is_adsm_daemon_cmdline(args: str) -> bool:
     tokens = args.split()
     if len(tokens) < 4 or tokens[-3:] != ["-m", "adsm", "serve"]:
         return False
-    exe = tokens[0].replace("\\", "/").rsplit("/", 1)[-1].lower()
-    return exe.startswith("python")
+    exe = _executable_token(args)
+    return exe.startswith("python") or exe.startswith("pythonw")
+
+
+def is_adsm_daemon_process(image: str, args: str) -> bool:
+    """[is_adsm_daemon_cmdline] for a host that also reports the image name.
+
+    Windows is the reason this exists. Its CSV loses the quotes around an
+    interpreter path, so `"C:\\Program Files\\Python312\\python.exe" -m adsm
+    serve` arrives as something whose first whitespace-separated token is
+    `C:\\Program` — unrecognisable as an interpreter, while
+    `cmd.exe /c python -m adsm serve` looks like one. The image name settles
+    it without guessing where the quotes were.
+    """
+    tokens = args.split()
+    if len(tokens) < 4 or tokens[-3:] != ["-m", "adsm", "serve"]:
+        return False
+    exe = (image or "").replace("\\", "/").rsplit("/", 1)[-1].lower()
+    if exe:
+        return exe.startswith("python")
+    return is_adsm_daemon_cmdline(args)
+
+
+def parse_windows_process_table(text: str) -> list[tuple[int, str, str]]:
+    """`(pid, image, command line)` rows out of `wmic process ... /format:csv`.
+
+    wmic emits a blank first line, repeats the header, and quotes any field
+    containing a comma. Parsed with the csv module rather than a split so a
+    path like `C:\\Users\\a,b\\python.exe` does not shift the pid column.
+    """
+    import csv
+    import io
+
+    rows: list[tuple[int, str, str]] = []
+    lines = [ln for ln in text.splitlines() if ln.strip()]
+    if not lines:
+        return rows
+    header: list[str] = []
+    for raw in lines:
+        fields = next(csv.reader(io.StringIO(raw)))
+        lowered = [f.strip().lower() for f in fields]
+        if "processid" in lowered and "commandline" in lowered:
+            header = lowered
+            continue
+        if not header or len(fields) != len(header):
+            continue
+        record = dict(zip(header, fields))
+        try:
+            pid = int(str(record.get("processid") or "").strip())
+        except ValueError:
+            continue
+        rows.append(
+            (
+                pid,
+                str(record.get("name") or "").strip(),
+                str(record.get("commandline") or "").strip(),
+            )
+        )
+    return rows
+
+
+def _windows_process_table() -> list[tuple[int, str, str]]:
+    """Every process with its command line, on a host with no `ps`."""
+    no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    commands = [
+        [
+            "wmic",
+            "process",
+            "get",
+            "commandline,name,processid",
+            "/format:csv",
+        ],
+        [
+            "powershell",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "Get-CimInstance Win32_Process | "
+            "Select-Object ProcessId,Name,CommandLine | "
+            "ConvertTo-Csv -NoTypeInformation",
+        ],
+    ]
+    for cmd in commands:
+        try:
+            r = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=20,
+                creationflags=no_window,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        rows = parse_windows_process_table(r.stdout or "")
+        if rows:
+            return rows
+    return []
 
 
 def list_adsm_daemon_pids() -> list[int]:
     """Every `python -m adsm serve` process on this host, by pid.
 
-    See [is_adsm_daemon_cmdline] for what counts. Windows has no `ps`; the
-    pid file is the only handle there.
+    See [is_adsm_daemon_cmdline] for what counts. Windows used to be excluded
+    outright, so a PC accumulated one daemon per restart exactly the way the
+    Macs did before the sweep existed — each one adopting every session
+    directory and running its own idle reaper over the same `~/.agentdock`.
+    `wmic` (PowerShell where it has been removed) is that host's `ps`.
     """
     if os.name == "nt":
-        return []
+        return [
+            pid
+            for pid, image, args in _windows_process_table()
+            if is_adsm_daemon_process(image, args)
+        ]
     try:
         r = subprocess.run(
             ["ps", "-eo", "pid=,args="],
@@ -310,6 +435,10 @@ def list_adsm_daemon_pids() -> list[int]:
 
 
 def _pid_alive(pid: int) -> bool:
+    if os.name == "nt":
+        # `os.kill(pid, 0)` is TerminateProcess on Windows, not a probe: it
+        # would kill the very process it is asked about.
+        return pid in {p for p, _image, _args in _windows_process_table()}
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
@@ -319,11 +448,21 @@ def _pid_alive(pid: int) -> bool:
     return True
 
 
+def _terminate_windows(pid: int, _sig: int) -> None:
+    """`taskkill /T /F` — the whole agent tree, not just the daemon."""
+    subprocess.run(
+        ["taskkill", "/T", "/F", "/PID", str(pid)],
+        capture_output=True,
+        check=False,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+
+
 def reap_stray_daemons(
     keep_pid: int,
     *,
     pids: Optional[list[int]] = None,
-    kill=os.kill,
+    kill=None,
     sleep=time.sleep,
     alive=_pid_alive,
     grace: float = 2.0,
@@ -336,9 +475,12 @@ def reap_stray_daemons(
     while the other still has a phone watching them. SIGTERM first so the
     loser can skip its own cleanup (it does not own the pid file), SIGKILL
     whatever is still there after [grace] seconds.
+
+    Windows has no SIGTERM worth sending, so there the first signal is
+    already `taskkill /T /F` and the grace loop just confirms it landed.
     """
-    if os.name == "nt":
-        return []
+    if kill is None:
+        kill = _terminate_windows if os.name == "nt" else os.kill
     me = os.getpid()
     targets = [
         p
@@ -359,9 +501,12 @@ def reap_stray_daemons(
     while pending and time.monotonic() < deadline:
         sleep(0.1)
         pending = [p for p in pending if alive(p)]
+    # Windows has no SIGKILL at all, and `taskkill /F` was already the first
+    # attempt there, so repeating SIGTERM is the honest no-op.
+    hard = getattr(signal, "SIGKILL", signal.SIGTERM)
     for p in pending:
         try:
-            kill(p, signal.SIGKILL)
+            kill(p, hard)
         except (ProcessLookupError, PermissionError):
             continue
     return targets
