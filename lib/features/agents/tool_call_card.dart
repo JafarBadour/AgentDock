@@ -1,4 +1,7 @@
+import 'dart:convert';
+
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_linkify/flutter_linkify.dart';
 import 'package:url_launcher/url_launcher.dart';
 
@@ -175,84 +178,94 @@ class _ToolCallGroupCardState extends State<ToolCallGroupCard> {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            InkWell(
-              borderRadius: BorderRadius.circular(8),
-              onTap: _loading ? null : () => _toggle(),
-              child: Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 5),
-                child: Row(
-                  children: [
-                    if (_loading)
-                      SizedBox(
-                        width: 14,
-                        height: 14,
-                        child: CircularProgressIndicator(
-                          strokeWidth: 1.5,
-                          color: scheme.primary,
+            // Visually this header is an icon, a one-line summary and a
+            // chevron; to a screen reader it was an unlabelled tap target
+            // with no hint that it opened anything.
+            Semantics(
+              button: true,
+              expanded: _expanded,
+              label: widget.tools.length == 1
+                  ? 'Agent action, ${widget.tools.first.displayTitle}'
+                  : 'Agent actions, ${widget.tools.length} tools',
+              child: InkWell(
+                borderRadius: BorderRadius.circular(8),
+                onTap: _loading ? null : () => _toggle(),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 5),
+                  child: Row(
+                    children: [
+                      if (_loading)
+                        SizedBox(
+                          width: 14,
+                          height: 14,
+                          child: CircularProgressIndicator(
+                            strokeWidth: 1.5,
+                            color: scheme.primary,
+                          ),
+                        )
+                      else
+                        Icon(
+                          hard
+                              ? Icons.error_outline
+                              : widget.tools.length == 1
+                                  ? toolKindIcon(widget.tools.first)
+                                  : Icons.layers_outlined,
+                          size: 14,
+                          color: hard
+                              ? scheme.error
+                              : _anyActive
+                                  ? scheme.primary
+                                  : scheme.outline,
                         ),
-                      )
-                    else
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Shimmer(
+                          enabled:
+                              widget.animate && _anyActive && !_expanded,
+                          child: Text.rich(
+                            _loading
+                                ? TextSpan(
+                                    text: 'Loading tools…',
+                                    style: theme.textTheme.bodySmall?.copyWith(
+                                      color: labelColor,
+                                      fontWeight: FontWeight.w500,
+                                      height: 1.3,
+                                    ),
+                                  )
+                                : _groupLabel(theme, labelColor),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ),
+                      ),
+                      if (!_loading && hard) ...[
+                        Text(
+                          _hardFailCount == 1
+                              ? 'Failed'
+                              : '$_hardFailCount failed',
+                          style: theme.textTheme.labelSmall
+                              ?.copyWith(color: scheme.error),
+                        ),
+                        const SizedBox(width: 4),
+                      ] else if (!_loading && softOnly) ...[
+                        Text(
+                          _softFailCount == 1
+                              ? 'Exit 1'
+                              : '$_softFailCount exit ≠0',
+                          style: theme.textTheme.labelSmall
+                              ?.copyWith(color: scheme.outline),
+                        ),
+                        const SizedBox(width: 4),
+                      ],
                       Icon(
-                        hard
-                            ? Icons.error_outline
-                            : widget.tools.length == 1
-                                ? toolKindIcon(widget.tools.first)
-                                : Icons.layers_outlined,
-                        size: 14,
-                        color: hard
-                            ? scheme.error
-                            : _anyActive
-                                ? scheme.primary
-                                : scheme.outline,
+                        _expanded
+                            ? Icons.keyboard_arrow_up_rounded
+                            : Icons.keyboard_arrow_down_rounded,
+                        size: 16,
+                        color: scheme.outline,
                       ),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: Shimmer(
-                        enabled:
-                            widget.animate && _anyActive && !_expanded,
-                        child: Text.rich(
-                          _loading
-                              ? TextSpan(
-                                  text: 'Loading tools…',
-                                  style: theme.textTheme.bodySmall?.copyWith(
-                                    color: labelColor,
-                                    fontWeight: FontWeight.w500,
-                                    height: 1.3,
-                                  ),
-                                )
-                              : _groupLabel(theme, labelColor),
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                        ),
-                      ),
-                    ),
-                    if (!_loading && hard) ...[
-                      Text(
-                        _hardFailCount == 1
-                            ? 'Failed'
-                            : '$_hardFailCount failed',
-                        style: theme.textTheme.labelSmall
-                            ?.copyWith(color: scheme.error),
-                      ),
-                      const SizedBox(width: 4),
-                    ] else if (!_loading && softOnly) ...[
-                      Text(
-                        _softFailCount == 1
-                            ? 'Exit 1'
-                            : '$_softFailCount exit ≠0',
-                        style: theme.textTheme.labelSmall
-                            ?.copyWith(color: scheme.outline),
-                      ),
-                      const SizedBox(width: 4),
                     ],
-                    Icon(
-                      _expanded
-                          ? Icons.keyboard_arrow_up_rounded
-                          : Icons.keyboard_arrow_down_rounded,
-                      size: 16,
-                      color: scheme.outline,
-                    ),
-                  ],
+                  ),
                 ),
               ),
             ),
@@ -465,13 +478,19 @@ class _ToolCallCardState extends State<ToolCallCard> {
                       if (tool.rawInput?.isNotEmpty ?? false) ...[
                         _SectionLabel('Input'),
                         const SizedBox(height: 4),
-                        _CodeBlock(text: tool.rawInput!),
+                        _CodeBlock(
+                          text: tool.rawInput!,
+                          title: '${tool.displayTitle} · input',
+                        ),
                         const SizedBox(height: 8),
                       ],
                       if (tool.rawOutput?.isNotEmpty ?? false) ...[
                         _SectionLabel('Output'),
                         const SizedBox(height: 4),
-                        _CodeBlock(text: tool.rawOutput!),
+                        _CodeBlock(
+                          text: tool.rawOutput!,
+                          title: '${tool.displayTitle} · output',
+                        ),
                       ],
                     ],
                   ),
@@ -504,47 +523,170 @@ class _SectionLabel extends StatelessWidget {
   }
 }
 
-class _CodeBlock extends StatelessWidget {
-  const _CodeBlock({required this.text});
+/// Most a tool's input/output may lay out inside the transcript row.
+///
+/// [ToolCallState.formatOpaque] caps a payload at 180 KB, and expanding one
+/// put all of it into a single `SelectableLinkify` — one text layout over
+/// ~180 000 characters (plus a URL regex pass over the lot) on the UI isolate,
+/// behind a 220 px window the user can only ever see 20 lines of. The row now
+/// shows a head and tail slice and routes the rest to [ToolOutputScreen],
+/// which lays out one line per list element.
+const int kInlineToolTextBytes = 4096;
 
+/// Head/tail slice of [text] when it is past [kInlineToolTextBytes].
+///
+/// The tail matters: a failing command's error is at the end, and head-only
+/// clipping would hide exactly the part the user expanded the row to read.
+String clipToolText(String text) {
+  if (text.length <= kInlineToolTextBytes) return text;
+  const tail = kInlineToolTextBytes ~/ 4;
+  const head = kInlineToolTextBytes - tail;
+  final skipped = text.length - head - tail;
+  return '${text.substring(0, head)}\n'
+      '… $skipped more characters …\n'
+      '${text.substring(text.length - tail)}';
+}
+
+Future<void> _openLink(LinkableElement link) async {
+  var raw = link.url.trim();
+  if (!raw.contains('://')) raw = 'https://$raw';
+  final uri = Uri.tryParse(raw);
+  if (uri == null) return;
+  try {
+    await launchUrl(uri, mode: LaunchMode.externalApplication);
+  } catch (_) {}
+}
+
+class _CodeBlock extends StatelessWidget {
+  const _CodeBlock({required this.text, required this.title});
+
+  final String text;
+
+  /// Appbar title for the full-output route.
+  final String title;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final clipped = clipToolText(text);
+    final isClipped = clipped.length != text.length;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Container(
+          width: double.infinity,
+          constraints: const BoxConstraints(maxHeight: 220),
+          padding: const EdgeInsets.all(10),
+          decoration: BoxDecoration(
+            color: theme.colorScheme.surface,
+            borderRadius: BorderRadius.circular(8),
+            border: Border.all(color: theme.colorScheme.outlineVariant),
+          ),
+          child: SingleChildScrollView(
+            child: SelectableLinkify(
+              text: clipped,
+              onOpen: _openLink,
+              options: const LinkifyOptions(humanize: false, looseUrl: true),
+              style: theme.textTheme.bodySmall?.copyWith(
+                fontFamily: 'monospace',
+                fontSize: 11,
+                height: 1.4,
+              ),
+              linkStyle: TextStyle(
+                color: theme.colorScheme.primary,
+                decoration: TextDecoration.underline,
+                fontFamily: 'monospace',
+                fontSize: 11,
+                height: 1.4,
+              ),
+            ),
+          ),
+        ),
+        if (isClipped)
+          Align(
+            alignment: Alignment.centerLeft,
+            child: TextButton.icon(
+              style: TextButton.styleFrom(
+                visualDensity: VisualDensity.compact,
+                padding: const EdgeInsets.symmetric(horizontal: 8),
+              ),
+              icon: const Icon(Icons.open_in_full_rounded, size: 14),
+              label: Text(
+                'Show full output (${(text.length / 1024).round()} KB)',
+                style: theme.textTheme.labelSmall,
+              ),
+              onPressed: () => Navigator.of(context).push(
+                MaterialPageRoute<void>(
+                  builder: (_) => ToolOutputScreen(title: title, text: text),
+                ),
+              ),
+            ),
+          ),
+      ],
+    );
+  }
+}
+
+/// A tool payload in full, one line per list element.
+///
+/// The transcript row deliberately cannot do this: a `ListView.builder` only
+/// lays out the lines on screen, so a 180 KB log costs the same as a 1 KB one.
+class ToolOutputScreen extends StatelessWidget {
+  const ToolOutputScreen({
+    super.key,
+    required this.title,
+    required this.text,
+  });
+
+  final String title;
   final String text;
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    return Container(
-      width: double.infinity,
-      constraints: const BoxConstraints(maxHeight: 220),
-      padding: const EdgeInsets.all(10),
-      decoration: BoxDecoration(
-        color: theme.colorScheme.surface,
-        borderRadius: BorderRadius.circular(8),
-        border: Border.all(color: theme.colorScheme.outlineVariant),
-      ),
-      child: SingleChildScrollView(
-        child: SelectableLinkify(
-          text: text,
-          onOpen: (link) async {
-            var raw = link.url.trim();
-            if (!raw.contains('://')) raw = 'https://$raw';
-            final uri = Uri.tryParse(raw);
-            if (uri == null) return;
-            try {
-              await launchUrl(uri, mode: LaunchMode.externalApplication);
-            } catch (_) {}
-          },
-          options: const LinkifyOptions(humanize: false, looseUrl: true),
-          style: theme.textTheme.bodySmall?.copyWith(
-            fontFamily: 'monospace',
-            fontSize: 11,
-            height: 1.4,
+    final lines = const LineSplitter().convert(text);
+    final style = theme.textTheme.bodySmall?.copyWith(
+      fontFamily: 'monospace',
+      fontSize: 11,
+      height: 1.4,
+    );
+    return Scaffold(
+      appBar: AppBar(
+        title: Text(title, overflow: TextOverflow.ellipsis),
+        actions: [
+          IconButton(
+            tooltip: 'Copy all',
+            icon: const Icon(Icons.copy_rounded),
+            onPressed: () async {
+              await Clipboard.setData(ClipboardData(text: text));
+              if (!context.mounted) return;
+              ScaffoldMessenger.of(context).showSnackBar(
+                const SnackBar(content: Text('Copied tool output')),
+              );
+            },
           ),
-          linkStyle: TextStyle(
-            color: theme.colorScheme.primary,
-            decoration: TextDecoration.underline,
-            fontFamily: 'monospace',
-            fontSize: 11,
-            height: 1.4,
+        ],
+      ),
+      body: SelectionArea(
+        child: ListView.builder(
+          padding: const EdgeInsets.fromLTRB(12, 12, 12, 40),
+          itemCount: lines.length,
+          // Plain [Linkify], not the selectable one: nesting a
+          // `SelectableText` per line inside a `SelectionArea` gives each row
+          // its own selection, so drag-select across lines stops at the first.
+          itemBuilder: (context, i) => Linkify(
+            text: lines[i].isEmpty ? ' ' : lines[i],
+            onOpen: _openLink,
+            options: const LinkifyOptions(humanize: false, looseUrl: true),
+            style: style,
+            linkStyle: TextStyle(
+              color: theme.colorScheme.primary,
+              decoration: TextDecoration.underline,
+              fontFamily: 'monospace',
+              fontSize: 11,
+              height: 1.4,
+            ),
           ),
         ),
       ),
