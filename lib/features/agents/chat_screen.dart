@@ -145,12 +145,14 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
   // everything dispose() touches through a provider is captured here.
   late final ChatComposerDrafts _composerDrafts;
   late final StateController<String?> _focusedChatId;
+  late final ChatConnectCoordinator _connectCoordinator;
 
   @override
   void initState() {
     super.initState();
     _composerDrafts = ref.read(chatComposerDraftsProvider.notifier);
     _focusedChatId = ref.read(focusedChatIdProvider.notifier);
+    _connectCoordinator = ref.read(chatConnectCoordinatorProvider.notifier);
     _composerCtl = ChatComposerController(
       chatId: widget.chatId,
       onNotice: _showNotice,
@@ -168,9 +170,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
     });
     // The coordinator owns bring-up; this screen only reflects it and lends
     // it a `context` for the sign-in sheets while mounted.
-    ref
-        .read(chatConnectCoordinatorProvider.notifier)
-        .attachUi(widget.chatId, this);
+    _connectCoordinator.attachUi(widget.chatId, this);
     ref.listenManual(
       chatConnectCoordinatorProvider.select((m) => m[widget.chatId]),
       (_, next) => _applyConnectProgress(next),
@@ -1614,9 +1614,13 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
     }
     // Hand back the login-sheet delegate without disturbing an in-flight
     // connect; the coordinator keeps going without a screen.
-    ref
-        .read(chatConnectCoordinatorProvider.notifier)
-        .detachUi(widget.chatId, this);
+    //
+    // Through the captured notifier, never `ref`: Riverpod refuses `ref` once
+    // the element is unmounted, and `ConsumerStatefulElement.unmount` runs
+    // before `State.dispose`. Reading it here threw on every single close of
+    // a chat, and the throw took the whole rest of this method with it — the
+    // timers, the notifiers, the open recording and the unsaved draft.
+    _connectCoordinator.detachUi(widget.chatId, this);
     // Providers must not change mid-frame (unmount runs inside finalizeTree),
     // so clear focus once this frame is done; the guard keeps a chat that
     // took focus in the meantime untouched.
@@ -1636,7 +1640,12 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
     _connectStatusN.dispose();
     // Cancels an open recording and the elapsed ticker on its way out.
     _voice.dispose();
-    _syncComposerDraft();
+    // Saving the draft is a provider write, so it waits for the frame to end
+    // for the same reason the focus clear does. (Nothing ever reached this
+    // line before: the `ref` read above threw first, and the draft the user
+    // had half-typed was dropped on every close.)
+    final draft = _composerCtl.text.text;
+    Future<void>(() => _composerDrafts.setDraft(chatId, draft));
     _composerCtl.dispose();
     super.dispose();
   }
