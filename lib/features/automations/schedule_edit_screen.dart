@@ -14,7 +14,9 @@ import '../../data/models/repo.dart';
 import '../../data/models/scheduled_job.dart';
 import '../../data/secure/safe_log.dart';
 import '../../services/agent_runtime_host.dart';
+import '../../services/schedule_runner.dart';
 import '../agents/agents_screen.dart';
+import 'device_time_zone.dart';
 
 class ScheduleEditScreen extends ConsumerStatefulWidget {
   const ScheduleEditScreen({
@@ -54,6 +56,9 @@ class _ScheduleEditScreenState extends ConsumerState<ScheduleEditScreen> {
   String? _chatId;
   int _hour = 9;
   int _minute = 0;
+
+  /// IANA zone the hour/minute above belong to, shown next to the time.
+  String? _timeZone;
   DateTime _onceAt = DateTime.now().add(const Duration(hours: 1));
   final Set<int> _weekdays = {DateTime.monday};
   ScheduledJob? _existing;
@@ -78,6 +83,9 @@ class _ScheduleEditScreenState extends ConsumerState<ScheduleEditScreen> {
 
   Future<void> _load() async {
     final db = ref.read(appDatabaseProvider);
+    // Default to this device's zone; a job that came from the host keeps the
+    // zone the host recorded (set below).
+    _timeZone = await DeviceTimeZone.resolve();
     final tree = await ref.read(agentsTreeProvider.future);
     final hostsById = {for (final h in tree.hosts) h.id: h};
     final options = <_AgentOption>[];
@@ -121,6 +129,7 @@ class _ScheduleEditScreenState extends ConsumerState<ScheduleEditScreen> {
           ..clear()
           ..addAll(job.weekdays.isEmpty ? {DateTime.monday} : job.weekdays);
         _donePrompt.text = job.donePrompt ?? '';
+        _timeZone = job.timeZone ?? _timeZone;
         _contextSummary = job.contextSummary;
         _attachContext =
             job.contextSummary != null && job.contextSummary!.isNotEmpty;
@@ -302,6 +311,7 @@ class _ScheduleEditScreenState extends ConsumerState<ScheduleEditScreen> {
 
     final done = _donePrompt.text.trim();
     final job = ScheduledJob(
+      timeZone: _timeZone,
       id: _existing?.id ?? const Uuid().v4(),
       number: _existing?.number ??
           await ref.read(appDatabaseProvider).nextScheduledJobNumber(),
@@ -329,21 +339,32 @@ class _ScheduleEditScreenState extends ConsumerState<ScheduleEditScreen> {
       updatedAt: now,
     );
 
+    // saveJob used to swallow the host failure, so this screen reported
+    // success for a schedule that only existed on the phone — and schedules
+    // only ever run on the host.
+    ScheduleSaveResult result;
     try {
-      await ref.read(scheduleRunnerProvider).saveJob(job);
-      if (mounted) {
-        setState(() => _saving = false);
-        context.pop();
-      }
+      result = await ref.read(scheduleRunnerProvider).saveJob(job);
     } catch (e) {
-      if (mounted) {
-        setState(() => _saving = false);
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Saved locally; host sync failed: $e')),
-        );
-        context.pop();
-      }
+      result = ScheduleSaveResult.localOnly(e);
     }
+    if (!mounted) return;
+    setState(() => _saving = false);
+    if (!result.syncedToHost) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            result.error == null
+                ? 'Saved on this device — no host for that agent yet, so it '
+                    'will not run until one connects.'
+                : 'Saved on this device — the host did not take it: '
+                    '${result.error}',
+          ),
+          duration: const Duration(seconds: 8),
+        ),
+      );
+    }
+    context.pop();
   }
 
   Future<void> _delete() async {
@@ -560,6 +581,13 @@ class _ScheduleEditScreenState extends ConsumerState<ScheduleEditScreen> {
     );
   }
 
+  String get _timeOfDayLabel {
+    final clock = '${_hour.toString().padLeft(2, '0')}:'
+        '${_minute.toString().padLeft(2, '0')}';
+    final zone = _timeZone;
+    return zone == null || zone.isEmpty ? clock : '$clock $zone';
+  }
+
   List<Widget> _kindFields(BuildContext context) {
     switch (_kind) {
       case ScheduleKind.once:
@@ -588,10 +616,9 @@ class _ScheduleEditScreenState extends ConsumerState<ScheduleEditScreen> {
           ListTile(
             contentPadding: EdgeInsets.zero,
             title: const Text('Time of day'),
-            subtitle: Text(
-              '${_hour.toString().padLeft(2, '0')}:'
-              '${_minute.toString().padLeft(2, '0')}',
-            ),
+            // Name the zone: the host decides when "09:00" is, and it is not
+            // always in the same country as the phone.
+            subtitle: Text(_timeOfDayLabel),
             trailing: const Icon(Icons.schedule),
             onTap: _pickDailyTime,
           ),
@@ -601,10 +628,9 @@ class _ScheduleEditScreenState extends ConsumerState<ScheduleEditScreen> {
           ListTile(
             contentPadding: EdgeInsets.zero,
             title: const Text('Time of day'),
-            subtitle: Text(
-              '${_hour.toString().padLeft(2, '0')}:'
-              '${_minute.toString().padLeft(2, '0')}',
-            ),
+            // Name the zone: the host decides when "09:00" is, and it is not
+            // always in the same country as the phone.
+            subtitle: Text(_timeOfDayLabel),
             trailing: const Icon(Icons.schedule),
             onTap: _pickDailyTime,
           ),

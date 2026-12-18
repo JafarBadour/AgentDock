@@ -4,6 +4,24 @@ import '../data/secure/safe_log.dart';
 import 'agentdock_service.dart';
 import 'schedule_sync_service.dart';
 
+/// Left in [ScheduledJob.lastError] when the host has not accepted a job yet.
+///
+/// Execution is host-side, so a job that only exists on the phone never fires;
+/// the row has to say so.
+const kScheduleHostSyncPending = 'Saved on this device — not on the host yet.';
+
+/// Outcome of [ScheduleRunner.saveJob].
+class ScheduleSaveResult {
+  const ScheduleSaveResult.synced() : error = null, syncedToHost = true;
+
+  const ScheduleSaveResult.localOnly(this.error) : syncedToHost = false;
+
+  final bool syncedToHost;
+
+  /// Null when there simply was no host for the chat.
+  final Object? error;
+}
+
 /// Thin phone-side schedule helper: sync/pull + host `run_now`.
 ///
 /// Due execution runs on ADSM (`scheduler.py`), not on this timer.
@@ -61,7 +79,11 @@ class ScheduleRunner {
   }
 
   /// Local + host upsert used by Automate UI and `/schedule`.
-  Future<void> saveJob(ScheduledJob job) async {
+  ///
+  /// The result says whether the host actually has the job. This used to be
+  /// swallowed, so the editor reported a plain success for a schedule that
+  /// existed only on the phone and would never fire.
+  Future<ScheduleSaveResult> saveJob(ScheduledJob job) async {
     await _db.upsertScheduledJob(job);
     // Agent record must land on the host before (or with) the schedule, or
     // other devices cannot import the job (SQLite FK needs the chat row).
@@ -72,13 +94,30 @@ class ScheduleRunner {
     }
     try {
       final hostJob = await _sync.upsertToHost(job);
-      if (hostJob != null) {
-        await _db.upsertScheduledJob(hostJob);
+      if (hostJob == null) {
+        // No host for this chat — nothing is going to run it.
+        await _markPending(job);
+        return const ScheduleSaveResult.localOnly(null);
       }
+      await _db.upsertScheduledJob(hostJob);
+      onJobsChanged?.call();
+      return const ScheduleSaveResult.synced();
     } catch (e) {
-      SafeLog.d('host schedule upsert after save failed', e);
+      SafeLog.event(
+        'schedule.host.upsert.failed',
+        fields: {'job': job.id, 'chat': job.chatId},
+        error: e,
+      );
       // Keep local copy; host will get it on next successful sync attempt.
+      await _markPending(job);
+      return ScheduleSaveResult.localOnly(e);
     }
+  }
+
+  Future<void> _markPending(ScheduledJob job) async {
+    await _db.upsertScheduledJob(
+      job.copyWith(lastError: kScheduleHostSyncPending),
+    );
     onJobsChanged?.call();
   }
 

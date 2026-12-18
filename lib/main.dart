@@ -14,7 +14,9 @@ import 'app/providers.dart';
 import 'app/router.dart';
 import 'app/platform_layout.dart';
 import 'app/wavy_background.dart';
+import 'data/models/scheduled_job.dart';
 import 'data/secure/safe_log.dart';
+import 'features/automations/device_time_zone.dart';
 import 'features/hosts/hosts_screen.dart';
 import 'features/agents/agents_screen.dart';
 import 'services/adsm_version.dart';
@@ -44,6 +46,11 @@ class _AgentHordeAppState extends ConsumerState<AgentHordeApp>
         await keep.ensureRunning();
       }());
       unawaited(_startDiagnosticsLog());
+      // Schedules are pushed with this device's zone, so a daily job fires at
+      // the user's 09:00 and not the host's.
+      unawaited(() async {
+        ScheduledJob.deviceTimeZone = await DeviceTimeZone.resolve();
+      }());
       unawaited(ref.read(localNotificationServiceProvider).init());
       // Keep provider alive so remote deletes tear down ACP sessions.
       ref.read(remoteDeletedChatsPrunerProvider);

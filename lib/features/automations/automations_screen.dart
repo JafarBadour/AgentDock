@@ -6,6 +6,7 @@ import 'package:go_router/go_router.dart';
 
 import '../../app/providers.dart';
 import '../../data/models/scheduled_job.dart';
+import '../../services/schedule_runner.dart';
 import '../agents/agent_status_indicators.dart';
 import '../agents/agents_screen.dart';
 
@@ -148,9 +149,11 @@ class _AutomationsScreenState extends ConsumerState<AutomationsScreen> {
                     ],
                   ),
                   subtitle: Text(
-                    '$agent · ${job.kind.label}'
+                    // Schedules only fire on the host, so a job the host has
+                    // not taken has to say so on the row itself.
+                    '$agent · ${job.scheduleSummary}'
                     '${job.enabled ? '' : ' · paused'}'
-                    '${job.lastError != null ? ' · error' : ''}',
+                    '${job.lastError == kScheduleHostSyncPending ? ' · not on the host yet' : job.lastError != null ? ' · error' : ''}',
                     maxLines: 2,
                     overflow: TextOverflow.ellipsis,
                   ),

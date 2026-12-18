@@ -63,6 +63,7 @@ class ScheduledJob {
     this.donePrompt,
     this.contextSummary,
     this.repeatUntilDone = false,
+    this.timeZone,
     required this.createdAt,
     required this.updatedAt,
   });
@@ -103,8 +104,23 @@ class ScheduledJob {
   /// When true (and [donePrompt] set), keep repeating until the agent answers yes.
   final bool repeatUntilDone;
 
+  /// IANA zone the wall-clock [hour] / [minute] belong to (`Europe/Amsterdam`).
+  ///
+  /// Daily and weekly jobs used to be computed in the device's zone for the
+  /// first run and in the host's zone for every run after, so a schedule set
+  /// to 09:00 drifted to the host's 09:00 the next morning.
+  final String? timeZone;
+
   final DateTime createdAt;
   final DateTime updatedAt;
+
+  /// Zone this device reports, used when a job carries none of its own.
+  ///
+  /// Set once at startup; there is no column for the per-job value, so a job
+  /// reloaded from SQLite is pushed with the zone of the device pushing it.
+  static String? deviceTimeZone;
+
+  String? get effectiveTimeZone => timeZone ?? deviceTimeZone;
 
   String get numberLabel => '#$number';
 
@@ -158,6 +174,9 @@ class ScheduledJob {
       'donePrompt': donePrompt,
       'contextSummary': contextSummary,
       'repeatUntilDone': repeatUntilDone,
+      // The host fires daily/weekly jobs in this zone, so "09:00" means the
+      // user's 09:00 wherever the machine happens to live.
+      if (effectiveTimeZone != null) 'timeZone': effectiveTimeZone,
       'createdAt': createdAt.toUtc().toIso8601String(),
       'updatedAt': updatedAt.toUtc().toIso8601String(),
       if (cwd != null && cwd.isNotEmpty) 'cwd': cwd,
@@ -249,6 +268,9 @@ class ScheduledJob {
               ? null
               : json['contextSummary']?.toString(),
       repeatUntilDone: json['repeatUntilDone'] == true,
+      timeZone: (json['timeZone'] as String?)?.trim().isEmpty == true
+          ? null
+          : json['timeZone']?.toString(),
       createdAt: parseRequired('createdAt'),
       updatedAt: parseRequired('updatedAt'),
     );
@@ -274,6 +296,7 @@ class ScheduledJob {
     String? contextSummary,
     bool clearContextSummary = false,
     bool? repeatUntilDone,
+    String? timeZone,
     DateTime? updatedAt,
   }) =>
       ScheduledJob(
@@ -297,6 +320,7 @@ class ScheduledJob {
             ? null
             : (contextSummary ?? this.contextSummary),
         repeatUntilDone: repeatUntilDone ?? this.repeatUntilDone,
+        timeZone: timeZone ?? this.timeZone,
         createdAt: createdAt,
         updatedAt: updatedAt ?? this.updatedAt,
       );
@@ -315,11 +339,19 @@ class ScheduledJob {
         }
         return 'Every $m min';
       case ScheduleKind.daily:
-        return 'Daily at ${_pad(hour ?? 9)}:${_pad(minute ?? 0)}';
+        return 'Daily at $clockLabel';
       case ScheduleKind.weekly:
         final names = weekdays.map(_weekdayName).join(', ');
-        return 'Weekly · $names · ${_pad(hour ?? 9)}:${_pad(minute ?? 0)}';
+        return 'Weekly · $names · $clockLabel';
     }
+  }
+
+  /// `09:00 Europe/Amsterdam` — naming the zone is the only way the user can
+  /// tell whose 09:00 the host will use.
+  String get clockLabel {
+    final clock = '${_pad(hour ?? 9)}:${_pad(minute ?? 0)}';
+    final zone = effectiveTimeZone;
+    return zone == null || zone.isEmpty ? clock : '$clock $zone';
   }
 
   static String _pad(int n) => n.toString().padLeft(2, '0');
