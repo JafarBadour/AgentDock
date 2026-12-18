@@ -15,11 +15,8 @@ import 'ssh_service.dart';
 abstract class LoginShell {
   static Future<LoginShell> open(SshService ssh, Host host) async {
     if (ssh.runsLocally(host)) return _LocalLoginShell.start();
-    final client = await ssh.connect(host);
-    final session = await client.shell(
-      pty: const SSHPtyConfig(type: 'xterm-256color', width: 120, height: 40),
-    );
-    return _SshLoginShell(session);
+    // Through SshService so the PTY counts against the host's channel gate.
+    return _SshLoginShell(await ssh.openShellSession(host));
   }
 
   /// stdout and stderr, merged.
@@ -34,28 +31,48 @@ class _SshLoginShell implements LoginShell {
   _SshLoginShell(this._session);
 
   final SSHSession _session;
+  final StreamController<List<int>> _merged = StreamController<List<int>>();
+  final List<StreamSubscription<Uint8List>> _subs = [];
+  bool _closed = false;
 
   @override
   late final Stream<List<int>> output = () {
-    final merged = StreamController<List<int>>();
     var open = 2;
     for (final s in [_session.stdout, _session.stderr]) {
-      s.listen(
-        merged.add,
-        onError: merged.addError,
-        onDone: () {
-          if (--open == 0) merged.close();
-        },
+      _subs.add(
+        s.listen(
+          (data) {
+            if (!_merged.isClosed) _merged.add(data);
+          },
+          onError: (Object e, StackTrace st) {
+            if (!_merged.isClosed) _merged.addError(e, st);
+          },
+          onDone: () {
+            if (--open == 0 && !_merged.isClosed) unawaited(_merged.close());
+          },
+        ),
       );
     }
-    return merged.stream;
+    return _merged.stream;
   }();
 
   @override
   void write(List<int> bytes) => _session.stdin.add(Uint8List.fromList(bytes));
 
   @override
-  void close() => _session.close();
+  void close() {
+    if (_closed) return;
+    _closed = true;
+    // Leaving these attached kept the session's streams — and this controller —
+    // alive after the sign-in sheet was dismissed, so the PTY channel never
+    // released its slot on the shared connection.
+    for (final sub in _subs) {
+      unawaited(sub.cancel());
+    }
+    _subs.clear();
+    if (!_merged.isClosed) unawaited(_merged.close());
+    _session.close();
+  }
 }
 
 class _LocalLoginShell implements LoginShell {

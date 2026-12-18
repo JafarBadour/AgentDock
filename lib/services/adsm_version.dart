@@ -28,6 +28,17 @@ int compareAdsmVersions(String? a, String? b) {
 bool adsmVersionMeets(String? have, String required) =>
     compareAdsmVersions(have, required) >= 0;
 
+/// The host is running a *newer* ADSM than this app build knows about.
+///
+/// There is no version ceiling on purpose — the wire stays backward
+/// compatible, so blocking would strand a phone that just has not updated yet.
+/// But it is the one case "ADSM ready" hides a real mismatch, so it is logged
+/// and surfaced instead of being silent.
+bool adsmVersionAhead(String? have, [String required = kRequiredAdsmVersion]) =>
+    have != null &&
+    have.isNotEmpty &&
+    compareAdsmVersions(have, required) > 0;
+
 /// Whether [version] is ADSM ≥ 0.4.2 (supports `rpc.chunk` wire framing).
 bool adsmSupportsWireChunks(String? version) =>
     adsmVersionMeets(version, '0.4.2');

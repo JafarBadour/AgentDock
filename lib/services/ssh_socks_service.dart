@@ -50,6 +50,36 @@ class SshSocksTunnel {
   String get endpoint => '$bindHost:$port';
 }
 
+/// Rolling-window cap on automatic reconnects.
+///
+/// A plain attempt counter was reset by every *successful* reconnect, so a
+/// link that dropped every thirty seconds reconnected forever — each one a
+/// full SSH login, a notification, and a keep-alive flap.
+@visibleForTesting
+class ReconnectWindow {
+  ReconnectWindow({
+    this.limit = 3,
+    this.window = const Duration(minutes: 5),
+    DateTime Function()? clock,
+  }) : _now = clock ?? DateTime.now;
+
+  final int limit;
+  final Duration window;
+  final DateTime Function() _now;
+  final List<DateTime> _attempts = [];
+
+  bool get allowed {
+    final cutoff = _now().subtract(window);
+    _attempts.removeWhere((t) => t.isBefore(cutoff));
+    return _attempts.length < limit;
+  }
+
+  void record() => _attempts.add(_now());
+
+  /// The user asked for this one; forgive the history.
+  void reset() => _attempts.clear();
+}
+
 /// One app-wide local proxy over a dedicated SSH session.
 class SshSocksService extends ChangeNotifier {
   SshSocksService(
@@ -67,7 +97,7 @@ class SshSocksService extends ChangeNotifier {
 
   SSHClient? _client;
   SSHDynamicForward? _socksForward;
-  _HttpConnectProxyServer? _httpProxy;
+  HttpConnectProxyServer? _httpProxy;
   SshSocksTunnel? _active;
   Host? _lastHost;
   SshProxyKind _lastKind = SshProxyKind.socks5;
@@ -75,9 +105,12 @@ class SshSocksService extends ChangeNotifier {
   bool _busy = false;
   bool _userStopped = true;
   bool _dropHandling = false;
-  int _reconnectAttempts = 0;
+  bool _reconnectInFlight = false;
   int _generation = 0;
   Timer? _healthTimer;
+
+  /// Caps how often a flapping link is reconnected on its own.
+  final ReconnectWindow _reconnects = ReconnectWindow();
 
   SshSocksTunnel? get active => _active;
   String? get lastError => _error;
@@ -106,6 +139,9 @@ class SshSocksService extends ChangeNotifier {
     _busy = true;
     _error = null;
     _userStopped = false;
+    // The auto-reconnect path comes through here too; only a start the user
+    // asked for forgives the window.
+    if (!_reconnectInFlight) _reconnects.reset();
     notifyListeners();
 
     try {
@@ -137,19 +173,24 @@ class SshSocksService extends ChangeNotifier {
         boundHost = forward.host;
         boundPort = forward.port;
       } else {
-        _HttpConnectProxyServer http;
+        HttpConnectProxyServer http;
+        Future<SSHSocket> openTunnel(String h, int p) =>
+            client.forwardLocal(h, p);
+        bool isLive() => !client.isClosed;
         try {
-          http = await _HttpConnectProxyServer.bind(
-            client: client,
+          http = await HttpConnectProxyServer.bind(
             bindHost: bindHost,
             bindPort: portHint,
+            openTunnel: openTunnel,
+            isLive: isLive,
           );
         } catch (e) {
           SafeLog.d('HTTP proxy bind $portHint failed, trying ephemeral', e);
-          http = await _HttpConnectProxyServer.bind(
-            client: client,
+          http = await HttpConnectProxyServer.bind(
             bindHost: bindHost,
             bindPort: 0,
+            openTunnel: openTunnel,
+            isLive: isLive,
           );
         }
         _httpProxy = http;
@@ -167,7 +208,6 @@ class SshSocksService extends ChangeNotifier {
         port: boundPort,
         kind: kind,
       );
-      _reconnectAttempts = 0;
       _watchClient(client);
       _startHealthTimer();
       await _syncKeepAlive();
@@ -189,7 +229,7 @@ class SshSocksService extends ChangeNotifier {
 
   Future<void> stop({bool notify = true}) async {
     _userStopped = true;
-    _reconnectAttempts = 0;
+    _reconnects.reset();
     await _teardown(notify: false, clearActive: true);
     _error = null;
     await _syncKeepAlive();
@@ -253,9 +293,10 @@ class SshSocksService extends ChangeNotifier {
         body: '$endpoint — $reason. Reconnecting…',
       );
 
-      if (host != null && _reconnectAttempts < 2 && !_userStopped) {
-        _reconnectAttempts++;
+      if (host != null && !_userStopped && _reconnects.allowed) {
+        _reconnects.record();
         _busy = true;
+        _reconnectInFlight = true;
         notifyListeners();
         try {
           await start(host, kind: kind);
@@ -272,10 +313,19 @@ class SshSocksService extends ChangeNotifier {
           );
           notifyListeners();
         } finally {
+          _reconnectInFlight = false;
           _busy = false;
           notifyListeners();
         }
       } else if (!_userStopped) {
+        if (host != null) {
+          _error =
+              'Dropped ($reason). This link has dropped '
+              '${_reconnects.limit} times in the last '
+              '${_reconnects.window.inMinutes} minutes — not reconnecting again '
+              'on its own.';
+          notifyListeners();
+        }
         await _notifications?.notifyVpnStatus(
           title: 'VPN proxy dropped',
           body: 'Open the VPN tab and start the proxy again.',
@@ -350,14 +400,23 @@ class SshSocksService extends ChangeNotifier {
   }
 }
 
+/// Opens a tunnel to `host:port`.
+///
+/// Normally one SSH `direct-tcpip` channel. Injectable so the CONNECT path can
+/// be driven over a loopback socket in a test — this proxy shipped unable to
+/// serve a single request and had no test that would have caught it.
+typedef ProxyTunnelOpener = Future<SSHSocket> Function(String host, int port);
+
 /// Minimal HTTP CONNECT proxy that tunnels via SSH direct-tcpip.
-class _HttpConnectProxyServer {
-  _HttpConnectProxyServer._(this._server, this._client) {
+@visibleForTesting
+class HttpConnectProxyServer {
+  HttpConnectProxyServer._(this._server, this._openTunnel, this._isLive) {
     _sub = _server.listen(_handleClient);
   }
 
   final ServerSocket _server;
-  final SSHClient _client;
+  final ProxyTunnelOpener _openTunnel;
+  final bool Function() _isLive;
   late final StreamSubscription<Socket> _sub;
   final _active = <_HttpConnectSession>{};
   bool _closed = false;
@@ -366,27 +425,31 @@ class _HttpConnectProxyServer {
   int get port => _server.port;
   bool get isClosed => _closed;
 
-  static Future<_HttpConnectProxyServer> bind({
-    required SSHClient client,
+  static bool _alwaysLive() => true;
+
+  static Future<HttpConnectProxyServer> bind({
     required String bindHost,
     required int bindPort,
+    required ProxyTunnelOpener openTunnel,
+    bool Function() isLive = _alwaysLive,
   }) async {
     final server = await ServerSocket.bind(
       InternetAddress(bindHost, type: InternetAddressType.IPv4),
       bindPort,
     );
-    return _HttpConnectProxyServer._(server, client);
+    return HttpConnectProxyServer._(server, openTunnel, isLive);
   }
 
   void _handleClient(Socket socket) {
-    if (_closed || _client.isClosed) {
+    if (_closed || !_isLive()) {
       socket.destroy();
       return;
     }
     late final _HttpConnectSession session;
     session = _HttpConnectSession(
       socket: socket,
-      client: _client,
+      openTunnel: _openTunnel,
+      isLive: _isLive,
       onDone: () => _active.remove(session),
     );
     _active.add(session);
@@ -409,22 +472,29 @@ class _HttpConnectProxyServer {
 class _HttpConnectSession {
   _HttpConnectSession({
     required this.socket,
-    required this.client,
+    required this.openTunnel,
+    required this.isLive,
     required this.onDone,
   });
 
   final Socket socket;
-  final SSHClient client;
+  final ProxyTunnelOpener openTunnel;
+  final bool Function() isLive;
   final void Function() onDone;
 
-  SSHForwardChannel? _remote;
+  SSHSocket? _remote;
   StreamSubscription<List<int>>? _localSub;
   StreamSubscription<Uint8List>? _remoteSub;
   bool _closed = false;
 
   Future<void> run() async {
     try {
-      final (header, leftover) = await _readHeaders(socket).timeout(
+      // One subscription for the life of the connection. Reading the headers
+      // with a subscription of its own and cancelling it left `run()` to call
+      // `socket.listen` a second time on a single-subscription stream, so
+      // every CONNECT died with `Bad state: Stream has already been listened
+      // to` — HTTP proxy mode could never have worked.
+      final (header, leftover) = await _readHeaders().timeout(
         const Duration(seconds: 15),
       );
       final first = header.split('\r\n').first;
@@ -446,10 +516,10 @@ class _HttpConnectSession {
       }
       final host = match.group(1)!;
       final port = int.parse(match.group(2)!);
-      if (client.isClosed) {
+      if (!isLive()) {
         throw StateError('SSH client closed');
       }
-      _remote = await client.forwardLocal(host, port).timeout(
+      _remote = await openTunnel(host, port).timeout(
         const Duration(seconds: 20),
       );
       socket.add(utf8.encode('HTTP/1.1 200 Connection Established\r\n\r\n'));
@@ -458,16 +528,14 @@ class _HttpConnectSession {
         _remote!.sink.add(leftover);
       }
 
-      _localSub = socket.listen(
-        (data) {
-          final remote = _remote;
-          if (remote == null || _closed) return;
-          remote.sink.add(data);
-        },
-        onError: (_) => unawaited(close()),
-        onDone: () => unawaited(close()),
-        cancelOnError: true,
-      );
+      // Re-point the existing subscription at the tunnel rather than opening
+      // a second one, then let the bytes that arrived behind the headers flow.
+      final local = _localSub!;
+      local.onData((data) {
+        final remote = _remote;
+        if (remote == null || _closed) return;
+        remote.sink.add(data);
+      });
       _remoteSub = _remote!.stream.listen(
         (data) {
           if (_closed) return;
@@ -477,6 +545,7 @@ class _HttpConnectSession {
         onDone: () => unawaited(close()),
         cancelOnError: true,
       );
+      if (local.isPaused) local.resume();
     } catch (e) {
       SafeLog.d('HTTP CONNECT failed', e);
       try {
@@ -494,12 +563,16 @@ class _HttpConnectSession {
     }
   }
 
-  Future<(String, Uint8List)> _readHeaders(Socket socket) async {
+  /// Read the CONNECT request line + headers off [_localSub], which stays
+  /// attached afterwards and is re-pointed at the tunnel by [run].
+  Future<(String, Uint8List)> _readHeaders() async {
     final buffer = BytesBuilder(copy: false);
     final completer = Completer<(String, Uint8List)>();
-    late final StreamSubscription<List<int>> sub;
-    sub = socket.listen(
-      (chunk) {
+    final sub = socket.listen(null);
+    _localSub = sub;
+    sub
+      ..onData((chunk) {
+        if (completer.isCompleted) return;
         buffer.add(chunk);
         final bytes = buffer.toBytes();
         for (var i = 3; i < bytes.length; i++) {
@@ -507,31 +580,30 @@ class _HttpConnectSession {
               bytes[i - 2] == 10 &&
               bytes[i - 1] == 13 &&
               bytes[i] == 10) {
-            unawaited(sub.cancel());
-            if (!completer.isCompleted) {
-              completer.complete((
-                utf8.decode(bytes.sublist(0, i + 1)),
-                Uint8List.sublistView(bytes, i + 1),
-              ));
-            }
+            // Pause until run() has the tunnel, so bytes sent straight after
+            // the headers are not dropped between the two handlers.
+            sub.pause();
+            completer.complete((
+              utf8.decode(bytes.sublist(0, i + 1)),
+              Uint8List.sublistView(bytes, i + 1),
+            ));
             return;
           }
         }
-        if (bytes.length > 65536 && !completer.isCompleted) {
-          unawaited(sub.cancel());
+        if (bytes.length > 65536) {
           completer.completeError(StateError('HTTP header too large'));
         }
-      },
-      onError: (Object e) {
+      })
+      ..onError((Object e) {
         if (!completer.isCompleted) completer.completeError(e);
-      },
-      onDone: () {
+        unawaited(close());
+      })
+      ..onDone(() {
         if (!completer.isCompleted) {
           completer.completeError(StateError('Client closed before headers'));
         }
-      },
-      cancelOnError: true,
-    );
+        unawaited(close());
+      });
     return completer.future;
   }
 

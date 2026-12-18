@@ -19,8 +19,12 @@ import '../data/secure/secure_store.dart';
 import 'adsm_version.dart';
 import 'local_host_bootstrap.dart';
 import 'remote_setup_guide.dart';
+import 'ssh_host_keys.dart';
 import 'ssh_no_delay_socket.dart';
 import 'windows_local_agent.dart';
+
+export 'ssh_host_keys.dart'
+    show SshHostKeyPin, SshHostKeyMismatchException, SshHostKeyStore;
 
 class SshConnectResult {
   const SshConnectResult({required this.ok, this.detail, this.error});
@@ -57,6 +61,13 @@ enum SshFailureKind {
   /// Transport-level problem: unreachable, refused, reset, timed out.
   network,
 
+  /// A jump host answered, but refused to connect *through* to the target —
+  /// wrong hostname/port, the target's sshd is down, or the bastion forbids
+  /// forwarding. Distinct from [network] on purpose: every retry costs a full
+  /// bastion login and gets the same answer, which is how one refused port
+  /// turned into an auth storm.
+  tunnel,
+
   /// Something the remote is missing, e.g. the Cursor CLI. Retrying the same
   /// connection cannot install it.
   tooling,
@@ -70,7 +81,39 @@ extension SshFailureKindX on SshFailureKind {
       this == SshFailureKind.auth ||
       this == SshFailureKind.missingKey ||
       this == SshFailureKind.hostKey ||
+      this == SshFailureKind.tunnel ||
       this == SshFailureKind.tooling;
+}
+
+/// RFC 4254 §5.1 channel-open failure reason codes, as carried by
+/// [SSHChannelOpenError.code].
+const int kSshOpenAdministrativelyProhibited = 1;
+const int kSshOpenConnectFailed = 2;
+
+/// True when a channel open failed because the *far side of a tunnel* refused
+/// the connection, rather than because the host is out of session slots.
+///
+/// OpenSSH reports a hit `MaxSessions` as reason 1 with the description
+/// "open failed"; a `direct-tcpip` to a dead port is reason 2 with
+/// "connect failed: Connection refused", and a bastion with
+/// `AllowTcpForwarding no` is reason 1 with "administratively prohibited".
+/// Matching on "open failed" alone reported all three as "too many sessions"
+/// and retried them forever.
+bool isSshTunnelOpenFailure(Object error) {
+  if (error is SSHChannelOpenError) {
+    if (error.code == kSshOpenConnectFailed) return true;
+    final d = error.description.toLowerCase();
+    return d.contains('connect failed') ||
+        d.contains('connection refused') ||
+        d.contains('administratively prohibited');
+  }
+  final t = error.toString().toLowerCase();
+  if (t.contains('administratively prohibited')) return true;
+  // Our own friendly rewrite and anything that wrapped the channel error.
+  return t.contains('connect failed') &&
+      (t.contains('sshchannelopenerror') ||
+          t.contains('cannot reach') ||
+          t.contains('connection refused'));
 }
 
 /// Classify an arbitrary error thrown from the SSH stack.
@@ -79,6 +122,8 @@ SshFailureKind classifySshFailure(Object error) {
   if (error is SSHAuthFailError) return SshFailureKind.auth;
   if (error is SSHKeyDecodeError) return SshFailureKind.missingKey;
   if (error is SSHHostkeyError) return SshFailureKind.hostKey;
+  if (error is SshHostKeyMismatchException) return SshFailureKind.hostKey;
+  if (isSshTunnelOpenFailure(error)) return SshFailureKind.tunnel;
   if (error is SSHAuthAbortError) {
     // Aborted auth is usually the socket dying mid-handshake.
     return SshFailureKind.network;
@@ -189,14 +234,18 @@ bool isAcpSessionGoneText(String text) {
 /// sshd's `MaxSessions` defaults to 10 channels per network connection. Now
 /// that everything shares one connection per host, unbounded fan-out would hit
 /// that ceiling and get channels refused.
-class _ChannelGate {
-  _ChannelGate(this.limit);
+@visibleForTesting
+class SshChannelGate {
+  SshChannelGate(this.limit);
 
   final int limit;
   int _active = 0;
   final Queue<Completer<void>> _waiting = Queue();
 
-  Future<T> run<T>(Future<T> Function() body) async {
+  bool get saturated => _active >= limit;
+
+  /// Take a slot, waiting for one when the host is already at the cap.
+  Future<void> acquire() async {
     if (_active >= limit) {
       final waiter = Completer<void>();
       _waiting.add(waiter);
@@ -218,13 +267,44 @@ class _ChannelGate {
       }
     }
     _active++;
+  }
+
+  /// Take a slot only when one is already free.
+  ///
+  /// For channels that outlive a single call (a PTY sign-in shell, a ProxyJump
+  /// tunnel): they must not sit in [acquire]'s queue behind agent traffic, and
+  /// the caller has a fallback when the answer is no.
+  bool tryAcquire() {
+    if (_active >= limit) return false;
+    _active++;
+    return true;
+  }
+
+  void release() {
+    if (_active > 0) _active--;
+    if (_waiting.isNotEmpty) _waiting.removeFirst().complete();
+  }
+
+  Future<T> run<T>(Future<T> Function() body) async {
+    await acquire();
     try {
       return await body();
     } finally {
-      _active--;
-      if (_waiting.isNotEmpty) _waiting.removeFirst().complete();
+      release();
     }
   }
+}
+
+/// A host we just failed to reach *through its jump host*, and when to stop
+/// short-circuiting. Without this, a per-chat retry loop re-authenticated at
+/// the bastion once a second for as long as the target stayed down.
+class _UnreachableHost {
+  _UnreachableHost(this.error, this.until);
+
+  final Object error;
+  final DateTime until;
+
+  bool get expired => DateTime.now().isAfter(until);
 }
 
 class _PooledHost {
@@ -232,7 +312,7 @@ class _PooledHost {
 
   Future<SSHClient> connecting;
   SSHClient? client;
-  final _ChannelGate gate = _ChannelGate(6);
+  final SshChannelGate gate = SshChannelGate(6);
 }
 
 /// Quick host resource snapshot for the ADSM status sheet.
@@ -302,14 +382,80 @@ class HostSystemMetrics {
 /// client returned by [connect]; the pool owns its lifetime and evicts it when
 /// it dies or fails a health check.
 class SshService {
-  SshService(this._secureStore, this._db);
+  SshService(this._secureStore, this._db, {SshHostKeyStore? hostKeyStore})
+    : hostKeys = SshHostKeyVerifier(
+        hostKeyStore ?? SharedPreferencesSshHostKeyStore(),
+      );
 
   final SecureStore _secureStore;
   final AppDatabase _db;
 
+  /// Trust-on-first-use host-key pins. Every connection — including each hop
+  /// of a ProxyJump chain, which goes through [connect] under its own host id —
+  /// is checked against one.
+  final SshHostKeyVerifier hostKeys;
+
   final Map<String, _PooledHost> _pool = {};
   Timer? _healthTimer;
   bool _suspended = false;
+
+  /// Hosts whose jump host refused to tunnel to them recently.
+  final Map<String, _UnreachableHost> _unreachable = {};
+
+  /// How long a refused tunnel suppresses further bastion logins.
+  static const _unreachableTtl = Duration(seconds: 60);
+
+  /// Hosts running an ADSM *newer* than this build expects. Not blocking — the
+  /// wire is backward compatible — but worth surfacing before someone spends
+  /// an hour on a method the app does not know about.
+  final Set<String> _hostAheadOfApp = {};
+
+  /// Replaces the handshake in tests, so the pool's races (two waiters on one
+  /// failed connect, invalidate mid-handshake) can be driven deterministically
+  /// without an sshd.
+  @visibleForTesting
+  Future<SSHClient> Function(Host host, {Set<String>? visited, bool exclusive})?
+  debugClientFactory;
+
+  Future<SSHClient> _openClient(
+    Host host, {
+    Set<String>? visited,
+    bool exclusive = false,
+  }) async {
+    // Short-circuit a host whose jump host just refused to reach it, so a
+    // retry loop cannot hammer the bastion with a fresh login per attempt.
+    final blocked = _unreachable[host.id];
+    if (blocked != null) {
+      if (blocked.expired) {
+        _unreachable.remove(host.id);
+      } else {
+        throw blocked.error;
+      }
+    }
+    final hook = debugClientFactory;
+    try {
+      return await (hook == null
+          ? _createClient(host, visited: visited, exclusive: exclusive)
+          : hook(host, visited: visited, exclusive: exclusive));
+    } catch (e) {
+      if (isSshTunnelOpenFailure(e)) {
+        _unreachable[host.id] = _UnreachableHost(
+          e,
+          DateTime.now().add(_unreachableTtl),
+        );
+      }
+      rethrow;
+    }
+  }
+
+  /// How long [hostId] will be refused without touching its jump host, or null
+  /// when it is not currently short-circuited.
+  @visibleForTesting
+  Duration? unreachableFor(String hostId) {
+    final blocked = _unreachable[hostId];
+    if (blocked == null || blocked.expired) return null;
+    return blocked.until.difference(DateTime.now());
+  }
 
   /// Hosts whose ADSM already meets [kRequiredAdsmVersion] this process.
   /// Avoids re-uploading / restarting the daemon on every chat reconnect.
@@ -345,12 +491,30 @@ class SshService {
     await ensureAdsm(host);
   }
 
+  /// True when [hostId] runs an ADSM newer than [kRequiredAdsmVersion].
+  ///
+  /// The app never blocks on this — an old client against a new daemon still
+  /// speaks a compatible wire — but it is the one state where "ADSM ready"
+  /// hides a real mismatch, so the UI can warn and the log always records it.
+  bool hostAhead(String hostId) => _hostAheadOfApp.contains(hostId);
+
   void _markAdsmReady(String hostId, String version) {
     _adsmVerifiedVersion[hostId] = version;
+    if (adsmVersionAhead(version)) {
+      if (_hostAheadOfApp.add(hostId)) {
+        SafeLog.d(
+          'host $hostId runs ADSM v$version, ahead of this app '
+          '(v$kRequiredAdsmVersion) — update AgentHorde if something is missing',
+        );
+      }
+    } else {
+      _hostAheadOfApp.remove(hostId);
+    }
   }
 
   void clearAdsmReady(String hostId) {
     _adsmVerifiedVersion.remove(hostId);
+    _hostAheadOfApp.remove(hostId);
   }
 
   /// Drop a stuck [ensureAdsm] waiter so the next connect is not blocked.
@@ -614,32 +778,48 @@ exit 0
 
   /// A live, pooled client for [host]. Do not close the result.
   Future<SSHClient> connect(Host host, {Set<String>? visited}) async {
-    final pooled = _pool[host.id];
-    if (pooled != null) {
+    // Join an in-flight or live entry. Bounded: each pass either returns, or
+    // removes exactly the entry it inspected, or finds a newer one to join.
+    for (var i = 0; i < 3; i++) {
+      final pooled = _pool[host.id];
+      if (pooled == null) break;
       try {
         final client = await pooled.connecting;
         if (!client.isClosed) return client;
       } catch (_) {
         // Fall through and reconnect below.
       }
+      // Remove *this* entry only. Two waiters on one failed connect each used
+      // to remove whatever the map held, so the second deleted the fresh entry
+      // the first had just inserted and orphaned its live client.
+      if (!identical(_pool[host.id], pooled)) continue;
       _pool.remove(host.id);
+      break;
     }
 
-    final entry = _PooledHost(_createClient(host, visited: visited));
+    final entry = _PooledHost(_openClient(host, visited: visited));
     _pool[host.id] = entry;
 
     late final SSHClient client;
     try {
       client = await entry.connecting;
     } catch (e) {
-      _pool.remove(host.id);
+      if (identical(_pool[host.id], entry)) _pool.remove(host.id);
       rethrow;
     }
 
     entry.client = client;
+    if (!identical(_pool[host.id], entry)) {
+      // invalidate()/closeAll() ran mid-handshake; it already arranged for this
+      // client to be closed, so do not hand a dying one to the caller.
+      throw StateError(
+        'SSH connection closed while connecting to ${host.displayLabel}',
+      );
+    }
+    _unreachable.remove(host.id);
     unawaited(
       client.done.whenComplete(() {
-        if (_pool[host.id] == entry) {
+        if (identical(_pool[host.id], entry)) {
           _pool.remove(host.id);
           SafeLog.d('SSH pool evicted ${host.alias} (transport closed)');
         }
@@ -654,11 +834,11 @@ exit 0
     Object? lastError;
     for (var attempt = 0; attempt < 2; attempt++) {
       try {
-        return await _createClient(host, exclusive: true);
+        return await _openClient(host, exclusive: true);
       } catch (e) {
         lastError = e;
         if (!_isRetryableChannelOpenError(e) || attempt == 1) {
-          throw _friendlySshOpenError(e);
+          throw await _friendlySshOpenError(e, host);
         }
         SafeLog.d(
           'SSH exclusive connect retry after channel open failure '
@@ -668,22 +848,49 @@ exit 0
         await Future<void>.delayed(const Duration(milliseconds: 350));
       }
     }
-    throw _friendlySshOpenError(lastError ?? StateError('SSH open failed'));
+    throw await _friendlySshOpenError(
+      lastError ?? StateError('SSH open failed'),
+      host,
+    );
   }
 
+  /// Only "the host is out of session slots" is worth an immediate retry.
+  ///
+  /// A refused tunnel port used to land here too (it also says "open failed"),
+  /// so a dead target was retried as if it were channel pressure — two bastion
+  /// logins per attempt, forever.
   static bool _isRetryableChannelOpenError(Object e) {
+    if (isSshTunnelOpenFailure(e)) return false;
     final t = e.toString().toLowerCase();
     return e is SSHChannelOpenError ||
         t.contains('open failed') ||
-        t.contains('sshchannelopenerror') ||
-        t.contains('administratively prohibited');
+        t.contains('sshchannelopenerror');
   }
 
-  static Object _friendlySshOpenError(Object e) {
+  Future<Object> _friendlySshOpenError(Object e, Host host) async {
+    if (isSshTunnelOpenFailure(e)) return _tunnelError(e, host);
     if (!_isRetryableChannelOpenError(e)) return e;
     return StateError(
       'SSH open failed — too many sessions on this host (or its jump host). '
       'Close unused terminals/agents and retry. ($e)',
+    );
+  }
+
+  /// Name both ends: "connect failed" on its own tells the user nothing about
+  /// which hop refused.
+  Future<Object> _tunnelError(Object e, Host host) async {
+    var jumpLabel = 'its jump host';
+    final jumpId = host.jumpHostId;
+    if (jumpId != null && jumpId.isNotEmpty) {
+      try {
+        final jump = await _db.getHost(jumpId);
+        if (jump != null) jumpLabel = jump.displayLabel;
+      } catch (_) {}
+    }
+    return StateError(
+      'Cannot reach ${host.hostname}:${host.port} through $jumpLabel — '
+      'the jump host answered but the connection to the target was refused. '
+      'Check the hostname, the port, and that sshd is running there. ($e)',
     );
   }
 
@@ -704,6 +911,36 @@ exit 0
     final gate = _pool[host.id]?.gate;
     Future<T> run() => withSftpSession(client.sftp, body);
     return gate == null ? run() : gate.run(run);
+  }
+
+  /// An interactive PTY shell on the pooled connection, counted against the
+  /// host's channel gate.
+  ///
+  /// A sign-in shell lives for minutes, so it holds its slot until the session
+  /// ends rather than for the duration of one call. Opening it outside the
+  /// gate is how a sign-in became the channel that pushed a busy host past
+  /// `MaxSessions` and got refused.
+  Future<SSHSession> openShellSession(
+    Host host, {
+    SSHPtyConfig pty = const SSHPtyConfig(
+      type: 'xterm-256color',
+      width: 120,
+      height: 40,
+    ),
+  }) async {
+    final client = await connect(host);
+    final gate = _pool[host.id]?.gate;
+    if (gate != null) await gate.acquire();
+    try {
+      final session = await client.shell(pty: pty);
+      if (gate != null) {
+        unawaited(session.done.whenComplete(gate.release));
+      }
+      return session;
+    } catch (e) {
+      gate?.release();
+      rethrow;
+    }
   }
 
   /// Open a session with [open], run [body], and close the session even when
@@ -788,6 +1025,7 @@ exit 0
 
     final SSHSocket socket;
     SSHClient? ownedJump;
+    void Function()? releaseJumpSlot;
     if (host.jumpHostId != null && host.jumpHostId!.isNotEmpty) {
       final jumpHost = await _db.getHost(host.jumpHostId!);
       if (jumpHost == null) {
@@ -795,17 +1033,26 @@ exit 0
           'ProxyJump host is missing. Edit this host and pick a jump host again.',
         );
       }
-      // Long-lived exclusive sessions must not burn direct-tcpip channels on
-      // the shared jump pool (that is what surfaces as "ssh open failed"
-      // when a second agent connects while another is busy).
       final SSHClient jumpClient;
       if (exclusive) {
-        ownedJump = await _createClient(
-          jumpHost,
-          visited: chain,
-          exclusive: true,
-        );
-        jumpClient = ownedJump;
+        // Reuse the pooled jump while it has a free slot: an exclusive target
+        // used to build its own jump client, so every attempt cost two bastion
+        // logins. Only when the shared connection is saturated does a
+        // long-lived tunnel get its own — that is the case that used to
+        // surface as "ssh open failed" with a second agent connecting.
+        final pooledJump = await connect(jumpHost, visited: chain);
+        final gate = _pool[jumpHost.id]?.gate;
+        if (gate == null || gate.tryAcquire()) {
+          jumpClient = pooledJump;
+          releaseJumpSlot = gate?.release;
+        } else {
+          ownedJump = await _createClient(
+            jumpHost,
+            visited: chain,
+            exclusive: true,
+          );
+          jumpClient = ownedJump;
+        }
       } else {
         jumpClient = await connect(jumpHost, visited: chain);
       }
@@ -814,9 +1061,12 @@ exit 0
             .forwardLocal(host.hostname, host.port)
             .timeout(const Duration(seconds: 20));
       } catch (e) {
+        releaseJumpSlot?.call();
         try {
           ownedJump?.close();
         } catch (_) {}
+        // _openClient turns this into the per-host negative cache.
+        if (isSshTunnelOpenFailure(e)) throw await _tunnelError(e, host);
         rethrow;
       }
     } else {
@@ -834,10 +1084,41 @@ exit 0
       }
     }
 
+    // Set by the verify handler before the library tears the transport down,
+    // so the user sees which host and which fingerprints — not dartssh2's
+    // bare "Hostkey verification failed".
+    SshHostKeyMismatchException? mismatch;
     final client = SSHClient(
       socket,
       username: host.username,
       identities: pairs,
+      // Key exchange runs before any credential is sent, so a rejected key
+      // means the password below never leaves the device.
+      onVerifyHostKey: (type, fingerprint) async {
+        final presented = utf8.decode(fingerprint);
+        final pinned = await hostKeys.pinned(host.id);
+        final decision = await hostKeys.decide(
+          hostId: host.id,
+          keyType: type,
+          fingerprint: presented,
+        );
+        switch (decision) {
+          case SshHostKeyDecision.pinned:
+            SafeLog.d(
+              'pinned host key for ${host.displayLabel}: $type $presented',
+            );
+            return true;
+          case SshHostKeyDecision.matched:
+            return true;
+          case SshHostKeyDecision.mismatch:
+            mismatch = SshHostKeyMismatchException(
+              hostLabel: host.displayLabel,
+              expected: pinned!,
+              actual: SshHostKeyPin(keyType: type, fingerprint: presented),
+            );
+            return false;
+        }
+      },
       onPasswordRequest: usePassword ? () => password : null,
     );
     try {
@@ -849,17 +1130,22 @@ exit 0
       try {
         client.close();
       } catch (_) {}
+      releaseJumpSlot?.call();
       try {
         ownedJump?.close();
       } catch (_) {}
+      final changed = mismatch;
+      if (changed != null) throw changed;
       rethrow;
     }
-    if (ownedJump != null) {
+    if (releaseJumpSlot != null || ownedJump != null) {
       final jump = ownedJump;
+      final release = releaseJumpSlot;
       unawaited(
         client.done.whenComplete(() {
+          release?.call();
           try {
-            jump.close();
+            jump?.close();
           } catch (_) {}
         }),
       );
@@ -867,19 +1153,75 @@ exit 0
     return client;
   }
 
-  /// Drop a host's pooled connection (used when a health check fails).
+  /// Forget everything cached about [hostId] and drop its connection.
+  ///
+  /// Call this from host save / delete / "Test": an edited host may now point
+  /// at a different machine, where the OS, the daemon version and the absolute
+  /// paths of the agent binaries are all different. Keeping any of those would
+  /// make "Test" pass against the old endpoint.
   void invalidate(String hostId) {
-    // An edited host may now point somewhere else entirely.
     _windowsRemote.remove(hostId);
-    final entry = _pool.remove(hostId);
-    try {
-      entry?.client?.close();
-    } catch (_) {}
+    clearAdsmReady(hostId);
+    _unreachable.remove(hostId);
+    _forgetToolPaths(hostId);
+    _evictTransport(hostId);
   }
+
+  /// Drop the pooled *transport* only, leaving what we know about the machine
+  /// behind it. Used by the health check and by app suspend, where the host is
+  /// unchanged and re-probing its tooling would be pure latency.
+  void _evictTransport(String hostId) {
+    final entry = _pool.remove(hostId);
+    if (entry == null) return;
+    final client = entry.client;
+    if (client != null) {
+      try {
+        client.close();
+      } catch (_) {}
+      return;
+    }
+    // Mid-handshake: there is no client to close yet, so closing `entry.client`
+    // closed nothing and the connection the handshake went on to produce leaked
+    // (an authenticated session nobody could reach or reap).
+    unawaited(
+      entry.connecting.then(
+        (c) {
+          try {
+            c.close();
+          } catch (_) {}
+        },
+        onError: (Object _) {},
+      ),
+    );
+  }
+
+  /// Forget the cached absolute paths of this host's agent binaries, in memory
+  /// and on disk.
+  void _forgetToolPaths(String hostId) {
+    final keys = _toolPathCache.keys
+        .where((k) => k.endsWith(':$hostId'))
+        .toList();
+    if (keys.isEmpty) return;
+    for (final key in keys) {
+      _toolPathCache.remove(key);
+    }
+    unawaited(_persistToolPathCache());
+  }
+
+  /// Forget the pinned host key for [hostId], so the next connect pins again.
+  /// The UI offers this after a legitimate rebuild of the machine.
+  Future<void> clearHostKey(String hostId) async {
+    await hostKeys.clear(hostId);
+    invalidate(hostId);
+  }
+
+  /// The pin currently stored for [hostId], for the host editor.
+  Future<SshHostKeyPin?> pinnedHostKey(String hostId) =>
+      hostKeys.pinned(hostId);
 
   void closeAll() {
     for (final id in _pool.keys.toList()) {
-      invalidate(id);
+      _evictTransport(id);
     }
   }
 
@@ -898,17 +1240,42 @@ exit 0
         final client = entry?.client;
         if (entry == null || client == null) return;
         if (client.isClosed) {
-          invalidate(id);
+          _evictTransport(id);
           return;
         }
         try {
           await client.ping().timeout(_pingTimeout);
         } catch (e) {
           SafeLog.d('SSH health check failed for $id; evicting', e);
-          invalidate(id);
+          _evictTransport(id);
         }
       }),
     );
+  }
+
+  /// Evict the pooled transport for [hostId] only when it is genuinely dead.
+  ///
+  /// Returns true when it was (or there was nothing pooled). A slow probe in
+  /// one chat used to evict the connection every other chat was using, so
+  /// their next command failed with "transport is closed".
+  Future<bool> _evictTransportIfDead(String hostId) async {
+    final entry = _pool[hostId];
+    if (entry == null) return true;
+    final client = entry.client;
+    // Mid-handshake: let it finish rather than racing it.
+    if (client == null) return false;
+    if (client.isClosed) {
+      _evictTransport(hostId);
+      return true;
+    }
+    try {
+      await client.ping().timeout(_pingTimeout);
+      return false;
+    } catch (e) {
+      SafeLog.d('pooled transport for $hostId failed ping; evicting', e);
+      _evictTransport(hostId);
+      return true;
+    }
   }
 
   void _startHealthTimer() {
@@ -973,37 +1340,39 @@ exit 0
     };
     final bash = localBashExecutable();
     late final ProcessResult result;
+    // Held so the timeout handler can actually stop it: `Process.run().timeout`
+    // only abandons the future — the shell (and whatever installer it spawned)
+    // kept running, and on This Mac/PC that meant a second attempt racing the
+    // first over the same files.
+    Process? proc;
     try {
-      if (input == null) {
-        result = await Process.run(
+      result = await () async {
+        final started = await Process.start(
           bash,
           ['-lc', command],
           workingDirectory: home != null && home.isNotEmpty ? home : null,
           environment: env,
-          stdoutEncoding: utf8,
-          stderrEncoding: utf8,
-        ).timeout(timeout);
-      } else {
-        result = await () async {
-          final proc = await Process.start(
-            bash,
-            ['-lc', command],
-            workingDirectory: home != null && home.isNotEmpty ? home : null,
-            environment: env,
-          );
-          final out = utf8.decodeStream(proc.stdout);
-          final err = utf8.decodeStream(proc.stderr);
-          proc.stdin.add(input);
-          await proc.stdin.close();
-          return ProcessResult(
-            proc.pid,
-            await proc.exitCode,
-            await out,
-            await err,
-          );
-        }().timeout(timeout);
-      }
+        );
+        proc = started;
+        final out = utf8.decodeStream(started.stdout);
+        final err = utf8.decodeStream(started.stderr);
+        try {
+          if (input != null) started.stdin.add(input);
+          await started.stdin.close();
+        } catch (e) {
+          // A command that exited before reading stdin is not an error here;
+          // its exit code below is what decides.
+          SafeLog.d('local command stdin close failed', e);
+        }
+        return ProcessResult(
+          started.pid,
+          await started.exitCode,
+          await out,
+          await err,
+        );
+      }().timeout(timeout);
     } on TimeoutException {
+      await _killLocalProcess(proc);
       throw TimeoutException('Local command timed out after $timeout');
     } on ProcessException catch (e) {
       throw StateError(localShellMissingHint(e));
@@ -1017,6 +1386,29 @@ exit 0
     return result.stdout as String;
   }
 
+  /// SIGTERM, then SIGKILL if it is still there two seconds later.
+  static Future<void> _killLocalProcess(Process? proc) async {
+    if (proc == null) return;
+    try {
+      proc.kill();
+      await proc.exitCode.timeout(const Duration(seconds: 2));
+    } on TimeoutException {
+      try {
+        proc.kill(ProcessSignal.sigkill);
+      } catch (_) {}
+    } catch (e) {
+      SafeLog.d('killing timed-out local command failed', e);
+    }
+  }
+
+  /// First line of a command, clipped — enough to name which command failed
+  /// without pasting a whole here-doc into a user-visible message.
+  static String _commandTag(String command) {
+    final first = command.trimLeft().split('\n').first.trim();
+    if (first.isEmpty) return 'remote command';
+    return first.length <= 60 ? first : '${first.substring(0, 60)}…';
+  }
+
   Future<String> _run(
     SSHClient client,
     String command, {
@@ -1028,14 +1420,19 @@ exit 0
     Future<String> body() async {
       // Cap execute() too — a hung open-channel left connects stuck on
       // "Starting ADSM…" with no progress forever.
-      final session = await client
-          .execute(command)
-          .timeout(
-            timeout,
-            onTimeout: () => throw TimeoutException(
-              'Remote command timed out after $timeout (open)',
-            ),
+      final opening = client.execute(command);
+      final session = await opening.timeout(
+        timeout,
+        onTimeout: () {
+          // The channel may still open after we stop waiting; close it then,
+          // or it holds one of the host's MaxSessions slots for the life of
+          // the connection.
+          unawaited(opening.then((s) => s.close(), onError: (Object _) {}));
+          throw TimeoutException(
+            'Remote command timed out after $timeout (open)',
           );
+        },
+      );
       try {
         if (input != null) {
           session.stdin.add(
@@ -1051,7 +1448,16 @@ exit 0
         await session.done.timeout(const Duration(seconds: 5));
         final stdout = chunks[0];
         final stderr = chunks[1];
-        final code = session.exitCode ?? 0;
+        final code = session.exitCode;
+        // No exit status means the channel died before the command finished
+        // (or it was killed by a signal). Reading that as success passed
+        // truncated output — often an empty string — off as a result.
+        if (code == null) {
+          throw Exception(
+            'Remote command ended with no exit status '
+            '(${_commandTag(command)}) — connection dropped',
+          );
+        }
         if (code != 0) {
           final err = utf8.decode(stderr).trim();
           throw Exception(err.isEmpty ? 'Command failed (exit $code)' : err);
@@ -1313,7 +1719,13 @@ command -v cursor-agent >/dev/null || command -v agent >/dev/null
           drain(session.stderr, 'err'),
         ]).timeout(timeout);
         await session.done.timeout(const Duration(seconds: 5));
-        final code = session.exitCode ?? 0;
+        final code = session.exitCode;
+        if (code == null) {
+          throw Exception(
+            'Remote install ended with no exit status '
+            '(${_commandTag(command)}) — connection dropped',
+          );
+        }
         if (code != 0) {
           final err = stderr.toString().trim();
           throw Exception(err.isEmpty ? 'Command failed (exit $code)' : err);
@@ -1711,7 +2123,10 @@ test -x "$HOME/.local/bin/codex-acp"
             _adsmEnsureInflight.remove(host.id);
           }
           onProgress?.call('Retrying ADSM…');
-          invalidate(host.id);
+          // Only drop the connection when it is actually dead: this host's
+          // other chats are using it, and tearing it down for a slow probe
+          // failed their next command with "transport is closed".
+          await _evictTransportIfDead(host.id);
         } catch (_) {}
       }
       await _ensureAdsmBody(
@@ -1989,7 +2404,9 @@ fi
         throw StateError('Local This Mac/PC has no SSH client to refresh');
       }
       onProgress?.call('Reconnecting SSH for ADSM…');
-      invalidate(host.id);
+      // Shared connection: evict it only once a ping confirms it is dead,
+      // otherwise this chat's reconnect breaks every other chat on the host.
+      await _evictTransportIfDead(host.id);
       client = await connect(host).timeout(
         const Duration(seconds: 45),
         onTimeout: () => throw TimeoutException(
@@ -2610,7 +3027,13 @@ fi
           _readAll(session.stderr),
         ]).timeout(timeout);
         await session.done.timeout(const Duration(seconds: 10));
-        final code = session.exitCode ?? 0;
+        final code = session.exitCode;
+        if (code == null) {
+          throw Exception(
+            'Remote script ended with no exit status (bash -s) — '
+            'connection dropped',
+          );
+        }
         if (code != 0) {
           final err = utf8.decode(chunks[1]).trim();
           final out = utf8.decode(chunks[0]).trim();
@@ -2691,8 +3114,9 @@ fi
       timeout: const Duration(seconds: 10),
     );
 
-    final sftp = await client.sftp();
-    try {
+    // Through the gate like every other channel: an upload that raced six
+    // agent commands used to be the channel the host refused.
+    Future<void> upload() => withSftpSession(client.sftp, (sftp) async {
       for (final entry in payloads.entries) {
         final remote = '$share/${entry.key}';
         final remoteFile = await sftp.open(
@@ -2728,9 +3152,10 @@ fi
           await wrapperFile.close();
         }
       }
-    } finally {
-      sftp.close();
-    }
+    });
+
+    final uploadGate = _pool[hostId]?.gate;
+    await (uploadGate == null ? upload() : uploadGate.run(upload));
     // SFTP does not carry the execute bit.
     await _run(
       client,
@@ -3276,24 +3701,45 @@ exit 1
     int maxPending = 8,
     int chunkSize = 64 * 1024,
   }) async {
-    // Exclusive session: file transfer must not share the ADSM event channel.
-    final client = await connectExclusive(host);
+    // Before anything is acquired, so a bad destination path cannot leak a
+    // connection or a gate slot.
     final local = File(localPath);
     await local.parent.create(recursive: true);
+
+    // Small transfers ride the pooled connection: an inline image on a jumped
+    // host used to cost a fresh bastion login *each*. Big ones still get their
+    // own, so a long transfer cannot starve the ADSM event channel.
+    final pooled = totalBytes != null && totalBytes <= _pooledTransferLimit;
+    final client = pooled ? await connect(host) : await connectExclusive(host);
+    final gate = pooled ? _pool[host.id]?.gate : null;
+    if (gate != null) await gate.acquire();
 
     var lastProgressAt = DateTime.now();
     var lastBytes = 0;
     var progressTotal = totalBytes;
     Timer? stallWatch;
     var stalled = false;
+    SftpClient? session;
+
+    // Never close a pooled client to abort a transfer: every other chat's next
+    // command would fail with "transport is closed". Dropping the SFTP session
+    // ends the transfer and leaves the transport alone.
+    void abortTransfer() {
+      if (pooled) {
+        final s = session;
+        if (s != null) unawaited(Future<void>.sync(s.close).catchError((_) {}));
+        return;
+      }
+      try {
+        client.close();
+      } catch (_) {}
+    }
 
     void armStallWatch() {
       stallWatch?.cancel();
       stallWatch = Timer.periodic(const Duration(seconds: 5), (_) {
         if (isCancelled?.call() == true) {
-          try {
-            client.close();
-          } catch (_) {}
+          abortTransfer();
           return;
         }
         final idle = DateTime.now().difference(lastProgressAt);
@@ -3302,17 +3748,16 @@ exit 1
           stalled = true;
           SafeLog.d(
             'SFTP download stall ${idle.inSeconds}s at $lastBytes '
-            'of ${progressTotal ?? '?'} — closing exclusive SSH',
+            'of ${progressTotal ?? '?'} — aborting transfer',
           );
-          try {
-            client.close();
-          } catch (_) {}
+          abortTransfer();
         }
       });
     }
 
     try {
       final sftp = await client.sftp();
+      session = sftp;
       final remoteFile = await sftp.open(remote, mode: SftpFileOpenMode.read);
       try {
         final attrs = await remoteFile.stat();
@@ -3403,11 +3848,24 @@ exit 1
       }
     } finally {
       stallWatch?.cancel();
-      try {
-        client.close();
-      } catch (_) {}
+      if (pooled) {
+        try {
+          await session?.close();
+        } catch (e) {
+          SafeLog.d('sftp download session close failed', e);
+        }
+        gate?.release();
+      } else {
+        try {
+          client.close();
+        } catch (_) {}
+      }
     }
   }
+
+  /// Transfers up to this size share the pooled connection; bigger ones get a
+  /// dedicated link.
+  static const int _pooledTransferLimit = 4 * 1024 * 1024;
 
   static bool _looksLikeSshDrop(Object e) {
     final s = e.toString().toLowerCase();
