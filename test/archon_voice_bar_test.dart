@@ -75,6 +75,7 @@ void main() {
     bool permitted = true,
     String transcript = 'ship it',
     int status = 200,
+    Duration maxRecording = const Duration(seconds: 90),
   }) {
     final recorder = _FakeRecorder(
       permitted: permitted,
@@ -101,6 +102,7 @@ void main() {
         recorder: recorder,
         player: player,
         tempDir: () async => '/tmp',
+        maxRecording: maxRecording,
       ),
       rec: recorder,
       play: player,
@@ -159,6 +161,26 @@ void main() {
     expect(h.rec.started, isTrue);
     expect(h.voice.state, ArchonVoiceState.recording);
     expect(find.textContaining('Recording'), findsOneWidget);
+  });
+
+  testWidgets('a take that runs too long is sent, not held', (tester) async {
+    // Hands-free latches the mic and offers no Stop, so a turn the user
+    // walked away from held the microphone open indefinitely.
+    final h = buildVoice(
+      transcript: 'a very long thought',
+      maxRecording: const Duration(milliseconds: 50),
+    );
+    final sent = <String>[];
+    await pumpBar(tester, voice: h.voice, onTranscribed: sent.add);
+
+    await holdMic(tester);
+    await tester.pump(const Duration(milliseconds: 60));
+    await tester.pumpAndSettle();
+
+    // Sent rather than discarded: the user did say something.
+    expect(sent, ['a very long thought']);
+    expect(h.voice.state, ArchonVoiceState.idle);
+    expect(h.rec.cancelled, isFalse);
   });
 
   testWidgets('releasing transcribes and reports the text', (tester) async {

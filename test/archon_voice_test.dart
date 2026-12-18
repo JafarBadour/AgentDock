@@ -147,6 +147,40 @@ void main() {
     );
   }
 
+  test('a take that runs too long is stopped and sent', () async {
+    // Hands-free has no Stop button, so a conversation turn the user walked
+    // away from held the microphone open for as long as the app stayed in the
+    // foreground, then sent all of it to Deepgram as one transcription.
+    final voice = ArchonVoice(
+      deepgram: DeepgramService(
+        settings: () async => const DeepgramSettings(apiKey: 'k'),
+        client: MockClient((_) async => http.Response(transcriptBody('x'), 200)),
+      ),
+      recorder: _FakeRecorder(captured: Uint8List.fromList([1])),
+      player: _FakePlayer(),
+      tempDir: () async => '/tmp',
+      maxRecording: const Duration(milliseconds: 20),
+    );
+    final capped = voice.recordingCapped.first;
+    await voice.startRecording();
+    await capped.timeout(const Duration(seconds: 2));
+    // Stopping is the caller's: what was said still has to be transcribed and
+    // sent, and only the bar knows where it goes.
+    expect(voice.state, ArchonVoiceState.recording);
+    expect(await voice.stopAndTranscribe(), 'x');
+  });
+
+  test('a take inside the limit is never cut short', () async {
+    final capped = <void>[];
+    final h = build(captured: Uint8List.fromList([1, 2]));
+    final sub = h.voice.recordingCapped.listen(capped.add);
+    addTearDown(sub.cancel);
+    await h.voice.startRecording();
+    await h.voice.stopAndTranscribe();
+    await Future<void>.delayed(const Duration(milliseconds: 30));
+    expect(capped, isEmpty);
+  });
+
   test('a spoken message becomes text', () async {
     final h = build(captured: Uint8List.fromList([1, 2]));
     await h.voice.startRecording();

@@ -11,8 +11,10 @@ import '../services/agent_runtime_host.dart';
 import '../services/agent_session.dart';
 import '../services/agentdock_service.dart';
 import '../services/background_keep_alive.dart';
+import '../services/archon_host_records.dart';
 import '../services/archon_service.dart';
 import '../services/archon_skill_deploy.dart';
+import '../services/archon_state_move.dart';
 import '../services/archon_relay_service.dart';
 import '../services/archon_voice.dart';
 import '../services/deepgram_service.dart';
@@ -35,12 +37,15 @@ import '../services/transcript_budget.dart';
 final secureStoreProvider = Provider<SecureStore>((ref) => SecureStore());
 
 /// Where Archon runs, and moving it (see [ArchonService]).
-final archonServiceProvider = Provider<ArchonService>(
-  (ref) => ArchonService(
+final archonServiceProvider = Provider<ArchonService>((ref) {
+  final ssh = ref.watch(sshServiceProvider);
+  return ArchonService(
     ref.watch(appDatabaseProvider),
-    skillDeploy: ArchonSkillDeploy(exec: ref.watch(sshServiceProvider).exec),
-  ),
-);
+    skillDeploy: ArchonSkillDeploy(exec: ssh.exec),
+    // Archon's timers, memory and action log travel with it.
+    moveState: (from, to) => moveArchonState(ssh.exec, from, to),
+  );
+});
 
 /// Deepgram, for Archon's voice. Speech only — the reply comes from Archon's
 /// agent session, not from here.
@@ -175,9 +180,13 @@ final archonRelayServiceProvider = Provider<ArchonRelayService>((ref) {
     // Prompting an agent with no live worker needs the provider API key, which
     // only the connect path can reach; without this the relay can talk to
     // agents that are already up and nothing else.
-    prepareChat: (host, chat) => ref
+    prepareChat: (host, chat, {required permission}) => ref
         .read(chatConnectCoordinatorProvider.notifier)
-        .ensureForRelay(host, chat),
+        .ensureForRelay(host, chat, permission: permission),
+    // The permission the user chose, and what `archon done` wrote, live only
+    // on the host's own agent records.
+    hostRecords: (host) =>
+        readArchonHostRecords(ref.read(sshServiceProvider).exec, host),
     // The same calls the app makes for itself. `force` drops the cached
     // readiness and stops the daemon first, so a wedged host can be recovered
     // without waiting for the user to come back and press Connect.
@@ -196,6 +205,13 @@ final archonRelayServiceProvider = Provider<ArchonRelayService>((ref) {
   return service;
 });
 
+/// Bumped when Archon is placed on, or moved to, a host.
+///
+/// Its own epoch rather than the catalog's: that one ticks every 400 ms off
+/// live host sync, so the relay re-read Archon's placement from SQLite 2.5
+/// times a second to answer a question that changes when the user taps Move.
+final archonPlacementEpochProvider = StateProvider<int>((ref) => 0);
+
 /// Runs the relay while the app is in the foreground — a closed app is not a
 /// route, and Archon is built to expect that.
 final archonRelayLifecycleProvider = Provider<void>((ref) {
@@ -210,7 +226,7 @@ final archonRelayLifecycleProvider = Provider<void>((ref) {
 
   ref.listen<bool>(appInForegroundProvider, (_, fg) => apply(fg));
   // Archon may have been placed on, or moved to, a different host.
-  ref.listen<int>(agentsCatalogEpochProvider, (_, _) {
+  ref.listen<int>(archonPlacementEpochProvider, (_, _) {
     if (relay.running) unawaited(relay.refreshHost());
   });
   apply(ref.read(appInForegroundProvider));

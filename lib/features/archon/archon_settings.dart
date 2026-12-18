@@ -293,6 +293,9 @@ class _ArchonHostSectionState extends ConsumerState<_ArchonHostSection> {
     try {
       await ref.read(archonServiceProvider).placeOn(host);
       ref.read(agentsCatalogEpochProvider.notifier).state++;
+      // Moving is the only thing that changes where the relay subscribes, so
+      // it is the only thing that should make it look.
+      ref.read(archonPlacementEpochProvider.notifier).state++;
       ref.invalidate(archonHostProvider);
       if (!mounted) return;
       messenger.showSnackBar(

@@ -100,4 +100,52 @@ void main() {
     await archon.placeOn(_host('a'));
     expect(withoutArchon(await db.listAllChats()), isEmpty);
   });
+
+  group('moving brings its folder with it', () {
+    late List<(String, String)> moves;
+    late ArchonService moving;
+
+    setUp(() async {
+      moves = [];
+      moving = ArchonService(
+        db,
+        moveState: (from, to) async => moves.add((from.id, to.id)),
+      );
+    });
+
+    test('a move carries the timers, memory and action log', () async {
+      // All of it lives in ~/.agentdock/archon on the host, and nothing moved
+      // it — so Archon arrived on the new host with no memory of anything,
+      // while settings promised the move brought its memory along.
+      await moving.placeOn(_host('a'));
+      await moving.placeOn(_host('b'));
+      expect(moves, [('a', 'b')]);
+    });
+
+    test('the first placement has nothing to carry', () async {
+      await moving.placeOn(_host('a'));
+      expect(moves, isEmpty);
+    });
+
+    test('re-picking the same host copies nothing onto itself', () async {
+      await moving.placeOn(_host('a'));
+      await moving.placeOn(_host('a'));
+      expect(moves, isEmpty);
+    });
+
+    test('a failed copy fails the move, rather than losing it', () async {
+      // An Archon on the new host with none of its state is a different
+      // Archon. Better to say so and leave it where it was.
+      final broken = ArchonService(
+        db,
+        moveState: (from, to) async => throw StateError('no tar on host-b'),
+      );
+      await broken.placeOn(_host('a'));
+      await expectLater(
+        broken.placeOn(_host('b')),
+        throwsA(isA<StateError>()),
+      );
+      expect((await broken.currentHost())!.id, 'a');
+    });
+  });
 }

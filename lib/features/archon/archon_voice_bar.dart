@@ -134,6 +134,7 @@ class _ArchonVoiceBarState extends State<ArchonVoiceBar> {
   bool _releaseWasCancel = false;
 
   StreamSubscription<ArchonVoiceState>? _sub;
+  StreamSubscription<void>? _capSub;
 
   @override
   void initState() {
@@ -142,6 +143,16 @@ class _ArchonVoiceBarState extends State<ArchonVoiceBar> {
   }
 
   void _listen() {
+    // A take that ran past its limit is stopped and sent, not thrown away:
+    // the user said something, and hands-free gives them no Stop button to
+    // have pressed. Without this the mic stayed open for as long as the app
+    // was in the foreground.
+    _capSub = widget.voice.recordingCapped.listen((_) {
+      if (!mounted) return;
+      if (_phase != _Phase.recording && _phase != _Phase.cancelling) return;
+      _say('That was a long one — sending what I heard.');
+      unawaited(_finish(cancel: false));
+    });
     _speaking = widget.voice.state == ArchonVoiceState.speaking;
     _sub = widget.voice.states.listen((state) {
       if (!mounted) return;
@@ -164,6 +175,7 @@ class _ArchonVoiceBarState extends State<ArchonVoiceBar> {
     super.didUpdateWidget(old);
     if (old.voice != widget.voice) {
       _sub?.cancel();
+      _capSub?.cancel();
       _listen();
     }
   }
@@ -171,6 +183,7 @@ class _ArchonVoiceBarState extends State<ArchonVoiceBar> {
   @override
   void dispose() {
     _sub?.cancel();
+    _capSub?.cancel();
     // Leaving on a live recording would hold the microphone for the session.
     if (_phase == _Phase.recording || _phase == _Phase.cancelling) {
       unawaited(widget.voice.cancelRecording());

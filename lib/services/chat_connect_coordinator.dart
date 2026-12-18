@@ -187,12 +187,19 @@ class ChatConnectCoordinator extends StateNotifier<Map<String, ConnectProgress>>
   /// Bring up [chat] for a relayed command from Archon.
   ///
   /// Archon reaches agents on other hosts through this app, and a worker that
-  /// is not running has to be started before it can be given anything. It is
-  /// brought up on the permission the user already set for that agent — the
-  /// relay has already refused anything set to Ask, so this cannot widen what
-  /// Archon may do; it only avoids starting the worker under a policy the user
-  /// did not choose.
-  Future<void> ensureForRelay(Host host, Chat chat) async {
+  /// is not running has to be started before it can be given anything.
+  ///
+  /// [permission] is the policy recorded for that agent, resolved by the
+  /// relay from the host's own record. It is a parameter rather than a
+  /// constant because `agents.ensure` writes it back onto that record: this
+  /// used to pass Allow all unconditionally, so one relayed prompt to an
+  /// agent the user had set to Ask rewrote their choice permanently, and
+  /// nothing told them.
+  Future<void> ensureForRelay(
+    Host host,
+    Chat chat, {
+    required PermissionPolicy permission,
+  }) async {
     final repo = await _ref.read(appDatabaseProvider).getRepo(chat.repoId);
     if (repo == null) {
       throw StateError('No project on ${host.displayLabel} for ${chat.title}');
@@ -202,7 +209,7 @@ class ChatConnectCoordinator extends StateNotifier<Map<String, ConnectProgress>>
       repo: repo,
       host: host,
       mode: AgentSessionMode.agent,
-      permission: PermissionPolicy.allowAll,
+      permission: permission,
     );
   }
 
