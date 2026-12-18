@@ -3,12 +3,20 @@
 from __future__ import annotations
 
 import json
+import os
+import threading
 import uuid
-from datetime import datetime, timezone
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Iterator, Optional
 
 from . import paths
+
+try:  # POSIX only; Windows hosts have no flock.
+    import fcntl
+except ImportError:  # pragma: no cover - exercised on Windows hosts
+    fcntl = None  # type: ignore[assignment]
 
 
 def messages_dir() -> Path:
@@ -19,8 +27,67 @@ def messages_path(chat_id: str) -> Path:
     return messages_dir() / f"{paths.safe_chat_id(chat_id)}.jsonl"
 
 
+def archive_dir() -> Path:
+    return messages_dir() / "archive"
+
+
 def ensure_messages_dir() -> None:
     messages_dir().mkdir(parents=True, exist_ok=True)
+
+
+# One writer at a time per chat, across threads *and* across processes.
+#
+# `append_message` (a streamed reply segment) and `upsert_messages` (a device
+# syncing its copy) used to interleave freely: upsert read the whole file,
+# the worker appended a segment, upsert's `tmp.replace()` then dropped it.
+# The reply simply vanished from the host transcript. The app also writes
+# this file directly over SSH, so the in-process lock is not enough on its
+# own — hence the flock, taken on a sidecar `.lock` file so that an atomic
+# `replace()` of the transcript cannot invalidate it.
+_chat_locks: dict[str, threading.RLock] = {}
+_chat_locks_guard = threading.Lock()
+
+
+def _chat_lock(chat_id: str) -> threading.RLock:
+    key = paths.safe_chat_id(chat_id)
+    with _chat_locks_guard:
+        lock = _chat_locks.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _chat_locks[key] = lock
+        return lock
+
+
+def lock_path(chat_id: str) -> Path:
+    return messages_dir() / f"{paths.safe_chat_id(chat_id)}.jsonl.lock"
+
+
+@contextmanager
+def exclusive(chat_id: str) -> Iterator[None]:
+    """Hold this chat's transcript against every other writer."""
+    ensure_messages_dir()
+    with _chat_lock(chat_id):
+        if fcntl is None:
+            yield
+            return
+        fd = None
+        try:
+            fd = os.open(str(lock_path(chat_id)), os.O_CREAT | os.O_RDWR, 0o600)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        except OSError:
+            # A lock we cannot take is still better than refusing the write:
+            # the in-process lock above is held either way.
+            if fd is not None:
+                os.close(fd)
+                fd = None
+        try:
+            yield
+        finally:
+            if fd is not None:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                finally:
+                    os.close(fd)
 
 
 # How far back `upsert_messages` looks for a repeated body. Matches the
@@ -280,8 +347,9 @@ def append_message(
         "created_at": created_at or _now_iso(),
     }
     path = messages_path(chat_id)
-    with path.open("a", encoding="utf-8") as fh:
-        fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+    with exclusive(chat_id):
+        with path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(row, ensure_ascii=False) + "\n")
     return row
 
 
@@ -297,7 +365,15 @@ def upsert_messages(chat_id: str, messages: list[dict[str, Any]]) -> int:
     on the device, within the same bounded window so a genuine repeat later
     in a long chat still lands.
     """
-    ensure_messages_dir()
+    with exclusive(chat_id):
+        return _upsert_messages_locked(chat_id, messages)
+
+
+def _upsert_messages_locked(
+    chat_id: str, messages: list[dict[str, Any]]
+) -> int:
+    # Re-read inside the lock: anything appended between an earlier read and
+    # this rewrite would otherwise be rewritten away.
     current = list_messages(chat_id)
     existing = {m["id"]: m for m in current}
     # User turns carry a stable id minted once, and "yes"/"go on" recur in
@@ -340,11 +416,12 @@ def upsert_messages(chat_id: str, messages: list[dict[str, Any]]) -> int:
 
 
 def clear_messages(chat_id: str) -> bool:
-    path = messages_path(chat_id)
-    if path.exists():
-        path.unlink(missing_ok=True)
-        return True
-    return False
+    with exclusive(chat_id):
+        path = messages_path(chat_id)
+        if path.exists():
+            path.unlink(missing_ok=True)
+            return True
+        return False
 
 
 def fork_messages(
@@ -362,7 +439,8 @@ def fork_messages(
     [through_id] forks the conversation up to and including that message,
     leaving anything after it behind.
     """
-    rows = list_messages(src_chat_id)
+    with exclusive(src_chat_id):
+        rows = list_messages(src_chat_id)
     if through_id:
         cut = next(
             (i for i, m in enumerate(rows) if m.get("id") == through_id), -1
@@ -379,11 +457,64 @@ def fork_messages(
         }
         for row in rows
     ]
-    ensure_messages_dir()
-    path = messages_path(dst_chat_id)
-    tmp = path.with_suffix(".jsonl.tmp")
-    with tmp.open("w", encoding="utf-8") as fh:
-        for row in forked:
-            fh.write(json.dumps(row, ensure_ascii=False) + "\n")
-    tmp.replace(path)
+    with exclusive(dst_chat_id):
+        path = messages_path(dst_chat_id)
+        tmp = path.with_suffix(".jsonl.tmp")
+        with tmp.open("w", encoding="utf-8") as fh:
+            for row in forked:
+                fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+        tmp.replace(path)
     return forked
+
+
+# Nothing ever trimmed `messages/<chat>.jsonl`: one real chat reached 40 MB
+# over 37k lines, and every `transcript.sync` rewrote all of it. This is the
+# user's own history, so the oldest rows are *moved*, never deleted, and only
+# once the file is genuinely large — and the most recent
+# [MESSAGES_KEEP_DAYS] stay where the app can read them.
+MESSAGES_MAX_BYTES = 32 * 1024 * 1024
+MESSAGES_KEEP_DAYS = 30
+
+
+def roll_messages_if_large(
+    chat_id: str,
+    *,
+    max_bytes: int = MESSAGES_MAX_BYTES,
+    keep_days: int = MESSAGES_KEEP_DAYS,
+    now: Optional[datetime] = None,
+) -> int:
+    """Move this chat's oldest rows to `messages/archive/`. Returns the count.
+
+    Does nothing until the file passes [max_bytes], and never moves anything
+    newer than [keep_days]; if everything is newer than that, the file is
+    left alone however big it is — losing the live window from the chat
+    would be worse than the size.
+    """
+    path = messages_path(chat_id)
+    try:
+        if path.stat().st_size <= max_bytes:
+            return 0
+    except OSError:
+        return 0
+    cutoff = (now or datetime.now(timezone.utc)) - timedelta(days=keep_days)
+    with exclusive(chat_id):
+        rows = list_messages(chat_id)
+        old = [r for r in rows if sort_instant(r.get("created_at")) < cutoff]
+        if not old:
+            return 0
+        keep = rows[len(old):]
+        archive_dir().mkdir(parents=True, exist_ok=True)
+        stamp = (now or datetime.now(timezone.utc)).strftime("%Y%m%dT%H%M%SZ")
+        archive = (
+            archive_dir()
+            / f"{paths.safe_chat_id(chat_id)}-{stamp}.jsonl"
+        )
+        with archive.open("a", encoding="utf-8") as fh:
+            for row in old:
+                fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+        tmp = path.with_suffix(".jsonl.tmp")
+        with tmp.open("w", encoding="utf-8") as fh:
+            for row in keep:
+                fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+        tmp.replace(path)
+        return len(old)
