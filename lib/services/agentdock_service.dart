@@ -1,7 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:isolate';
-import 'dart:math' show max, min;
+import 'dart:math' show max;
 
 import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -359,12 +359,22 @@ class AgentDockService {
   /// Called when a local chat is removed because the host says it was deleted.
   void Function(String chatId)? onChatRemoved;
 
-  /// True while [chatId] has a live ADSM runtime. The daemon then owns
-  /// `messages/<chatId>.jsonl` (it persists turns itself and takes the phone's
-  /// rows via `transcript.sync`), so pushes send only the agent record. Two
-  /// writers on that file kept the line-count check failing, sending every
-  /// push down the pull-whole-file / rewrite-whole-file path.
+  /// True while [chatId] has a live ADSM runtime, which pushes its own tail
+  /// through `transcript.sync` every few seconds. Purely an optimization now
+  /// that both routes end at the same host-side merge: sending the same rows
+  /// twice during a streaming turn doubles the bytes for no new content.
   bool Function(String chatId)? hostOwnsTranscript;
+
+  /// Hands [rows] to the host's `transcript.sync` for [chatId].
+  ///
+  /// The only route from this service to `messages/<chatId>.jsonl`. It used to
+  /// write that file itself over SSH (`cat >>` to append, `cat >` to rewrite),
+  /// racing the daemon's own appends: a reply the agent streamed while a push
+  /// was in flight was rewritten away and never came back. `transcript.sync`
+  /// merges by id under the host's per-chat lock, so the daemon and every
+  /// device can write the same chat without losing a turn.
+  Future<void> Function(Host host, String chatId, List<ChatMessage> rows)?
+  syncTranscript;
 
   /// Hands another device's pending sends to the chat's live runtime, if it
   /// has one. Returns true when a runtime took them. A live runtime treats its
@@ -389,64 +399,27 @@ class AgentDockService {
   /// `~/.agentdock` per host — resolving it costs a round trip, so cache it.
   final Map<String, String> _rootCache = {};
 
-  /// Lines of each chat's remote JSONL we have already written, so a push only
-  /// sends what is new instead of rewriting the whole transcript every time.
-  final Map<String, int> _pushedLines = {};
+  /// Newest local rows offered to the host on each push.
+  ///
+  /// Deliberately a window and not the whole archive. The host rolls rows
+  /// older than 30 days out to `messages/archive/` once a transcript passes
+  /// 32 MB; re-uploading everything the device holds would drag them all
+  /// straight back into the live file, and the chat the user opens would be
+  /// slow to load again within one sync. Rows a device wrote that the host
+  /// has never seen are by definition recent — nothing on the device produces
+  /// agent turns while it is offline.
+  @visibleForTesting
+  static const transcriptSyncRows = 200;
 
-  /// Fingerprint only the mutable edge of the pushed prefix. Streaming edits
-  /// update the latest row; hashing every byte of a multi-year transcript on
-  /// every debounce was pure UI-isolate work.
-  final Map<String, int> _pushedPrefixHash = {};
-
-  /// Stable across launches (unlike `Object.hash`, whose seed is per-run) so
-  /// the persisted watermark still verifies after a restart.
-  static int _hashPrefixTail(List<ChatMessage> messages, int prefixLength) {
-    const tailSize = 12;
-    final end = min(prefixLength, messages.length);
-    final start = max(0, end - tailSize);
-    var h = 0x811C9DC5;
-    void mix(int v) {
-      h = ((h ^ (v & 0xFFFFFFFF)) * 0x01000193) & 0xFFFFFFFF;
-    }
-
-    for (var i = start; i < end; i++) {
-      final m = messages[i];
-      mix(m.id.hashCode);
-      mix(m.content.length);
-      mix(m.content.hashCode);
-    }
-    return h;
-  }
-
-  /// [messages] up to the first row still waiting in the outbound queue.
+  /// [messages] without the rows still waiting in the outbound queue.
   ///
   /// A queued message has a SQLite row but has never reached the agent. The
-  /// runtime reconciles its queue against the host transcript, so writing one
+  /// runtime reconciles its queue against the host transcript, so putting one
   /// there makes it read back as already delivered and get dropped: the
   /// message disappears, unanswered, with the chat showing it as sent. The
   /// same rule guards [ChatSessionRuntime.pushTranscriptToHost].
   @visibleForTesting
-  static List<ChatMessage> upToFirstQueued(
-    List<ChatMessage> messages,
-    Set<String> queuedIds,
-  ) => _upToFirstQueued(messages, queuedIds);
-
-  static List<ChatMessage> _upToFirstQueued(
-    List<ChatMessage> messages,
-    Set<String> queuedIds,
-  ) {
-    if (queuedIds.isEmpty) return messages;
-    for (var i = 0; i < messages.length; i++) {
-      if (queuedIds.contains(messages[i].id)) return messages.sublist(0, i);
-    }
-    return messages;
-  }
-
-  /// [messages] without the rows still waiting in the outbound queue.
-  ///
-  /// For the rewrite path only: cutting there would truncate the host file at
-  /// the queued row and delete every turn recorded after it.
-  static List<ChatMessage> _withoutQueued(
+  static List<ChatMessage> withoutQueued(
     List<ChatMessage> messages,
     Set<String> queuedIds,
   ) {
@@ -457,54 +430,23 @@ class AgentDockService {
     ];
   }
 
-  static const _watermarkPrefsKey = 'agentdock.push_watermarks.v1';
-  Timer? _watermarkSaveTimer;
+  /// Watermarks for the deleted raw-SSH transcript writer.
+  ///
+  /// Nothing reads them any more; they are removed once so a device that
+  /// upgrades does not carry a few hundred KB of dead JSON in its preferences
+  /// forever.
+  static const _legacyWatermarkPrefsKey = 'agentdock.push_watermarks.v1';
 
-  /// Restore push watermarks so a relaunch appends instead of rewriting every
-  /// chat's whole transcript on its first push. The `wc -l` and prefix-hash
-  /// checks in [pushChatById] still verify them against the host.
+  /// One-time cleanup of [_legacyWatermarkPrefsKey]. Kept on the same name as
+  /// before so the call site in `providers.dart` is unchanged.
   Future<void> loadPersistedCaches() async {
     try {
       final prefs = await SharedPreferences.getInstance();
-      final raw = prefs.getString(_watermarkPrefsKey);
-      if (raw == null || raw.isEmpty) return;
-      final decoded = jsonDecode(raw);
-      if (decoded is! Map) return;
-      for (final e in decoded.entries) {
-        final v = e.value;
-        if (e.key is String && v is List && v.length == 2) {
-          final lines = v[0];
-          final hash = v[1];
-          if (lines is int && hash is int && lines > 0) {
-            _pushedLines.putIfAbsent(e.key as String, () => lines);
-            _pushedPrefixHash.putIfAbsent(e.key as String, () => hash);
-          }
-        }
+      if (prefs.containsKey(_legacyWatermarkPrefsKey)) {
+        await prefs.remove(_legacyWatermarkPrefsKey);
       }
     } catch (e) {
-      SafeLog.d('load push watermarks failed', e);
-    }
-  }
-
-  void _scheduleWatermarkSave() {
-    _watermarkSaveTimer?.cancel();
-    _watermarkSaveTimer = Timer(const Duration(seconds: 2), () {
-      _watermarkSaveTimer = null;
-      unawaited(_persistWatermarks());
-    });
-  }
-
-  Future<void> _persistWatermarks() async {
-    try {
-      final prefs = await SharedPreferences.getInstance();
-      final out = <String, List<int>>{
-        for (final e in _pushedLines.entries)
-          if (_pushedPrefixHash.containsKey(e.key))
-            e.key: [e.value, _pushedPrefixHash[e.key]!],
-      };
-      await prefs.setString(_watermarkPrefsKey, jsonEncode(out));
-    } catch (e) {
-      SafeLog.d('persist push watermarks failed', e);
+      SafeLog.d('drop legacy push watermarks failed', e);
     }
   }
 
@@ -532,7 +474,11 @@ class AgentDockService {
     unawaited(pushChatById(chatId));
   }
 
-  /// Push metadata and any new transcript lines in a single round trip.
+  /// Push this chat's catalog record, then offer its recent rows to the host.
+  ///
+  /// Two different routes on purpose: the record is this service's own file
+  /// and is written over SSH; the transcript goes through `transcript.sync`
+  /// because the daemon writes it too — see [syncTranscript].
   Future<void> pushChatById(String chatId) async {
     _dirtyChats.add(chatId);
     try {
@@ -556,14 +502,11 @@ class AgentDockService {
       // drop the local copy instead of resurrecting it on the host.
       if (await _isDeletedOnHost(host, chatId)) {
         await _db.deleteChat(chatId);
-        _pushedLines.remove(chatId);
-        _pushedPrefixHash.remove(chatId);
         _dirtyChats.remove(chatId);
         onChatRemoved?.call(chatId);
         return;
       }
 
-      final localCount = await _db.countMessages(chatId);
       // Only what is still worth sending goes into the shared record. A stale
       // entry pushed here is re-imported by every other device on the host.
       final queue = pruneStaleOutbound(
@@ -582,154 +525,52 @@ class AgentDockService {
         '  ',
       ).convert(record.toJson());
       final agentPath = '$root/agents/$chatId.json';
-      final messagePath = '$root/messages/$chatId.jsonl';
-      final q = SshService.shellQuote;
 
-      if (hostOwnsTranscript?.call(chatId) ?? false) {
-        await _ssh.exec(
-          host,
-          agentRecordWriteCommand(
-            dir: '$root/agents',
-            path: agentPath,
-            json: agentJson,
-          ),
-          timeout: const Duration(seconds: 60),
-        );
-        // The file moves under us now; re-verify from scratch next time.
-        _pushedLines.remove(chatId);
-        _pushedPrefixHash.remove(chatId);
-        _dirtyChats.remove(chatId);
-        _noteMetaPushed(host, record);
-        return;
-      }
-
-      final pushed = _pushedLines[chatId] ?? 0;
-      // A streaming turn is checkpointed in place, so a message we already
-      // pushed can change without the count moving. Appending would leave the
-      // host holding the truncated copy, so verify only the mutable prefix tail.
-      var prefixTail = const <ChatMessage>[];
-      var appendSafely =
-          pushed > 0 &&
-          pushed <= localCount &&
-          _pushedPrefixHash.containsKey(chatId);
-      if (appendSafely) {
-        const tailSize = 12;
-        final offset = max(0, pushed - tailSize);
-        prefixTail = await _db.listMessagePage(
-          chatId,
-          offset: offset,
-          limit: pushed - offset,
-        );
-        appendSafely =
-            _pushedPrefixHash[chatId] ==
-            _hashPrefixTail(prefixTail, prefixTail.length);
-      }
-      if (appendSafely) {
-        final count = await _ssh.exec(
-          host,
-          'wc -l < ${q(messagePath)} 2>/dev/null || echo 0',
-        );
-        appendSafely = int.tryParse(count.trim()) == pushed;
-      }
-
-      late final List<ChatMessage> slice;
-      late final List<ChatMessage> finalTail;
-      late final int finalCount;
-      // A message still waiting in the outbound queue must not reach the host
-      // transcript: the runtime reconciles the queue against what the host
-      // holds, so a queued row written here comes straight back as "already
-      // delivered" and is dropped — the user's message vanishes without the
-      // agent ever seeing it. [hostOwnsTranscript] above covers the connected
-      // case; queued is precisely when it is false.
-      final queuedIds = {for (final m in queue) m.id};
-      // True when something was held back, so the watermark cannot be trusted
-      // as a local SQL offset any more (see below).
-      var heldBackQueued = false;
-      if (appendSafely) {
-        // Stable SQL page: normal pushes deserialize only newly appended rows,
-        // not the entire chat archive.
-        final page = await _db.listMessagePage(chatId, offset: pushed);
-        // Cut rather than filter: this path appends, and [_pushedLines] doubles
-        // as the host's line count and the next page's SQL offset, so skipping
-        // a row in the middle would make the next append start past a message
-        // that was never written. Queued rows are the newest ones, so nothing
-        // else waits long.
-        slice = _upToFirstQueued(page, queuedIds);
-        finalTail = [...prefixTail, ...slice];
-        finalCount = pushed + slice.length;
-      } else {
-        // Full rewrite must union with the host file — ADSM may have appended
-        // turns the phone has not pulled yet, and a blind overwrite would drop
-        // them. This expensive path is only first sync / watermark mismatch.
-        final localMessages = await _db.listMessages(chatId);
-        var messages = localMessages;
-        try {
-          final remote = await pullMessages(host, chatId);
-          if (remote.isNotEmpty) {
-            messages = _unionMessages(remote, localMessages);
-            if (messages.length != localMessages.length) {
-              await _db.mergeMessages(chatId, remote);
-            }
-          }
-        } catch (e) {
-          SafeLog.d('agentdock merge remote before push failed', e);
-        }
-        // This path truncates the host file, so a queued row cannot be cut at
-        // — that would delete every host turn after it. Drop just the queued
-        // rows and give up the watermark instead.
-        final sendable = _withoutQueued(messages, queuedIds);
-        heldBackQueued = sendable.length != messages.length;
-        slice = sendable;
-        finalTail = sendable;
-        finalCount = sendable.length;
-      }
-
-      // Serialize off the UI isolate — a full rewrite of a tool-heavy chat is
-      // megabytes of JSON. The bytes come back via Isolate.exit (no copy).
-      final payload = slice.isEmpty
-          ? null
-          : await Isolate.run(() => utf8.encode(_encodeAll(slice)));
-
-      // The agent record is small and rides in the command; the transcript
-      // streams over stdin so its size is unbounded (see [SshService.exec]).
-      final commands = <String>[
-        'mkdir -p ${q('$root/agents')} ${q('$root/messages')}',
+      // The catalog record is this service's own file, so it is still written
+      // straight over SSH — merged key by key, never truncated.
+      await _ssh.exec(
+        host,
         agentRecordWriteCommand(
           dir: '$root/agents',
           path: agentPath,
           json: agentJson,
         ),
-        if (payload != null)
-          appendSafely ? 'cat >> ${q(messagePath)}' : 'cat > ${q(messagePath)}',
-      ];
-
-      await _ssh.exec(
-        host,
-        'sh -c ${q(commands.join('\n'))}',
-        input: payload ?? const <int>[],
         timeout: const Duration(seconds: 60),
       );
-      if (heldBackQueued) {
-        // A gap was left in the middle of the file, so the line count no
-        // longer maps to a local SQL offset. Next push rewrites from scratch.
-        _pushedLines.remove(chatId);
-        _pushedPrefixHash.remove(chatId);
-      } else {
-        _pushedLines[chatId] = finalCount;
-        _pushedPrefixHash[chatId] = _hashPrefixTail(
-          finalTail,
-          finalTail.length,
-        );
-      }
-      _dirtyChats.remove(chatId);
-      _scheduleWatermarkSave();
       _noteMetaPushed(host, record);
+
+      // The transcript is not: it goes through `transcript.sync` so the
+      // daemon, this device and every other one share one merge point. A
+      // failure here leaves the chat dirty for the next flush rather than
+      // falling back to writing the file — that fallback is what used to
+      // overwrite turns the agent had just streamed.
+      await _syncTranscriptToHost(host, chatId, queue);
+      _dirtyChats.remove(chatId);
     } catch (e) {
+      // The chat stays in [_dirtyChats], so an unreachable host costs a retry
+      // on the next flush and nothing else — the rows are still in SQLite and
+      // the user sees the chat exactly as before.
       SafeLog.d('agentdock pushChat failed', e);
-      // Force a full rewrite next time; the remote state is now unknown.
-      _pushedLines.remove(chatId);
-      _pushedPrefixHash.remove(chatId);
     }
+  }
+
+  /// Offer [chatId]'s recent local rows to the host through [syncTranscript].
+  Future<void> _syncTranscriptToHost(
+    Host host,
+    String chatId,
+    List<ChatMessage> queue,
+  ) async {
+    final sync = syncTranscript;
+    if (sync == null) return;
+    // A live runtime pushes the same tail through the same RPC; see
+    // [hostOwnsTranscript].
+    if (hostOwnsTranscript?.call(chatId) ?? false) return;
+    final rows = withoutQueued(
+      await _db.listRecentMessages(chatId, limit: transcriptSyncRows),
+      {for (final m in queue) m.id},
+    );
+    if (rows.isEmpty) return;
+    await sync(host, chatId, rows);
   }
 
   /// Fire [onChatMetaPushed] when [record]'s list-visible fields differ from
@@ -772,8 +613,6 @@ class AgentDockService {
 
   Future<void> deleteAgent({required Host host, required String chatId}) async {
     final root = await _root(host);
-    _pushedLines.remove(chatId);
-    _pushedPrefixHash.remove(chatId);
     _dirtyChats.remove(chatId);
     _pushTimers.remove(chatId)?.cancel();
     final q = SshService.shellQuote;
@@ -830,20 +669,6 @@ class AgentDockService {
       if (id.isNotEmpty) out.add(id);
     }
     return out;
-  }
-
-  Future<void> pushMessages({
-    required Host host,
-    required String chatId,
-    required List<ChatMessage> messages,
-  }) async {
-    final root = await _root(host);
-    await _writeFile(
-      host,
-      '$root/messages/$chatId.jsonl',
-      _encodeAll(messages),
-    );
-    _pushedLines[chatId] = messages.length;
   }
 
   /// Read every agent record for [host] in one round trip.
@@ -929,42 +754,6 @@ class AgentDockService {
     }
     return messages;
   }
-
-  static String _encodeAll(List<ChatMessage> messages) {
-    final buf = StringBuffer();
-    for (final m in messages) {
-      buf.writeln(jsonEncode(m.toMap()));
-    }
-    return buf.toString();
-  }
-
-  /// Union by id (longer body wins), sorted by createdAt then id.
-  static List<ChatMessage> _unionMessages(
-    List<ChatMessage> a,
-    List<ChatMessage> b,
-  ) {
-    final byId = <String, ChatMessage>{};
-    for (final m in [...a, ...b]) {
-      final prev = byId[m.id];
-      if (prev == null || m.content.length >= prev.content.length) {
-        byId[m.id] = m;
-      }
-    }
-    final out = byId.values.toList()
-      ..sort((x, y) {
-        final c = x.createdAt.compareTo(y.createdAt);
-        if (c != 0) return c;
-        return x.id.compareTo(y.id);
-      });
-    return out;
-  }
-
-  /// Test seam for [_unionMessages].
-  @visibleForTesting
-  static List<ChatMessage> unionMessagesForTest(
-    List<ChatMessage> a,
-    List<ChatMessage> b,
-  ) => _unionMessages(a, b);
 
   /// Pull all agents for [host] into local DB (create repos by path as needed).
   ///
@@ -1144,8 +933,6 @@ class AgentDockService {
         if (age < const Duration(minutes: 2)) continue;
       }
       await _db.deleteChat(chat.id);
-      _pushedLines.remove(chat.id);
-      _pushedPrefixHash.remove(chat.id);
       _dirtyChats.remove(chat.id);
       _pushTimers.remove(chat.id)?.cancel();
       onChatRemoved?.call(chat.id);
@@ -1192,10 +979,6 @@ class AgentDockService {
     ).timeout(const Duration(seconds: 12));
     if (remote.isEmpty) return false;
     final changed = await _db.mergeMessages(chatId, remote);
-    if (changed > 0) {
-      // Remote gained lines we did not have, so our append watermark is stale.
-      _pushedLines.remove(chatId);
-    }
     return changed > 0;
   }
 
@@ -1344,22 +1127,11 @@ class AgentDockService {
     return root;
   }
 
-  Future<void> _writeFile(Host host, String path, String contents) async {
-    // Body over stdin, never inline: the command-line limit is 128 KiB.
-    await _ssh.exec(
-      host,
-      'cat > ${SshService.shellQuote(path)}',
-      input: utf8.encode(contents),
-      timeout: const Duration(seconds: 60),
-    );
-  }
-
   void dispose() {
     for (final t in _pushTimers.values) {
       t.cancel();
     }
     _pushTimers.clear();
     _dirtyChats.clear();
-    _watermarkSaveTimer?.cancel();
   }
 }

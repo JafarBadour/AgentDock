@@ -217,25 +217,10 @@ void main() {
     expect(ChatMessage.fromMap(msg.toMap()).content, 'from ads');
   });
 
-  test('AgentDockService union keeps host-only rows across rewrite', () {
-    final base = DateTime(2026, 1, 1, 10);
-    final local = [
-      _msg('u1', 'local', base),
-      _msg('a1', 'short', base.add(const Duration(seconds: 1)),
-          role: MessageRole.assistant),
-    ];
-    final remote = [
-      _msg('u1', 'local', base),
-      _msg('a1', 'short then longer on host',
-          base.add(const Duration(seconds: 1)),
-          role: MessageRole.assistant),
-      _msg('a2', 'host only', base.add(const Duration(seconds: 2)),
-          role: MessageRole.assistant),
-    ];
-    final merged = AgentDockService.unionMessagesForTest(remote, local);
-    expect(merged.map((m) => m.id).toList(), ['u1', 'a1', 'a2']);
-    expect(merged[1].content, 'short then longer on host');
-  });
+  // The device used to union the host's lines with its own before rewriting
+  // `messages/<chat>.jsonl` itself. That writer is gone: the union now happens
+  // once, on the host, inside `transcript.sync` — see
+  // `host/adsm/tests/test_transcript_single_writer.py`.
 
   test('replaceMessages still resets a transcript when asked', () async {
     final at = DateTime(2026, 1, 1, 10);
