@@ -4,14 +4,23 @@ from __future__ import annotations
 
 import json
 import re
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone, tzinfo
 from pathlib import Path
 from typing import Any, Optional
 
-from . import paths
+from . import diag, paths
 
 DONE_YES_RE = re.compile(r"DONE\s*:\s*yes", re.IGNORECASE)
 DONE_NO_RE = re.compile(r"DONE\s*:\s*no", re.IGNORECASE)
+
+# The shapes a schedule can have. Anything else used to be stored happily and
+# then never fire, because [compute_next_run] returned None for it.
+KINDS = ("once", "interval", "daily", "weekly")
+
+# How long one job may hold the ticker. The turn itself gives up earlier on
+# real silence (see Worker's activity-based wait); this is the backstop that
+# keeps one stuck chat from starving every other automation on the host.
+JOB_TURN_TIMEOUT_SECONDS = 2 * 3600.0
 
 
 def _now() -> datetime:
@@ -64,16 +73,98 @@ def load_job(job_id: str) -> Optional[dict[str, Any]]:
         return None
 
 
+def job_zone(job: dict[str, Any]) -> Optional[tzinfo]:
+    """The zone a daily/weekly job's wall-clock time is written in.
+
+    The app sends an IANA name in `timeZone`; without one the host's own
+    local zone is the only guess available, which is why a schedule set on a
+    phone in Amsterdam fired at the host's 09:00 in Zurich — close enough to
+    look right and wrong twice a year. None means "host local".
+    """
+    name = str(job.get("timeZone") or job.get("timezone") or "").strip()
+    if not name:
+        return None
+    try:
+        from zoneinfo import ZoneInfo
+
+        return ZoneInfo(name)
+    except Exception as e:  # noqa: BLE001 — unknown zone, no tzdata, …
+        diag.log(f"ADSM schedule: unusable timeZone {name!r} ({e}) — using host local")
+        return None
+
+
+def _wall_clock(dt: datetime, zone: Optional[tzinfo]) -> datetime:
+    """[dt] as a naive wall-clock reading in [zone] (None = host local).
+
+    Daily and weekly times are wall-clock promises ("09:00"), so the
+    arithmetic has to happen on the wall clock and be converted once at the
+    end. Doing it on an aware datetime instead carried a *fixed* offset
+    across the day boundary — `astimezone()` with no zone hands back the
+    offset in force right now — so the first run after a DST change landed an
+    hour out.
+    """
+    return (dt.astimezone(zone) if zone is not None else dt.astimezone()).replace(
+        tzinfo=None
+    )
+
+
+def _from_wall_clock(wall: datetime, zone: Optional[tzinfo]) -> datetime:
+    """A naive wall-clock time in [zone] (None = host local), as UTC."""
+    if zone is None:
+        # A naive datetime is interpreted as host local time, by the OS,
+        # with that date's real offset.
+        return wall.astimezone(timezone.utc)
+    return wall.replace(tzinfo=zone).astimezone(timezone.utc)
+
+
+def normalize_job(job: dict[str, Any]) -> dict[str, Any]:
+    """Validate and canonicalise a schedule as the app sent it."""
+    out = dict(job)
+    kind = str(out.get("kind") or "once").strip().lower()
+    if kind not in KINDS:
+        raise ValueError(
+            f"unknown schedule kind {kind!r} — expected one of {', '.join(KINDS)}"
+        )
+    out["kind"] = kind
+    if out.get("hour") is not None:
+        out["hour"] = max(0, min(23, int(out["hour"])))
+    if out.get("minute") is not None:
+        out["minute"] = max(0, min(59, int(out["minute"])))
+    if kind == "interval":
+        mins = int(out.get("intervalMinutes") or 60)
+        out["intervalMinutes"] = max(1, min(mins, 60 * 24 * 30))
+    if kind == "weekly":
+        raw = out.get("weekdays") or []
+        if isinstance(raw, list):
+            days = sorted({int(d) for d in raw if 1 <= int(d) <= 7})
+            if days:
+                out["weekdays"] = days
+    zone = str(out.get("timeZone") or "").strip()
+    if zone:
+        out["timeZone"] = zone
+    return out
+
+
 def save_job(job: dict[str, Any]) -> dict[str, Any]:
     paths.ensure_layout()
     job_id = str(job.get("id") or "").strip()
     if not job_id:
         raise ValueError("id required")
-    job = dict(job)
+    job = normalize_job(job)
     job["id"] = job_id
     job["updatedAt"] = _fmt_dt(_now())
     if not job.get("createdAt"):
         job["createdAt"] = job["updatedAt"]
+    # Nothing used to compute this, and [due_jobs] skips a job without it: a
+    # schedule the user had just saved and could see enabled in the app was
+    # dormant forever on the host.
+    existing = _parse_dt(job.get("nextRunAt"))
+    if existing is not None:
+        job["nextRunAt"] = _fmt_dt(existing)
+    else:
+        nxt = compute_next_run(job, _now())
+        # A one-off with no time on it means "as soon as the ticker sees it".
+        job["nextRunAt"] = _fmt_dt(nxt or _now())
     path = paths.schedule_path(job_id)
     path.write_text(json.dumps(job, indent=2, ensure_ascii=False), encoding="utf-8")
     return job
@@ -95,6 +186,13 @@ def due_jobs(now: Optional[datetime] = None) -> list[dict[str, Any]]:
             continue
         next_run = _parse_dt(job.get("nextRunAt"))
         if next_run is None:
+            # Saved by a daemon that never computed one. Give it a time now
+            # rather than skipping it forever, but do not treat "unknown" as
+            # "overdue": the user did not ask for it to run this second.
+            try:
+                job = save_job(job)
+            except ValueError:
+                pass
             continue
         if next_run <= now:
             out.append(job)
@@ -103,6 +201,13 @@ def due_jobs(now: Optional[datetime] = None) -> list[dict[str, Any]]:
 
 
 def compute_next_run(job: dict[str, Any], from_dt: datetime) -> Optional[datetime]:
+    """When this job should next run, in UTC. None when it never should.
+
+    Wall-clock kinds are computed in the job's own zone (`timeZone`, IANA),
+    falling back to the host's. Arithmetic is done on the wall clock and
+    converted at the end, so "every day at 09:00" stays 09:00 across a DST
+    change rather than drifting an hour.
+    """
     kind = str(job.get("kind") or "once")
     if kind == "once":
         return None
@@ -110,31 +215,32 @@ def compute_next_run(job: dict[str, Any], from_dt: datetime) -> Optional[datetim
         mins = int(job.get("intervalMinutes") or 60)
         mins = max(1, min(mins, 60 * 24 * 30))
         return from_dt + timedelta(minutes=mins)
+    zone = job_zone(job)
+    h = int(job.get("hour") if job.get("hour") is not None else 9)
+    m = int(job.get("minute") if job.get("minute") is not None else 0)
+    wall = _wall_clock(from_dt, zone)
     if kind == "daily":
-        h = int(job.get("hour") if job.get("hour") is not None else 9)
-        m = int(job.get("minute") if job.get("minute") is not None else 0)
-        local = from_dt.astimezone()
-        next_local = local.replace(hour=h, minute=m, second=0, microsecond=0)
-        if next_local <= local:
-            next_local = next_local + timedelta(days=1)
-        return next_local.astimezone(timezone.utc)
+        nxt = wall.replace(hour=h, minute=m, second=0, microsecond=0)
+        if nxt <= wall:
+            nxt = nxt + timedelta(days=1)
+        return _from_wall_clock(nxt, zone)
     if kind == "weekly":
-        h = int(job.get("hour") if job.get("hour") is not None else 9)
-        m = int(job.get("minute") if job.get("minute") is not None else 0)
         days = job.get("weekdays") or []
         if not isinstance(days, list) or not days:
-            days = [from_dt.astimezone().isoweekday()]
+            days = [wall.isoweekday()]
         days_i = sorted({int(d) for d in days if 1 <= int(d) <= 7})
-        local = from_dt.astimezone()
         for offset in range(0, 8):
-            candidate = local + timedelta(days=offset)
+            candidate = wall + timedelta(days=offset)
             if candidate.isoweekday() not in days_i:
                 continue
-            next_local = candidate.replace(hour=h, minute=m, second=0, microsecond=0)
-            if next_local > local:
-                return next_local.astimezone(timezone.utc)
-        return (local.replace(hour=h, minute=m, second=0, microsecond=0) + timedelta(days=7)).astimezone(
-            timezone.utc
+            nxt = candidate.replace(hour=h, minute=m, second=0, microsecond=0)
+            if nxt > wall:
+                return _from_wall_clock(nxt, zone)
+        return _from_wall_clock(
+            (wall + timedelta(days=7)).replace(
+                hour=h, minute=m, second=0, microsecond=0
+            ),
+            zone,
         )
     return None
 
@@ -200,6 +306,7 @@ def mark_finished(
     now = now or _now()
     job = dict(job)
     job["lastRunAt"] = _fmt_dt(now)
+    job.pop("inProgressSince", None)
     if error:
         job["lastError"] = error
     else:
@@ -216,6 +323,27 @@ def mark_finished(
         else:
             job["nextRunAt"] = _fmt_dt(nxt)
     return save_job(job)
+
+
+def _claim_run(
+    job: dict[str, Any], *, now: Optional[datetime] = None
+) -> dict[str, Any]:
+    """Move [job]'s next run into the future before its prompt is sent.
+
+    Written to disk straight away: the point is that a daemon which dies
+    mid-turn does not come back and run the same job over again.
+    """
+    now = now or _now()
+    claimed = dict(job)
+    claimed["lastRunAt"] = _fmt_dt(now)
+    claimed["inProgressSince"] = _fmt_dt(now)
+    nxt = compute_next_run(claimed, now)
+    claimed["nextRunAt"] = _fmt_dt(nxt) if nxt is not None else _fmt_dt(now)
+    if nxt is None:
+        # A one-off ends disabled however the run goes, so disable it now
+        # rather than leaving a due job behind for a restart to pick up.
+        claimed["enabled"] = False
+    return save_job(claimed)
 
 
 class Scheduler:
@@ -280,6 +408,11 @@ class Scheduler:
         if not prompt:
             return mark_finished(job, now=now, error="Empty prompt", disable=True)
 
+        # Claim the slot before the prompt goes out. A daemon that restarted
+        # mid-run came back to a nextRunAt still in the past and fired the
+        # same job again — twice over for a long turn.
+        job = _claim_run(job, now=now)
+
         try:
             await self._ensure_worker(job)
             text = build_run_prompt(job)
@@ -287,12 +420,30 @@ class Scheduler:
             if not w:
                 raise RuntimeError("worker missing after ensure")
             await w.prompt(text)
+            # [prompt] returns on accept, not on completion: reading
+            # `last_turn_text` here used to give the empty string, and the
+            # done-check below went out *into* the running turn, came back
+            # "already running a turn", and left a lastError on every job.
+            if not await w.wait_for_turn(timeout=JOB_TURN_TIMEOUT_SECONDS):
+                return mark_finished(
+                    job,
+                    now=now,
+                    error="The turn was still running after 2 h — left alone.",
+                    advance=True,
+                )
             assistant = getattr(w, "last_turn_text", "") or ""
 
             done_prompt = str(job.get("donePrompt") or "").strip()
             repeat_until_done = bool(job.get("repeatUntilDone"))
             if done_prompt and (repeat_until_done or str(job.get("kind") or "") != "once"):
                 await w.prompt(build_done_prompt(job))
+                if not await w.wait_for_turn(timeout=JOB_TURN_TIMEOUT_SECONDS):
+                    return mark_finished(
+                        job,
+                        now=now,
+                        error="The done check was still running after 2 h.",
+                        advance=True,
+                    )
                 verdict_text = getattr(w, "last_turn_text", "") or ""
                 verdict = parse_done_answer(verdict_text)
                 if verdict is True:
