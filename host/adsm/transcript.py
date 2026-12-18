@@ -92,8 +92,20 @@ def exclusive(chat_id: str) -> Iterator[None]:
 
 # How far back `upsert_messages` looks for a repeated body. Matches the
 # `duplicateWindow` floor in app_database.dart so both sides agree on what
-# counts as the same turn arriving twice.
+# counts as the same turn arriving twice; `tests/fixtures/transcript_dedupe.json`
+# (shared with `test/fixtures/` on the Dart side) pins the rule itself.
 _DUPLICATE_WINDOW = 1_800
+
+
+def _duplicate_window(incoming: int) -> int:
+    """Rows of history searched for a repeated body, as `mergeMessages` does.
+
+    The device widens its window with the size of the batch, so a sync of 2000
+    rows compares against 4000. Leaving this at the flat floor meant the same
+    batch deduped on the device and re-imported here: the host transcript the
+    next device pulled held copies the device that sent them had rejected.
+    """
+    return max(_DUPLICATE_WINDOW, incoming * 2)
 
 
 def now_iso() -> str:
@@ -366,21 +378,43 @@ def upsert_messages(chat_id: str, messages: list[dict[str, Any]]) -> int:
     in a long chat still lands.
     """
     with exclusive(chat_id):
+        return _upsert_messages_locked(chat_id, messages)[0]
+
+
+def sync_messages(
+    chat_id: str, messages: list[dict[str, Any]]
+) -> tuple[int, int]:
+    """Merge [messages] and report the resulting row count, under one lock.
+
+    The single merge point for every app→host transcript write: devices used
+    to write `messages/<chat>.jsonl` themselves over SSH, so a reply the agent
+    streamed mid-push was rewritten away and never came back.
+
+    The count is taken inside the same lock. Reading it afterwards meant a
+    device could be told a total that was never on disk — the worker appends
+    a segment between the two — and parsed a 40 MB transcript a second time to
+    produce it.
+    """
+    with exclusive(chat_id):
         return _upsert_messages_locked(chat_id, messages)
 
 
 def _upsert_messages_locked(
     chat_id: str, messages: list[dict[str, Any]]
-) -> int:
+) -> tuple[int, int]:
     # Re-read inside the lock: anything appended between an earlier read and
-    # this rewrite would otherwise be rewritten away.
+    # this rewrite would otherwise be rewritten away. This is also what makes
+    # a device with a longer history than the host safe to accept — its rows
+    # are merged into what is already here, never over it, so the turns the
+    # worker wrote while that device was away survive the sync.
     current = list_messages(chat_id)
     existing = {m["id"]: m for m in current}
     # User turns carry a stable id minted once, and "yes"/"go on" recur in
     # normal use, so only agent-side rows are matched by body.
+    window = _duplicate_window(len(messages))
     recent_bodies = {
         (m["role"], m["content"])
-        for m in current[-_DUPLICATE_WINDOW:]
+        for m in current[-window:]
         if m["role"] != "user"
     }
     changed = 0
@@ -412,7 +446,7 @@ def _upsert_messages_locked(
         for row in ordered:
             fh.write(json.dumps(row, ensure_ascii=False) + "\n")
     tmp.replace(path)
-    return changed
+    return changed, len(ordered)
 
 
 def clear_messages(chat_id: str) -> bool:

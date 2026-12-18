@@ -501,7 +501,12 @@ void main() {
     // transcript — false exactly when a message is queued. The queued row
     // landed on the host, and the runtime's reconcile read it back as already
     // delivered and dropped it: the message vanished, unanswered.
-    test('the slice stops at the first queued row', () {
+    //
+    // The push now hands its rows to `transcript.sync`, which merges by id
+    // instead of rewriting the file, so the queued row can be dropped out of
+    // the middle rather than cutting everything after it. The end-to-end path
+    // is covered in `transcript_single_writer_test.dart`.
+    test('the queued row is dropped and its neighbours still travel', () {
       final messages = [
         _user('m1'),
         _assistant('m2'),
@@ -509,15 +514,15 @@ void main() {
         _assistant('m4'),
       ];
       expect(
-        AgentDockService.upToFirstQueued(messages, {'queued'}).map((m) => m.id),
-        ['m1', 'm2'],
+        AgentDockService.withoutQueued(messages, {'queued'}).map((m) => m.id),
+        ['m1', 'm2', 'm4'],
       );
     });
 
     test('nothing is held back when the queue is empty', () {
       final messages = [_user('m1'), _assistant('m2')];
       expect(
-        AgentDockService.upToFirstQueued(messages, const {}),
+        AgentDockService.withoutQueued(messages, const {}),
         same(messages),
       );
     });

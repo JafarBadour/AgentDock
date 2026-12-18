@@ -1,0 +1,48 @@
+{
+  "_comment": [
+    "One dedupe rule, two implementations: AppDatabase.mergeMessages on the",
+    "device and transcript._upsert_messages_locked on the host. They used to",
+    "disagree, so answering 'yes' twice showed one bubble on the phone and two",
+    "on the host - the two sides no longer held the same conversation.",
+    "Copied byte for byte to host/adsm/tests/fixtures/; both suites load it and",
+    "assert the copies are identical."
+  ],
+  "window": 1800,
+  "windowNote": "floor; both sides widen it to max(window, incoming * 2)",
+  "existing": [
+    {
+      "id": "a1",
+      "role": "assistant",
+      "content": "here is the answer",
+      "created_at": "2026-12-18T10:00:00.000Z"
+    },
+    {
+      "id": "u1",
+      "role": "user",
+      "content": "yes",
+      "created_at": "2026-12-18T10:00:01.000Z"
+    }
+  ],
+  "incoming": [
+    {
+      "id": "a2",
+      "role": "assistant",
+      "content": "here is the answer",
+      "created_at": "2026-12-18T10:00:02.000Z"
+    },
+    {
+      "id": "u2",
+      "role": "user",
+      "content": "yes",
+      "created_at": "2026-12-18T10:00:03.000Z"
+    },
+    {
+      "id": "a3",
+      "role": "assistant",
+      "content": "here is the answer, at last",
+      "created_at": "2026-12-18T10:00:04.000Z"
+    }
+  ],
+  "expectedIds": ["a1", "u1", "u2", "a3"],
+  "expectedNote": "a2 repeats a1's body under a new id and is dropped; u2 repeats u1's body but user turns are excluded from the body window; a3 differs and lands"
+}

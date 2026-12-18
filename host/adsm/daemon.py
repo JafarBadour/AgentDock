@@ -1370,12 +1370,13 @@ class Daemon:
         if not isinstance(raw, list):
             raise ValueError("messages must be a list")
         rows = [m for m in raw if isinstance(m, dict)]
-
-        def _sync() -> tuple[int, int]:
-            changed = transcript_store.upsert_messages(chat_id, rows)
-            return changed, len(transcript_store.list_messages(chat_id))
-
-        changed, count = await asyncio.to_thread(_sync)
+        # Every app→host transcript write lands here, from this device and
+        # from the catalog push that used to `cat >` the file behind the
+        # daemon's back. Merge and count happen under one per-chat lock, so a
+        # segment the worker appends mid-sync is neither lost nor miscounted.
+        changed, count = await asyncio.to_thread(
+            transcript_store.sync_messages, chat_id, rows
+        )
         return {"ok": True, "changed": changed, "count": count}
 
     async def _cancel(self, params: dict[str, Any]) -> dict[str, Any]:

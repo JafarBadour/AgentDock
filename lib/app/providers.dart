@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' show min;
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -151,6 +152,29 @@ final agentDockServiceProvider = Provider<AgentDockService>((ref) {
     ref
         .read(pendingRemoteDeletedChatIdsProvider.notifier)
         .update((ids) => [...ids, chatId]);
+  };
+  // The service's only route into `messages/<chatId>.jsonl`. It used to write
+  // that file over SSH itself, racing the daemon's appends and the other
+  // devices' syncs: a reply streamed mid-push was rewritten away for good.
+  // Borrowing the shared bridge also means this rides the connection live sync
+  // already holds instead of opening its own.
+  service.syncTranscript = (host, chatId, rows) async {
+    final pool = ref.read(adsmBridgePoolProvider);
+    final client = await pool.acquire(host);
+    try {
+      // Chunked like [AdsmSession.syncTranscriptToHost]: one request carrying
+      // a tool-heavy chat's whole tail can exceed what the wire will frame.
+      const chunk = 40;
+      for (var i = 0; i < rows.length; i += chunk) {
+        final slice = rows.sublist(i, min(i + chunk, rows.length));
+        await client.request('transcript.sync', {
+          'chatId': chatId,
+          'messages': [for (final m in slice) m.toMap()],
+        });
+      }
+    } finally {
+      await pool.releaseClient(host.id, client);
+    }
   };
   unawaited(service.loadPersistedCaches());
   ref.onDispose(service.dispose);
@@ -388,6 +412,9 @@ final activeAcpSessionsProvider =
       });
       late final ActiveAcpSessions sessions;
       final dock = ref.read(agentDockServiceProvider);
+      // Not a safety guard any more — both routes end at the host's one
+      // `transcript.sync` merge point. It just stops the catalog push from
+      // re-sending the tail a live runtime is already syncing.
       dock.hostOwnsTranscript = (chatId) {
         final runtime = sessions.get(chatId);
         return runtime != null && !runtime.closed;
