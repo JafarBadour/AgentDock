@@ -27,6 +27,7 @@ import 'adsm_version.dart';
 import 'cursor_acp_service.dart';
 import 'host_link.dart';
 import 'local_host_bootstrap.dart';
+import 'reconnect_policy.dart';
 import 'ssh_service.dart';
 import 'transcript_budget.dart';
 import 'windows_local_agent.dart';
@@ -61,8 +62,16 @@ class AdsmBridgePool {
   /// delay and no ceiling, so a host that accepts a connection and drops it
   /// straight away (sshd `MaxSessions`, a daemon that exits at startup) turned
   /// opening one chat into a login storm against the bastion.
+  ///
+  /// The cap and the quiet period below are [ReconnectPolicy.bridgeAcquire] —
+  /// the same value object the chat runtime retries by, so there is one place
+  /// that says how hard this app dials a host.
   @visibleForTesting
-  static int maxAcquireLogins = 3;
+  static int get maxAcquireLogins => ReconnectPolicy.bridgeAcquire.maxAttempts;
+
+  @visibleForTesting
+  static set maxAcquireLogins(int value) => ReconnectPolicy.bridgeAcquire =
+      ReconnectPolicy.bridgeAcquire.copyWith(maxAttempts: value);
 
   /// Quiet period after a bridge came back already closed.
   ///
@@ -70,7 +79,15 @@ class AdsmBridgePool {
   /// were sharing that connect: each of them used to wake up, see a dead
   /// client, and immediately open its own replacement.
   @visibleForTesting
-  static Duration acquireRetryDelay = const Duration(milliseconds: 500);
+  static Duration get acquireRetryDelay =>
+      ReconnectPolicy.bridgeAcquire.backoffFor(0);
+
+  @visibleForTesting
+  static set acquireRetryDelay(Duration value) =>
+      ReconnectPolicy.bridgeAcquire = ReconnectPolicy.bridgeAcquire.copyWith(
+        firstBackoff: value,
+        maxBackoff: value,
+      );
 
   final SshService? _ssh;
 
