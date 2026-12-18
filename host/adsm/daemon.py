@@ -7,6 +7,7 @@ import json
 import os
 import signal
 import sys
+import time
 from typing import Any, Optional
 
 from . import diag, paths, protocol, scheduler
@@ -62,6 +63,126 @@ _MAINTENANCE_EVERY = 60
 # Stream chunks are fanned out live but must not accumulate in RAM.
 _EVENT_LOG_SKIP_KINDS = frozenset({"text", "thought", "activity", "chat_changed"})
 _EVENT_LOG_MAX = 200
+
+# Fan-out backpressure. Events used to be written *and drained* per
+# subscriber, serially, from inside the worker's journal tail: one phone on a
+# hotel wifi stalled the agent's whole event pipeline for every other device,
+# permission prompts included, for as long as its socket stayed blocked.
+# Each writer now drains on its own task, and a device that cannot keep up is
+# dropped rather than allowed to hold the host.
+_EVENT_DRAIN_TIMEOUT = 5.0
+_EVENT_PENDING_MAX_BYTES = 4 * 1024 * 1024
+
+# How many RPCs from one connection may run at once. Dispatch was strictly
+# serial, so a `session.cancel` queued behind a 45-second `agents.ensure` and
+# the user's Stop button did nothing for most of a minute. Replies carry
+# their request id, so nothing in the protocol needs them to be ordered.
+_MAX_CONCURRENT_RPC = 8
+
+
+class _EventPump:
+    """The drain side of one subscribed device.
+
+    `StreamWriter.write` is non-blocking by contract; `drain()` is the part
+    that waits for a slow socket. Keeping the write inline preserves event
+    order exactly as before, while the wait happens here — and a writer whose
+    drain never completes, or that has accumulated
+    [_EVENT_PENDING_MAX_BYTES] of undrained events, is dropped with a reason
+    in the log instead of silently wedging the daemon.
+    """
+
+    def __init__(
+        self,
+        writer: asyncio.StreamWriter,
+        *,
+        label: str,
+        on_drop: Any,
+        drain_timeout: float = _EVENT_DRAIN_TIMEOUT,
+        max_pending_bytes: int = _EVENT_PENDING_MAX_BYTES,
+    ) -> None:
+        self._writer = writer
+        self._label = label
+        self._on_drop = on_drop
+        self._drain_timeout = drain_timeout
+        self._max_pending = max_pending_bytes
+        self._pending_bytes = 0
+        self._wake = asyncio.Event()
+        self.dropped_reason: Optional[str] = None
+        self._task: asyncio.Task[None] = asyncio.create_task(
+            self._pump(), name=f"adsm-events-{label}"
+        )
+
+    def send(self, raw: bytes) -> bool:
+        """Queue [raw] for this device. False once it has been given up on."""
+        if self.dropped_reason is not None:
+            return False
+        if self._pending_bytes + len(raw) > self._max_pending:
+            self._drop(
+                f"{self._pending_bytes + len(raw)} bytes of events undrained "
+                f"(cap {self._max_pending})"
+            )
+            return False
+        try:
+            self._writer.write(raw)
+        except Exception as e:  # noqa: BLE001
+            self._drop(f"write failed: {e}")
+            return False
+        self._pending_bytes += len(raw)
+        self._wake.set()
+        return True
+
+    async def _pump(self) -> None:
+        while True:
+            await self._wake.wait()
+            self._wake.clear()
+            outstanding = self._pending_bytes
+            if not outstanding:
+                continue
+            # Deliberately not `wait_for`: when the inner future finishes in
+            # the same loop pass as a cancel, 3.11's wait_for returns the
+            # result and swallows the CancelledError, and this task then
+            # ignores every later cancel — which hung shutdown.
+            drain = asyncio.ensure_future(self._writer.drain())
+            done, _pending = await asyncio.wait(
+                {drain}, timeout=self._drain_timeout
+            )
+            if not done:
+                drain.cancel()
+                self._drop(
+                    f"drain exceeded {self._drain_timeout:g}s with "
+                    f"{outstanding} bytes outstanding"
+                )
+                return
+            error = drain.exception()
+            if error is not None:
+                self._drop(f"drain failed: {error}")
+                return
+            self._pending_bytes = max(0, self._pending_bytes - outstanding)
+
+    def _drop(self, reason: str) -> None:
+        if self.dropped_reason is not None:
+            return
+        self.dropped_reason = reason
+        diag.log(f"ADSM dropped event subscriber {self._label}: {reason}")
+        try:
+            self._on_drop(self._writer)
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            self._writer.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def close(self) -> None:
+        if not self._task.done():
+            self._task.cancel()
+
+    async def flush(self) -> None:
+        """Wait for everything queued so far to be drained (tests)."""
+        for _ in range(100):
+            if self.dropped_reason is not None or not self._pending_bytes:
+                return
+            await asyncio.sleep(0)
 # What a `digest` subscriber (a device keeping its chat list live) receives
 # for chats it has not opened: new messages, turn ends, status and catalog
 # changes — not the token stream.
@@ -97,12 +218,26 @@ class Daemon:
         self._event_log: dict[str, list[dict[str, Any]]] = {}
         # In-flight `rpc.chunk` transfers: (writer_id, req_id) → buffer.
         self._chunk_bufs: dict[tuple[int, Any], dict[str, Any]] = {}
+        # One drain task per subscribed device, and one drain lock per writer
+        # (concurrent `drain()` on one StreamWriter is an assertion error in
+        # asyncio, and RPCs no longer reply one at a time).
+        self._pumps: dict[asyncio.StreamWriter, _EventPump] = {}
+        self._drain_locks: dict[asyncio.StreamWriter, asyncio.Lock] = {}
         self._server: Optional[asyncio.AbstractServer] = None
         self.scheduler = scheduler.Scheduler(self)
         # Set by run_serve(); daemon.shutdown flips it to exit cleanly.
         self._stop_event: Optional[asyncio.Event] = None
         # Last time this daemon swept its siblings (monotonic seconds).
-        self._last_stray_sweep = 0.0
+        # -inf, not 0.0: monotonic() is time since boot, so on a host up for
+        # less than _STRAY_SWEEP_EVERY a zero sentinel read as "swept moments
+        # ago" and the first connect-triggered sweep was skipped.
+        self._last_stray_sweep = float("-inf")
+        # A bare create_task() reference is the only thing keeping the
+        # maintenance loop alive; the loop drops weak references to tasks and
+        # the idle reaper could be garbage-collected mid-flight.
+        self._maintenance_task: Optional[asyncio.Task[None]] = None
+        self._started_at = time.monotonic()
+        self._stray_reaps = 0
 
     def request_shutdown(self) -> None:
         if self._stop_event is not None:
@@ -148,7 +283,9 @@ class Daemon:
                         w.last_event -= age
 
         self.scheduler.start()
-        asyncio.create_task(self._maintenance_loop())
+        self._maintenance_task = asyncio.create_task(
+            self._maintenance_loop(), name="adsm-maintenance"
+        )
         self.start_archon_wake_loop()
 
         async with self._server:
@@ -177,11 +314,32 @@ class Daemon:
             diag.log(f"ADSM stray sweep failed: {e}")
             return []
         if reaped:
+            self._stray_reaps += len(reaped)
             diag.log(
                 f"ADSM stopped {len(reaped)} stray daemon(s) "
                 f"{sorted(reaped)} — pid {os.getpid()} keeps the socket"
             )
         return reaped
+
+    async def aclose(self) -> None:
+        """Stop the daemon's own background work.
+
+        The maintenance loop and the per-device drain tasks outlived a
+        shutdown otherwise, and on an upgrade that meant the old daemon was
+        still reaping workers the new one had just adopted.
+        """
+        task = self._maintenance_task
+        self._maintenance_task = None
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                await task
+            except (asyncio.CancelledError, Exception):  # noqa: BLE001
+                pass
+        for pump in list(self._pumps.values()):
+            pump.close()
+        self._pumps.clear()
+        self._drain_locks.clear()
 
     async def _maintenance_loop(self) -> None:
         """Reap leaked Claude children, idle workers, and oversized journals."""
@@ -212,10 +370,34 @@ class Daemon:
                     )
             except Exception:  # noqa: BLE001
                 pass
-            # Trim journals so tails cannot balloon.
+            # Trim journals so tails cannot balloon. The worker is told how
+            # much came off the front: a shrink it cannot account for reads
+            # as a restart, and it replays the kept 2 MB as live ACP.
             journal = paths.session_dir(chat_id) / "out.jsonl"
             try:
-                await asyncio.to_thread(process_hygiene.trim_journal_file, journal)
+                removed = await asyncio.to_thread(
+                    process_hygiene.trim_journal_file, journal
+                )
+                if removed:
+                    w.note_journal_trimmed(removed)
+                    diag.log(
+                        f"ADSM maintenance: trimmed {removed} byte(s) off "
+                        f"{chat_id}'s journal"
+                    )
+            except Exception:  # noqa: BLE001
+                pass
+            # And the durable transcript, which nothing trimmed at all. Rows
+            # are moved to messages/archive/, never deleted — this is the
+            # user's own history.
+            try:
+                moved = await asyncio.to_thread(
+                    transcript_store.roll_messages_if_large, chat_id
+                )
+                if moved:
+                    diag.log(
+                        f"ADSM maintenance: archived {moved} old message(s) "
+                        f"for {chat_id}"
+                    )
             except Exception:  # noqa: BLE001
                 pass
 
@@ -252,6 +434,13 @@ class Daemon:
                 del log[:-_EVENT_LOG_MAX]
             if not log and chat_id not in self.workers:
                 self._event_log.pop(chat_id, None)
+
+        # 4) And the daemon's own log, which grew for the life of the account.
+        try:
+            if await asyncio.to_thread(diag.roll_log_if_large):
+                diag.log("ADSM maintenance: rolled adsm.log into logs/")
+        except Exception:  # noqa: BLE001
+            pass
 
     async def _set_status(
         self, chat_id: str, status: str, error: Optional[str]
@@ -370,20 +559,13 @@ class Daemon:
             if len(log) > _EVENT_LOG_MAX:
                 del log[:-_EVENT_LOG_MAX]
 
-        dead: list[asyncio.StreamWriter] = []
         targets = set(self._global_subscribers)
         targets |= self._subscribers.get(chat_id, set())
         if kind in _DIGEST_KINDS:
             targets |= self._digest_subscribers
         raw = protocol.encode(event)
         for w in targets:
-            try:
-                w.write(raw)
-                await w.drain()
-            except Exception:  # noqa: BLE001
-                dead.append(w)
-        for w in dead:
-            self._drop_writer(w)
+            self._pump_for(w, label=chat_id or "global").send(raw)
 
         # Keep agent json in sync for acp session id.
         if kind == "session":
@@ -393,6 +575,33 @@ class Daemon:
                     chat_id, acp_session_id=str(sid)
                 )
         return seq
+
+    def _pump_for(
+        self, writer: asyncio.StreamWriter, *, label: str = ""
+    ) -> _EventPump:
+        pump = self._pumps.get(writer)
+        if pump is None or pump.dropped_reason is not None:
+            pump = _EventPump(
+                writer, label=label or "client", on_drop=self._drop_writer
+            )
+            self._pumps[writer] = pump
+        return pump
+
+    def _drain_lock(self, writer: asyncio.StreamWriter) -> asyncio.Lock:
+        lock = self._drain_locks.get(writer)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._drain_locks[writer] = lock
+        return lock
+
+    async def _drain(self, writer: asyncio.StreamWriter) -> None:
+        """Drain [writer] under its own lock.
+
+        asyncio asserts when two coroutines drain one writer at once, and
+        since RPCs now reply concurrently there is more than one.
+        """
+        async with self._drain_lock(writer):
+            await writer.drain()
 
     def _drop_relay(self, writer: asyncio.StreamWriter) -> None:
         self._relay_subscribers.pop(writer, None)
@@ -407,6 +616,10 @@ class Daemon:
         stale = [k for k in self._chunk_bufs if k[0] == wid]
         for k in stale:
             self._chunk_bufs.pop(k, None)
+        pump = self._pumps.pop(writer, None)
+        if pump is not None:
+            pump.close()
+        self._drain_locks.pop(writer, None)
 
     async def _on_client(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
@@ -414,6 +627,18 @@ class Daemon:
         # A device connecting is the moment to make sure it is talking to the
         # only daemon: anything else still running will reap its workers.
         await self._reap_strays()
+        # One connection used to run its RPCs strictly one after another, so a
+        # `session.cancel` sat behind a 45-second `agents.ensure` and Stop did
+        # nothing until it finished. Up to [_MAX_CONCURRENT_RPC] run at once
+        # per connection; the set is a strong reference so none of them can be
+        # collected mid-flight.
+        gate = asyncio.Semaphore(_MAX_CONCURRENT_RPC)
+        in_flight: set[asyncio.Task[None]] = set()
+
+        async def _serve(msg: dict[str, Any]) -> None:
+            async with gate:
+                await self._dispatch(msg, writer)
+
         try:
             while True:
                 try:
@@ -430,7 +655,7 @@ class Daemon:
                             )
                         )
                     )
-                    await writer.drain()
+                    await self._drain(writer)
                     break
                 if not line:
                     break
@@ -442,12 +667,23 @@ class Daemon:
                             protocol.err(None, -32700, f"parse error: {e}")
                         )
                     )
-                    await writer.drain()
+                    await self._drain(writer)
                     continue
                 if msg is None:
                     continue
-                await self._dispatch(msg, writer)
+                task = asyncio.create_task(_serve(msg))
+                in_flight.add(task)
+                task.add_done_callback(in_flight.discard)
         finally:
+            # Let whatever is still running answer before the socket goes:
+            # a reply written after close is a request the device never sees.
+            if in_flight:
+                try:
+                    await asyncio.wait(set(in_flight), timeout=10.0)
+                except Exception:  # noqa: BLE001
+                    pass
+                for task in list(in_flight):
+                    task.cancel()
             self._drop_writer(writer)
             try:
                 writer.close()
@@ -470,9 +706,16 @@ class Daemon:
                     rid = params.get("reqId")
                     self._chunk_bufs.pop((id(writer), rid), None)
                     writer.write(
-                        protocol.encode(protocol.err(rid, -32000, str(e)))
+                        protocol.encode(
+                            protocol.err(
+                                rid,
+                                -32000,
+                                str(e),
+                                {"code": protocol.error_code(e)},
+                            )
+                        )
                     )
-                    await writer.drain()
+                    await self._drain(writer)
                     return
                 if assembled is None:
                     # Intermediate chunk — no reply until the transfer completes.
@@ -488,6 +731,14 @@ class Daemon:
                     "workers": len(self.workers),
                     "seq": self._seq,
                     "version": protocol.VERSION,
+                    # `version` only names the release; two daemons claiming
+                    # 0.7.19 can still be different code, which is how four
+                    # behaviour-only fixes shipped invisibly in one day.
+                    # [build] is the handle for that — a content digest later,
+                    # the version for now.
+                    "build": protocol.VERSION,
+                    "uptimeSec": int(time.monotonic() - self._started_at),
+                    "strayReaps": self._stray_reaps,
                 }
             elif method == "daemon.shutdown":
                 result = {"ok": True, "pid": os.getpid()}
@@ -554,16 +805,28 @@ class Daemon:
                         )
                     )
                 )
-                await writer.drain()
+                await self._drain(writer)
                 return
 
             writer.write(protocol.encode(protocol.ok(req_id, result)))
-            await writer.drain()
+            await self._drain(writer)
+        except asyncio.CancelledError:
+            raise
         except Exception as e:  # noqa: BLE001
+            # The message text is unchanged on purpose — the app still
+            # classifies these by substring — but `data.code` now says which
+            # failure this is without reading English.
             writer.write(
-                protocol.encode(protocol.err(req_id, -32000, str(e)))
+                protocol.encode(
+                    protocol.err(
+                        req_id,
+                        -32000,
+                        str(e),
+                        {"code": protocol.error_code(e)},
+                    )
+                )
             )
-            await writer.drain()
+            await self._drain(writer)
 
     def _ingest_chunk(
         self, writer: asyncio.StreamWriter, params: dict[str, Any]
@@ -829,7 +1092,9 @@ class Daemon:
                 )
                 try:
                     writer.write(raw)
-                    await writer.drain()
+                    # The locked drain: this writer is also answering RPCs
+                    # concurrently, and asyncio asserts on two drains at once.
+                    await asyncio.wait_for(self._drain(writer), 5.0)
                 except Exception:  # noqa: BLE001
                     self._drop_relay(writer)
                     continue
@@ -972,7 +1237,9 @@ class Daemon:
                 rec = paths.agent_record_path(chat_id)
                 if rec.exists():
                     rec.unlink(missing_ok=True)
-                transcript_store.clear_messages(chat_id)
+                await asyncio.to_thread(
+                    transcript_store.clear_messages, chat_id
+                )
         if delete and chat_id:
             await self._broadcast_chat_changed(chat_id, "deleted")
         return {"ok": True}
@@ -982,14 +1249,18 @@ class Daemon:
     ) -> dict[str, Any]:
         chat_id = str(params.get("chatId") or "")
         after = int(params.get("afterSeq") or 0)
+        self._pump_for(writer, label=chat_id or "global")
         if chat_id:
             self._subscribers.setdefault(chat_id, set()).add(writer)
             log = self._event_log.get(chat_id, [])
+            replayed = 0
             for ev in log:
                 seq = (ev.get("params") or {}).get("seq", 0)
                 if seq > after:
                     writer.write(protocol.encode(ev))
-            await writer.drain()
+                    replayed += 1
+            if replayed:
+                await self._drain(writer)
         elif params.get("relay"):
             # An app volunteering as Archon's route to other hosts. Repeating
             # it is how the app says it is still there: a tunnel that wedged
@@ -1015,7 +1286,10 @@ class Daemon:
             images = []
         w = self.workers.get(chat_id)
         if not w:
-            raise RuntimeError("unknown chatId — call agents.ensure first")
+            raise protocol.CodedError(
+                "unknown chatId — call agents.ensure first",
+                code=protocol.ERR_UNKNOWN_CHAT,
+            )
         return await w.prompt(
             text,
             images=images,
@@ -1046,11 +1320,16 @@ class Daemon:
             max_bytes = 0
         before_id = params.get("beforeId")
         before_id_s = str(before_id).strip() if before_id else None
-        return transcript_store.pull_messages(
-            chat_id,
-            limit=limit,
-            max_bytes=max_bytes,
-            before_id=before_id_s or None,
+        # Off the event loop: a 42 MB transcript takes ~0.3 s to parse, and
+        # every millisecond of that is a millisecond in which no permission
+        # prompt, cancel or event reaches any device on this host.
+        return await asyncio.to_thread(
+            lambda: transcript_store.pull_messages(
+                chat_id,
+                limit=limit,
+                max_bytes=max_bytes,
+                before_id=before_id_s or None,
+            )
         )
 
     async def _transcript_index(self, params: dict[str, Any]) -> dict[str, Any]:
@@ -1061,7 +1340,9 @@ class Daemon:
             limit = max(1, min(int(params.get("limit") or 1000), 20000))
         except (TypeError, ValueError):
             limit = 1000
-        return transcript_store.message_index(chat_id, limit=limit)
+        return await asyncio.to_thread(
+            transcript_store.message_index, chat_id, limit=limit
+        )
 
     async def _transcript_fetch(self, params: dict[str, Any]) -> dict[str, Any]:
         chat_id = str(params.get("chatId") or "")
@@ -1073,7 +1354,9 @@ class Daemon:
         # Bounded so one request cannot build a reply past the NDJSON line
         # limit the transport reads with; the device already chunks its asks.
         ids = [str(i) for i in raw][:200]
-        rows = transcript_store.get_messages(chat_id, ids)
+        rows = await asyncio.to_thread(
+            transcript_store.get_messages, chat_id, ids
+        )
         return {
             "messages": rows,
             "bytes": sum(transcript_store.message_bytes(r) for r in rows),
@@ -1086,14 +1369,14 @@ class Daemon:
         raw = params.get("messages") or []
         if not isinstance(raw, list):
             raise ValueError("messages must be a list")
-        changed = transcript_store.upsert_messages(
-            chat_id, [m for m in raw if isinstance(m, dict)]
-        )
-        return {
-            "ok": True,
-            "changed": changed,
-            "count": len(transcript_store.list_messages(chat_id)),
-        }
+        rows = [m for m in raw if isinstance(m, dict)]
+
+        def _sync() -> tuple[int, int]:
+            changed = transcript_store.upsert_messages(chat_id, rows)
+            return changed, len(transcript_store.list_messages(chat_id))
+
+        changed, count = await asyncio.to_thread(_sync)
+        return {"ok": True, "changed": changed, "count": count}
 
     async def _cancel(self, params: dict[str, Any]) -> dict[str, Any]:
         chat_id = str(params.get("chatId") or "")
@@ -1207,6 +1490,7 @@ async def run_serve() -> None:
 
     async def _shutdown() -> None:
         await daemon.scheduler.stop()
+        await daemon.aclose()
         serve_task.cancel()
         try:
             await serve_task
