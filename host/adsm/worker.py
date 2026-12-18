@@ -621,10 +621,49 @@ class Worker:
         # up when an agent process dies or a turn ends without the journal
         # saying so, and a spinner that never stops reads as "still going".
         self.last_event = time.monotonic()
+        # Set once the idle notice for the current quiet spell has been
+        # posted; cleared by the next real activity so a later spell warns
+        # again.
+        self._idle_warned = False
 
     def touch_activity(self) -> None:
         self.last_activity = time.monotonic()
         self.last_event = time.monotonic()
+        self._idle_warned = False
+
+    async def warn_idle(self, idle_for: float, *, watchers: int) -> bool:
+        """Tell the user the agent has gone quiet — and leave it running.
+
+        The host used to stop an idle worker here. That threw away a live
+        agent whose silence was the point: a long test run, a job on a
+        queue, subagents working in the background with nothing to stream.
+        The user decides what an agent's time is worth, so the host now says
+        what it sees and lets them stop it. Returns True when a notice was
+        posted; one per quiet spell.
+        """
+        if self._idle_warned:
+            return False
+        self._idle_warned = True
+        minutes = max(1, int(idle_for // 60))
+        watched = "a device is watching" if watchers else "no device is watching"
+        text = (
+            f"No activity from the agent for {minutes} min ({watched}). "
+            "It is still running on the host with its context intact — it may "
+            "be busy on something that produces no output. Stop it yourself "
+            "if you are done with it."
+        )
+        row = transcript_store.append_message(
+            self.chat_id,
+            role="system",
+            content=f"{protocol.NOTICE_MARKER}\n{text}",
+        )
+        await self._emit_event(
+            "notice",
+            messageId=row["id"],
+            text=text,
+            createdAt=row["created_at"],
+        )
+        return True
 
     def _hydrate_launch_fields(self) -> None:
         """Fill cwd/binary/provider from the on-disk agent record when missing."""
@@ -2083,8 +2122,11 @@ class Worker:
             await self._set_status(self.chat_id, protocol.STATUS_RUNNING, None)
 
     async def _emit_event(self, kind: str, **payload: Any) -> None:
-        self.last_event = time.monotonic()
-        if kind not in ("text", "thought", "activity"):
+        # A notice is the host talking about the agent, not the agent doing
+        # something: it must not reset the very clocks it reports on.
+        if kind != "notice":
+            self.last_event = time.monotonic()
+        if kind not in ("text", "thought", "activity", "notice"):
             self.touch_activity()
         turn = self._turn_assistant_id
         if kind in ("text", "thought") and turn:

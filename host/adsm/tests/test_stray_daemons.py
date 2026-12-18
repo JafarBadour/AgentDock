@@ -83,10 +83,21 @@ class ReapStrayDaemonsTest(unittest.TestCase):
             process_hygiene.subprocess, "run", return_value=fake
         ), mock.patch.object(process_hygiene.os, "name", "posix"):
             pids = process_hygiene.list_adsm_daemon_pids()
-        # The grep line is matched too — a real `ps` never shows one for the
-        # daemon's own listing, and a stray match only costs a harmless kill
-        # of an already-finished grep.
-        self.assertEqual(pids, [723, 4016, 6666, 7777])
+        self.assertEqual(pids, [723, 4016, 6666])
+
+    def test_a_shell_that_only_mentions_the_daemon_is_not_one(self) -> None:
+        # The first live sweep killed the very shell that had installed the
+        # daemon: its command line held a `pkill -f '… -m adsm serve'`.
+        is_daemon = process_hygiene.is_adsm_daemon_cmdline
+        self.assertFalse(
+            is_daemon("bash -c pkill -f '[Pp]ython[0-9.]* -m adsm serve'; sleep 1")
+        )
+        self.assertFalse(is_daemon("grep -m adsm serve"))
+        self.assertFalse(is_daemon("python3 -m adsm client"))
+        self.assertFalse(is_daemon("python3 -m adsm ensure-running"))
+        self.assertTrue(is_daemon("/usr/bin/python3.12 -m adsm serve"))
+        self.assertTrue(is_daemon("C:\\Python312\\python.exe -m adsm serve"))
+        self.assertTrue(is_daemon("/opt/homebrew/.../Python -m adsm serve"))
 
 
 class PidFileOwnershipTest(unittest.TestCase):

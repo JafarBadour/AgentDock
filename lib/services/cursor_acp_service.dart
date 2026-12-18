@@ -1483,6 +1483,8 @@ class AcpUpdate {
   /// A user message the host accepted — possibly sent from another device.
   const AcpUpdate.userMessage(ChatMessage message)
     : this._(AcpUpdateKind.userMessage, '', message: message);
+  const AcpUpdate.notice(ChatMessage message)
+    : this._(AcpUpdateKind.notice, '', message: message);
   const AcpUpdate.permission(String text, {PendingPermissionRequest? request})
     : this._(AcpUpdateKind.permission, text, permissionRequest: request);
   const AcpUpdate.error(String text) : this._(AcpUpdateKind.error, text);
@@ -1753,6 +1755,9 @@ class AcpUpdate {
 
 enum AcpUpdateKind {
   userMessage,
+
+  /// A system row the host wrote about the agent (see HostNoticeMessage).
+  notice,
   delta,
   tool,
   thought,

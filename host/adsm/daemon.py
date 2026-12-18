@@ -21,16 +21,17 @@ from .worker import Worker, agent_alive
 # processes warm forever. ACP session ids stay on disk for resume.
 # How long a worker may sit idle before the host frees it.
 #
-# The reaper exists for hosts where agents accumulate: a shared login node
-# had 26 orphaned agent processes, the oldest 111 days. But "idle" is a poor
-# proxy for "abandoned" when someone has the chat open in front of them —
-# reading output, waiting on a job, thinking — and having it stopped out from
-# under them is what reads as the agent dying on its own.
+# Idle windows. Past one of these the host posts a notice into the chat —
+# and leaves the agent running. It used to stop it: "idle" is a poor proxy
+# for "abandoned" when the agent is waiting on a long job or running
+# subagents that stream nothing, and a stop there reads as the agent dying on
+# its own (a nine-agent review fleet went that way on 2026-12-18). Agents
+# that pile up on a shared host are the user's to stop, with the notice as
+# the nudge.
 #
-# So the window depends on whether any device is still attached. A chat
-# nobody is watching keeps the short window; one with a live subscriber gets
-# a long one. Subscriptions are dropped when the socket closes, so this
-# reverts by itself the moment the app goes away.
+# The window depends on whether any device is still attached: a chat nobody
+# is watching gets the short one, one with a live subscriber the long one.
+# Subscriptions drop when the socket closes, so this reverts by itself.
 _IDLE_STOP_SECONDS = 15 * 60
 _IDLE_STOP_SECONDS_ATTACHED = 2 * 60 * 60
 # Minimum gap between sibling-daemon sweeps triggered by client connects.
@@ -205,7 +206,10 @@ class Daemon:
             except Exception:  # noqa: BLE001
                 pass
 
-        # 2) Stop idle workers (keep files / acp_session_id for resume).
+        # 2) Idle workers: say so in the chat, once per quiet spell, and
+        #    leave them running. Only the user stops an agent (`agents.stop`).
+        #    Stopping here killed agents whose silence was legitimate — long
+        #    jobs, background subagents — and read as the agent dying.
         for chat_id, w in list(self.workers.items()):
             if w.status in (
                 protocol.STATUS_RUNNING,
@@ -218,15 +222,16 @@ class Daemon:
             limit = self._idle_limit_for(chat_id)
             if idle_for < limit:
                 continue
+            watchers = self._watchers(chat_id)
             try:
-                diag.log(
-                    f"ADSM maintenance: stopping idle worker {chat_id} "
-                    f"(idle {int(idle_for)}s, limit {limit}s, "
-                    f"watchers {self._watchers(chat_id)})"
-                )
-                await w.stop(delete_files=False)
+                if await w.warn_idle(idle_for, watchers=watchers):
+                    diag.log(
+                        f"ADSM maintenance: idle worker {chat_id} left running "
+                        f"(idle {int(idle_for)}s, limit {limit}s, "
+                        f"watchers {watchers}) — user notified in chat"
+                    )
             except Exception as e:  # noqa: BLE001
-                diag.log(f"ADSM idle stop failed {chat_id}: {e}")
+                diag.log(f"ADSM idle notice failed {chat_id}: {e}")
 
         # 3) Bound in-memory event logs.
         for chat_id, log in list(self._event_log.items()):

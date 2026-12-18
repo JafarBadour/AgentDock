@@ -83,6 +83,41 @@ void main() {
   /// then reported "no route", which reads as "no app is connected" rather
   /// than "this host is stale".
   const methodsByVersion = <String, List<String>>{
+    // 0.7.17 stops the idle reaper from stopping anything: it posts a notice
+    // into the chat and leaves the agent running, because "idle" also
+    // describes an agent waiting on a long job or driving subagents that
+    // stream nothing. No new method — the notice rides the event stream as
+    // `notice` and the reaper is maintenance, which is why the version had
+    // to move. (0.7.16 was already deployed, so without the bump those hosts
+    // keep the reaper that kills.)
+    '0.7.17': [
+      'agents.delete',
+      'agents.ensure',
+      'agents.list',
+      'agents.stop',
+      'archon.log',
+      'archon.relay',
+      'archon.reply',
+      'archon.routes',
+      'chats.fork',
+      'chats.notify',
+      'daemon.shutdown',
+      'daemon.status',
+      'ping',
+      'schedules.delete',
+      'schedules.list',
+      'schedules.run_now',
+      'schedules.upsert',
+      'session.cancel',
+      'session.prompt',
+      'session.refresh_models',
+      'session.respond_permission',
+      'session.set_mode',
+      'session.set_model',
+      'session.subscribe',
+      'transcript.pull',
+      'transcript.sync',
+    ],
     // 0.7.16 stops every other `adsm serve` on the account when a device
     // connects (and at start-up), after restarts on macOS left one daemon
     // per upgrade behind — each running its own idle reaper over the same

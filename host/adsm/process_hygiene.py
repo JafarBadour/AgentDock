@@ -187,17 +187,29 @@ def trim_journal_file(
 # Stray daemons
 # ---------------------------------------------------------------------------
 
-_SERVE_MARKER = "-m adsm serve"
+def is_adsm_daemon_cmdline(args: str) -> bool:
+    """True for `<something>/python3.x -m adsm serve` and nothing else.
+
+    Both ends matter. The interpreter check is case-insensitive because
+    Homebrew's framework build runs as `Python`, which is how a lowercase
+    `pkill -f '[p]ython…'` missed every daemon on macOS and let one pile up
+    per restart (21 on one laptop, the oldest 106 days). The trailing check
+    keeps us off any shell whose command line merely *mentions* the daemon —
+    the install script's own `pkill` line, a `grep` — which a substring match
+    killed on the first live run.
+    """
+    tokens = args.split()
+    if len(tokens) < 4 or tokens[-3:] != ["-m", "adsm", "serve"]:
+        return False
+    exe = tokens[0].replace("\\", "/").rsplit("/", 1)[-1].lower()
+    return exe.startswith("python")
 
 
 def list_adsm_daemon_pids() -> list[int]:
     """Every `python -m adsm serve` process on this host, by pid.
 
-    Matched on the module invocation, not the interpreter name: Homebrew's
-    framework build runs as `Python`, which is how a lowercase `pkill -f
-    '[p]ython…'` missed every daemon on macOS and let one pile up per restart
-    (21 on one laptop, the oldest 106 days). Windows has no `ps`; the pid
-    file is the only handle there.
+    See [is_adsm_daemon_cmdline] for what counts. Windows has no `ps`; the
+    pid file is the only handle there.
     """
     if os.name == "nt":
         return []
@@ -216,9 +228,8 @@ def list_adsm_daemon_pids() -> list[int]:
         if len(parts) != 2:
             continue
         pid_s, args = parts
-        if _SERVE_MARKER not in args:
+        if not is_adsm_daemon_cmdline(args):
             continue
-        # Our own listing / the grep itself never has argv[0] of python.
         try:
             out.append(int(pid_s))
         except ValueError:

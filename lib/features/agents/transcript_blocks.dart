@@ -1,5 +1,6 @@
 import '../../data/models/chat_message.dart';
 import '../../data/models/code_change_stats.dart';
+import '../../data/models/host_notice_message.dart';
 import '../../data/models/thought_message.dart';
 import '../../data/models/tool_call_state.dart';
 import '../../data/models/turn_stats_message.dart';
@@ -129,6 +130,12 @@ List<ChatBlock> buildTranscriptBlocks(
     final role = e.message?.role;
     if (role == MessageRole.system) {
       final content = e.message!.content;
+      if (HostNoticeMessage.isNotice(content)) {
+        // The host talking about the agent is not the agent thinking:
+        // keep it as its own row where the user will actually see it.
+        compact.add(e);
+        continue;
+      }
       final stats = TurnStatsMessage.tryParse(content);
       if (stats != null) {
         if (compact.isNotEmpty) {

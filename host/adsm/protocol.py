@@ -8,7 +8,7 @@ from typing import Any, Mapping, Optional
 
 # Bump when the wire protocol or daemon behaviour changes in a way the
 # phone must pick up (install script restarts the daemon on mismatch).
-VERSION = "0.7.16"
+VERSION = "0.7.17"
 
 # asyncio StreamReader.readline default is 64 KiB. Prompts with images and
 # transcript.sync payloads routinely exceed that and used to kill the client
@@ -19,6 +19,11 @@ STREAM_LIMIT = 16 * 1024 * 1024
 # stdio bridges and older readers never see a giant single line.
 CHUNK_SOFT_LIMIT = 48 * 1024
 CHUNK_METHOD = "rpc.chunk"
+
+# Host-authored transcript rows (role "system") the app shows as a notice
+# rather than folding into the agent's thinking. Mirrored in Dart as
+# HostNoticeMessage.marker.
+NOTICE_MARKER = "<!--agentdock-notice-->"
 
 
 def encode(obj: Mapping[str, Any]) -> bytes:
