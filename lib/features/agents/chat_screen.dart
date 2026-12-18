@@ -50,6 +50,52 @@ import 'transcript_view.dart';
 import '../../services/transcript_budget.dart';
 import '../../services/transcript_parse.dart';
 
+/// What a mic-button release should do, given where the recorder is.
+///
+/// Separated from the widget because the bug it fixes is invisible in the
+/// widget: the release handler used to be wired only while `_recordingVoice`,
+/// so a tap released *during* startup had no handler to run at all and the
+/// recorder came up latched on, with no Stop button anywhere.
+@visibleForTesting
+enum VoiceRelease {
+  /// Nothing is running — the press never opened the mic.
+  ignore,
+
+  /// The recorder is still starting: remember the release and apply it when
+  /// it comes up.
+  deferRelease,
+
+  /// As [deferRelease], but the finger had already slid into the cancel zone.
+  deferCancel,
+
+  /// Throw the recording away.
+  cancel,
+
+  /// Hands-free: keep recording until Stop.
+  lock,
+
+  /// Stop and transcribe.
+  finish,
+}
+
+/// Decide what a mic release means. Pure — see [VoiceRelease].
+@visibleForTesting
+VoiceRelease voiceReleaseAction({
+  required bool starting,
+  required bool recording,
+  required bool cancelArmed,
+  required bool lockArmed,
+  required bool locked,
+}) {
+  if (starting && !recording) {
+    return cancelArmed ? VoiceRelease.deferCancel : VoiceRelease.deferRelease;
+  }
+  if (!recording) return VoiceRelease.ignore;
+  if (cancelArmed) return VoiceRelease.cancel;
+  if (lockArmed || locked) return VoiceRelease.lock;
+  return VoiceRelease.finish;
+}
+
 class ChatScreen extends ConsumerStatefulWidget {
   const ChatScreen({super.key, required this.chatId});
 
@@ -2003,24 +2049,34 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
       _transcribeEpoch++;
       setState(() => _transcribingVoice = false);
     }
-    final speech = ref.read(gcpSpeechServiceProvider);
-    final available = await speech.isAvailable();
-    if (!mounted) return;
-    if (!available) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text(
-            'Speech recognition unavailable — enable mic + speech permissions.',
-          ),
-        ),
-      );
-      return;
-    }
-
+    // Armed before the first await, not after `speech.start()`: a quick tap
+    // released during the permission probe used to leave no record of the
+    // release at all, so the recorder came up to a finger that was already
+    // gone and latched on with no Stop button anywhere.
     _voiceStarting = true;
     _voiceReleasePending = false;
     _voiceCancelPending = false;
     try {
+      final speech = ref.read(gcpSpeechServiceProvider);
+      final available = await speech.isAvailable();
+      if (!mounted) return;
+      if (!available) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text(
+              'Speech recognition unavailable — enable mic + speech permissions.',
+            ),
+          ),
+        );
+        return;
+      }
+      // Released (or dragged to cancel) while we were asking — don't open the
+      // mic at all.
+      if (_voiceCancelPending || _voiceReleasePending) {
+        _voiceCancelPending = false;
+        _voiceReleasePending = false;
+        return;
+      }
       await speech.start();
       if (!mounted) {
         await speech.cancel();
@@ -2091,30 +2147,42 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
   }
 
   Future<void> _onVoicePointerUp() async {
-    if (_voiceStarting && !_recordingVoice) {
-      _voiceReleasePending = true;
-      if (_voiceCancelArmed) _voiceCancelPending = true;
-      return;
+    final action = voiceReleaseAction(
+      starting: _voiceStarting,
+      recording: _recordingVoice,
+      cancelArmed: _voiceCancelArmed,
+      lockArmed: _voiceLockArmed,
+      locked: _voiceLocked,
+    );
+    switch (action) {
+      case VoiceRelease.ignore:
+        return;
+      case VoiceRelease.deferCancel:
+        _voiceReleasePending = true;
+        _voiceCancelPending = true;
+        return;
+      case VoiceRelease.deferRelease:
+        _voiceReleasePending = true;
+        return;
+      case VoiceRelease.cancel:
+        await _cancelVoiceRecord();
+        return;
+      case VoiceRelease.lock:
+        if (!_voiceLocked) {
+          HapticFeedback.lightImpact();
+          setState(() {
+            _voiceLocked = true;
+            _voiceLockArmed = false;
+            _voiceCancelArmed = false;
+            _voiceDragDx = 0;
+            _voiceDragDy = 0;
+          });
+        }
+        return;
+      case VoiceRelease.finish:
+        await _finishVoiceRecord();
+        return;
     }
-    if (!_recordingVoice) return;
-    if (_voiceCancelArmed) {
-      await _cancelVoiceRecord();
-      return;
-    }
-    if (_voiceLockArmed || _voiceLocked) {
-      if (!_voiceLocked) {
-        HapticFeedback.lightImpact();
-        setState(() {
-          _voiceLocked = true;
-          _voiceLockArmed = false;
-          _voiceCancelArmed = false;
-          _voiceDragDx = 0;
-          _voiceDragDy = 0;
-        });
-      }
-      return;
-    }
-    await _finishVoiceRecord();
   }
 
   Future<void> _cancelVoiceRecord() async {
@@ -2611,15 +2679,14 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
       onPointerDown: busy || !_chat!.provider.isAvailable
           ? null
           : (_) => unawaited(_startVoiceHold()),
-      onPointerMove: !_recordingVoice
-          ? null
-          : (e) => _onVoiceDragUpdate(e.delta),
-      onPointerUp: !_recordingVoice
-          ? null
-          : (_) => unawaited(_onVoicePointerUp()),
-      onPointerCancel: !_recordingVoice
-          ? null
-          : (_) => unawaited(_onVoicePointerUp()),
+      // Release is always wired, never gated on [_recordingVoice]. Gating it
+      // here meant a quick tap — up before the recorder finished starting —
+      // had no handler to run, so recording latched on with no Stop button;
+      // [_onVoicePointerUp] does the gating (and defers a release that lands
+      // mid-startup).
+      onPointerMove: (e) => _onVoiceDragUpdate(e.delta),
+      onPointerUp: (_) => unawaited(_onVoicePointerUp()),
+      onPointerCancel: (_) => unawaited(_onVoicePointerUp()),
       child: AnimatedBuilder(
         animation: _voicePulse,
         builder: (context, _) {
