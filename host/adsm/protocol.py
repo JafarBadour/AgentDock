@@ -58,6 +58,55 @@ def assemble_chunk_payload(parts: list[str], encoding: str = "base64") -> dict[s
     return msg
 
 
+# Stable machine-readable reasons, carried in the JSON-RPC error `data.code`.
+#
+# The app classifies daemon failures by matching English prose today ("already
+# running a turn", "Session not found"), so any reworded message silently
+# changed behaviour on every device that had not been updated with it. The
+# message text is deliberately left untouched — these are additive, and the
+# app's substring fallback keeps working until it switches over.
+ERR_TURN_IN_PROGRESS = "turn_in_progress"
+ERR_TURN_STALLED = "turn_stalled"
+ERR_SESSION_NOT_FOUND = "session_not_found"
+ERR_DUPLICATE_PROMPT = "duplicate_prompt"
+ERR_UNKNOWN_CHAT = "unknown_chat"
+ERR_INVALID_PARAMS = "invalid_params"
+ERR_AGENT_UNREACHABLE = "agent_unreachable"
+ERR_INTERNAL = "internal"
+
+
+class CodedError(RuntimeError):
+    """A daemon error that names its own reason.
+
+    Raised where the reason is known at the throw site; everything else is
+    classified from the message by [error_code] so an old call site still
+    produces a usable code.
+    """
+
+    def __init__(self, message: str, *, code: str) -> None:
+        super().__init__(message)
+        self.code = code
+
+
+def error_code(exc: BaseException) -> str:
+    """The stable `data.code` for [exc]."""
+    declared = getattr(exc, "code", None)
+    if isinstance(declared, str) and declared:
+        return declared
+    text = str(exc).lower()
+    if "already running a turn" in text:
+        return ERR_TURN_IN_PROGRESS
+    if "session not ready" in text or "session not found" in text:
+        return ERR_SESSION_NOT_FOUND
+    if "unknown chatid" in text:
+        return ERR_UNKNOWN_CHAT
+    if "fifo not attached" in text or "agent fifo recycled" in text:
+        return ERR_AGENT_UNREACHABLE
+    if isinstance(exc, (ValueError, TypeError, KeyError)):
+        return ERR_INVALID_PARAMS
+    return ERR_INTERNAL
+
+
 def ok(req_id: Any, result: Any = None) -> dict[str, Any]:
     return {"id": req_id, "result": result if result is not None else {}}
 
