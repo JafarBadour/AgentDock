@@ -61,6 +61,7 @@ class ArchonVoice {
     VoicePlayer? player,
     Future<String> Function()? tempDir,
     Future<String?> Function()? inputDeviceId,
+    this.maxRecording = const Duration(seconds: 90),
   }) : _deepgram = deepgram,
        _recorder = recorder ?? _RecordPackageRecorder(),
        _player = player ?? _AudioPlayersPlayer(),
@@ -85,6 +86,22 @@ class ArchonVoice {
   /// Below this a take is silence. A muted or switched-off mic delivers exact
   /// zeros; a live one in a quiet room still peaks in the hundreds.
   static const silencePeak = 32;
+
+  /// How long one take may run before it is stopped and sent.
+  ///
+  /// Hands-free had no cap at all: a conversation turn the user walked away
+  /// from held the microphone open for as long as the app stayed in the
+  /// foreground, filling the temp directory and then sending the lot to
+  /// Deepgram as one transcription. A minute and a half is longer than
+  /// anything anyone says to a manager in one breath.
+  final Duration maxRecording;
+
+  /// Fires when a take hit [maxRecording]. The bar listens, because stopping
+  /// is only half of it — what was said still has to be transcribed and sent,
+  /// and only the caller knows where it goes.
+  Stream<void> get recordingCapped => _capped.stream;
+  final _capped = StreamController<void>.broadcast();
+  Timer? _capTimer;
 
   ArchonVoiceState _state = ArchonVoiceState.idle;
   ArchonVoiceState get state => _state;
@@ -118,6 +135,11 @@ class ArchonVoice {
     );
     await _recorder.start(path, deviceId: await _pickDevice());
     _to(ArchonVoiceState.recording);
+    _capTimer?.cancel();
+    _capTimer = Timer(maxRecording, () {
+      if (_state != ArchonVoiceState.recording) return;
+      if (!_capped.isClosed) _capped.add(null);
+    });
   }
 
   /// The saved microphone, if it is still plugged in. One that has gone away
@@ -148,6 +170,7 @@ class ArchonVoice {
   /// it. That throws instead, and nothing is sent to Deepgram.
   Future<String> stopAndTranscribe() async {
     if (_state != ArchonVoiceState.recording) return '';
+    _capTimer?.cancel();
     _to(ArchonVoiceState.transcribing);
     try {
       final audio = await _recorder.stop();
@@ -169,6 +192,7 @@ class ArchonVoice {
   /// which is the point: a cancelled message never leaves the device.
   Future<void> cancelRecording() async {
     if (_state != ArchonVoiceState.recording) return;
+    _capTimer?.cancel();
     try {
       await _recorder.cancel();
     } finally {
@@ -267,6 +291,8 @@ class ArchonVoice {
   }
 
   Future<void> dispose() async {
+    _capTimer?.cancel();
+    await _capped.close();
     await _states.close();
     await _recorder.dispose();
     await _player.dispose();

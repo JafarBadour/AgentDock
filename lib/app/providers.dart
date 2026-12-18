@@ -14,6 +14,7 @@ import '../services/background_keep_alive.dart';
 import '../services/archon_host_records.dart';
 import '../services/archon_service.dart';
 import '../services/archon_skill_deploy.dart';
+import '../services/archon_state_move.dart';
 import '../services/archon_relay_service.dart';
 import '../services/archon_voice.dart';
 import '../services/deepgram_service.dart';
@@ -36,12 +37,15 @@ import '../services/transcript_budget.dart';
 final secureStoreProvider = Provider<SecureStore>((ref) => SecureStore());
 
 /// Where Archon runs, and moving it (see [ArchonService]).
-final archonServiceProvider = Provider<ArchonService>(
-  (ref) => ArchonService(
+final archonServiceProvider = Provider<ArchonService>((ref) {
+  final ssh = ref.watch(sshServiceProvider);
+  return ArchonService(
     ref.watch(appDatabaseProvider),
-    skillDeploy: ArchonSkillDeploy(exec: ref.watch(sshServiceProvider).exec),
-  ),
-);
+    skillDeploy: ArchonSkillDeploy(exec: ssh.exec),
+    // Archon's timers, memory and action log travel with it.
+    moveState: (from, to) => moveArchonState(ssh.exec, from, to),
+  );
+});
 
 /// Deepgram, for Archon's voice. Speech only — the reply comes from Archon's
 /// agent session, not from here.
