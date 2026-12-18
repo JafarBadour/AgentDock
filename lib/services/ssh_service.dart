@@ -581,17 +581,11 @@ class SshService {
   /// Stop the ADSM daemon on [host] (local shell or SSH). Clears ready cache.
   Future<void> stopAdsm(Host host) async {
     clearAdsmReady(host.id);
-    await exec(host, r'''
-set +e
-export PATH="$HOME/.local/bin:$PATH"
-if command -v agentdock-adsm >/dev/null 2>&1; then
-  agentdock-adsm stop 2>/dev/null || true
-fi
-pkill -f '[Pp]ython[0-9.]* -m adsm serve' 2>/dev/null || true
-rm -f "$HOME/.agentdock/adsm.sock" 2>/dev/null || true
-rm -f "$HOME/.agentdock/adsm.pid" 2>/dev/null || true
-exit 0
-''', timeout: const Duration(seconds: 20));
+    await exec(
+      host,
+      await _scripts.script('adsm_stop.sh'),
+      timeout: const Duration(seconds: 20),
+    );
   }
 
   /// CPU / memory / free disk on [host]. Hard-capped at [timeout] (default 1s).
@@ -2157,33 +2151,16 @@ exit 0
     return path;
   }
 
-  /// Windows ADSM listens on a token-protected loopback port, not the Unix
-  /// socket the Linux probe looks for, and Git Bash has no `pkill` for the
-  /// Linux restart. `agentdock-adsm` itself knows the port, so ask it.
-  static const _adsmStatusWindows = r'''
-export PATH="$HOME/.local/bin:$PATH"
-agentdock-adsm status 2>/dev/null
-''';
-
-  static const _adsmRestartScriptWindows = r'''
-set -e
-chmod +x "$HOME/.local/bin/agentdock-adsm"
-export PATH="$HOME/.local/bin:$PATH"
-agentdock-adsm stop >/dev/null 2>&1 || true
-if ! agentdock-adsm ensure-running; then
-  echo "ADSM_START_FAILED" >&2
-  tail -n 25 "$HOME/.agentdock/adsm.log" >&2 2>/dev/null || true
-  exit 1
-fi
-''';
-
   Future<({String? version, String? build})> _windowsRemoteAdsmStatus(
     Host host,
   ) async {
     try {
+      // Windows ADSM listens on a token-protected loopback port, not the Unix
+      // socket the Linux probe looks for. `agentdock-adsm` itself knows the
+      // port, so ask it.
       final out = await exec(
         host,
-        _adsmStatusWindows,
+        await _scripts.script('adsm_status_windows.sh'),
         timeout: const Duration(seconds: 20),
       );
       return (
@@ -2234,7 +2211,9 @@ fi
       client,
       hostId: host.id,
       onProgress: onProgress,
-      restartScript: _adsmRestartScriptWindows,
+      // Git Bash has no `pkill`, so the Windows restart stops the daemon
+      // through its own CLI instead.
+      restartScript: await _scripts.script('adsm_restart_windows.sh'),
     );
     final after = await _windowsRemoteAdsmStatus(host);
     if (push != _BundledAdsmPush.ok || !adsmBuildMatches(after.build)) {
@@ -2363,47 +2342,10 @@ fi
 
     Future<_AdsmProbe> quickPing() async {
       try {
-        final out = await runCmd(r'''
-set +e
-python3 - <<'PY' 2>/dev/null
-import json, os, socket, sys
-p = os.path.expanduser("~/.agentdock/adsm.sock")
-if not os.path.exists(p):
-    print("ADSM_PROBE=missing_sock")
-    sys.exit(0)
-s = socket.socket(socket.AF_UNIX)
-s.settimeout(3)
-try:
-    s.connect(p)
-    s.sendall(b'{"id":1,"method":"ping","params":{}}\n')
-    data = s.recv(8192).decode("utf-8", "replace")
-    print(data.strip())
-    ver = ""
-    build = ""
-    try:
-        msg = json.loads(data.strip().splitlines()[0])
-        result = msg.get("result") or {}
-        ver = str(result.get("version") or "")
-        build = str(result.get("build") or "")
-    except Exception:
-        pass
-    if ver:
-        print(f"ADSM_VERSION={ver}")
-    if build:
-        print(f"ADSM_BUILD={build}")
-    if '"ok"' in data or "version" in data:
-        print("ADSM_PROBE=ok")
-        sys.exit(0)
-except Exception as e:
-    print(f"ADSM_SOCK_ERR={e}")
-finally:
-    try:
-        s.close()
-    except Exception:
-        pass
-sys.exit(0)
-PY
-''', timeout: const Duration(seconds: 15));
+        final out = await runCmd(
+          await _scripts.script('adsm_quick_ping.sh'),
+          timeout: const Duration(seconds: 15),
+        );
         lastProbe = out.trim();
         return (
           ok: out.contains('ADSM_PROBE=ok'),
@@ -2426,101 +2368,10 @@ PY
 
     Future<_AdsmProbe> probe() async {
       try {
-        final out = await runCmd(r'''
-set +e
-export PATH="$HOME/.local/bin:$PATH"
-BIN="$(command -v agentdock-adsm 2>/dev/null)"
-[ -n "$BIN" ] || BIN="$HOME/.local/bin/agentdock-adsm"
-
-# Direct socket ping — works even when the wrapper is not on PATH.
-python3 - <<'PY' 2>/dev/null
-import json, os, socket, sys
-p = os.path.expanduser("~/.agentdock/adsm.sock")
-if not os.path.exists(p):
-    sys.exit(2)
-s = socket.socket(socket.AF_UNIX)
-s.settimeout(3)
-try:
-    s.connect(p)
-    s.sendall(b'{"id":1,"method":"ping","params":{}}\n')
-    data = s.recv(8192).decode("utf-8", "replace")
-    print(data.strip())
-    ver = ""
-    build = ""
-    try:
-        msg = json.loads(data.strip().splitlines()[0])
-        result = msg.get("result") or {}
-        ver = str(result.get("version") or "")
-        build = str(result.get("build") or "")
-    except Exception:
-        pass
-    if ver:
-        print(f"ADSM_VERSION={ver}")
-    if build:
-        print(f"ADSM_BUILD={build}")
-    if '"ok"' in data or "version" in data:
-        print("ADSM_PROBE=ok")
-        sys.exit(0)
-except Exception as e:
-    print(f"ADSM_SOCK_ERR={e}")
-    sys.exit(1)
-finally:
-    try:
-        s.close()
-    except Exception:
-        pass
-sys.exit(1)
-PY
-SOCK_EC=$?
-if [ "$SOCK_EC" -eq 0 ]; then
-  exit 0
-fi
-
-if [ ! -x "$BIN" ]; then
-  echo "ADSM_PROBE=missing_bin"
-  exit 0
-fi
-echo "ADSM_BIN=$BIN"
-OUT="$("$BIN" ensure-running 2>&1)"
-EC=$?
-printf '%s\n' "$OUT"
-# Re-ping after ensure-running for version.
-python3 - <<'PY' 2>/dev/null
-import json, os, socket, sys
-p = os.path.expanduser("~/.agentdock/adsm.sock")
-if not os.path.exists(p):
-    sys.exit(0)
-s = socket.socket(socket.AF_UNIX)
-s.settimeout(3)
-try:
-    s.connect(p)
-    s.sendall(b'{"id":1,"method":"ping","params":{}}\n')
-    data = s.recv(8192).decode("utf-8", "replace")
-    print(data.strip())
-    msg = json.loads(data.strip().splitlines()[0])
-    result = msg.get("result") or {}
-    ver = str(result.get("version") or "")
-    build = str(result.get("build") or "")
-    if ver:
-        print(f"ADSM_VERSION={ver}")
-    if build:
-        print(f"ADSM_BUILD={build}")
-except Exception:
-    pass
-finally:
-    try:
-        s.close()
-    except Exception:
-        pass
-PY
-if [ "$EC" -eq 0 ]; then
-  echo "ADSM_PROBE=ok"
-else
-  echo "ADSM_PROBE=ensure_failed ec=$EC"
-fi
-"$BIN" status 2>/dev/null | head -1 || true
-exit 0
-''', timeout: const Duration(seconds: 20));
+        final out = await runCmd(
+          await _scripts.script('adsm_probe.sh'),
+          timeout: const Duration(seconds: 20),
+        );
         lastProbe = out.trim();
         SafeLog.d('ADSM probe: $lastProbe');
         var version = _probeField(out, 'ADSM_VERSION');
@@ -2607,13 +2458,10 @@ exit 0
       if (!installed) {
         onProgress?.call('Starting ADSM…');
         try {
-          await runCmd(r'''
-set +e
-export PATH="$HOME/.local/bin:$PATH"
-command -v agentdock-adsm >/dev/null || exit 1
-agentdock-adsm ensure-running
-exit 0
-''', timeout: const Duration(seconds: 45));
+          await runCmd(
+            await _scripts.script('adsm_ensure_running.sh'),
+            timeout: const Duration(seconds: 45),
+          );
         } catch (e) {
           SafeLog.d('ADSM ensure-running after failed install failed', e);
         }
@@ -2803,32 +2651,14 @@ exit 0
     return payloads;
   }
 
-  static const _adsmWrapper = r'''
-#!/usr/bin/env bash
-export PYTHONPATH="$HOME/.local/share/agentdock/host${PYTHONPATH:+:$PYTHONPATH}"
-export PATH="$HOME/.local/bin:$PATH"
-# Prefer the newest Python 3 on PATH (uv/pyenv installs live in ~/.local/bin);
-# the system python3 on older distros can be 3.8.
-for py in python3.14 python3.13 python3.12 python3.11 python3.10 python3.9 python3; do
-  if command -v "$py" >/dev/null 2>&1 && "$py" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)' 2>/dev/null; then
-    exec "$py" -m adsm "$@"
-  fi
-done
-exec python3 -m adsm "$@"
-''';
-
-  /// `archon` on PATH, so the skill's instructions are runnable.
-  static const _archonWrapper = r'''
-#!/usr/bin/env bash
-export PYTHONPATH="$HOME/.local/share/agentdock/host${PYTHONPATH:+:$PYTHONPATH}"
-export PATH="$HOME/.local/bin:$PATH"
-for py in python3.14 python3.13 python3.12 python3.11 python3.10 python3.9 python3; do
-  if command -v "$py" >/dev/null 2>&1 && "$py" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)' 2>/dev/null; then
-    exec "$py" -m archon "$@"
-  fi
-done
-exec python3 -m archon "$@"
-''';
+  /// The `agentdock-adsm` and `archon` wrappers written onto a host's PATH.
+  ///
+  /// Two names, not one script: `archon` exists so the Archon skill's own
+  /// instructions (`archon agents`) are runnable on the host.
+  Future<({String adsm, String archon})> _hostWrappers() async => (
+    adsm: await _scripts.script('agentdock_adsm_wrapper.sh'),
+    archon: await _scripts.script('archon_wrapper.sh'),
+  );
 
   /// Records the digest of what we just wrote where the daemon reads it.
   ///
@@ -2841,23 +2671,6 @@ exec python3 -m archon "$@"
       'mkdir -p "\$HOME/.agentdock"\n'
       'printf %s ${shellQuote(digest)} > "\$HOME/.agentdock/adsm.build"\n';
 
-  static const _adsmRestartScript = r'''
-set -e
-chmod +x "$HOME/.local/bin/agentdock-adsm"
-export PATH="$HOME/.local/bin:$PATH"
-pkill -f '[Pp]ython[0-9.]* -m adsm serve' 2>/dev/null || true
-for i in 1 2 3 4 5 6 7 8 9 10; do
-  pgrep -f '[Pp]ython[0-9.]* -m adsm serve' >/dev/null 2>&1 || break
-  sleep 0.5
-done
-pkill -KILL -f '[Pp]ython[0-9.]* -m adsm serve' 2>/dev/null || true
-rm -f "$HOME/.agentdock/adsm.sock" 2>/dev/null || true
-if ! agentdock-adsm ensure-running; then
-  echo "ADSM_START_FAILED" >&2
-  tail -n 25 "$HOME/.agentdock/adsm.log" >&2 2>/dev/null || true
-  exit 1
-fi
-''';
 
   /// `~/.agentdock/adsm.build` on This Mac/PC, written with dart:io rather
   /// than a shell line: Windows This PC has no shell in the install path at
@@ -2913,19 +2726,20 @@ fi
         await file.parent.create(recursive: true);
         await file.writeAsBytes(entry.value);
       }
+      final wrappers = await _hostWrappers();
       // The restart script below marks agentdock-adsm executable.
       await File(
         '${binDir.path}${Platform.pathSeparator}agentdock-adsm',
-      ).writeAsString(_adsmWrapper);
+      ).writeAsString(wrappers.adsm);
       final archonBin = File('${binDir.path}${Platform.pathSeparator}archon');
-      await archonBin.writeAsString(_archonWrapper);
+      await archonBin.writeAsString(wrappers.archon);
       await _execLocal(
         'chmod +x ${shellQuote(archonBin.path)}',
         timeout: const Duration(seconds: 15),
       );
       await _writeLocalAdsmBuild();
       await _execLocal(
-        _adsmRestartScript,
+        await _scripts.script('adsm_restart.sh'),
         timeout: const Duration(seconds: 45),
       );
       onProgress?.call('ADSM v$kRequiredAdsmVersion installed');
@@ -2943,7 +2757,7 @@ fi
     SSHClient client, {
     required String hostId,
     void Function(String status)? onProgress,
-    String restartScript = _adsmRestartScript,
+    String? restartScript,
   }) async {
     onProgress?.call('Uploading ADSM v$kRequiredAdsmVersion from this app…');
     late final Map<String, Uint8List> payloads;
@@ -3032,8 +2846,11 @@ fi
     SSHClient client, {
     required String hostId,
     required Map<String, Uint8List> payloads,
-    String restartScript = _adsmRestartScript,
+    String? restartScript,
   }) async {
+    final wrappers = await _hostWrappers();
+    final restart =
+        restartScript ?? await _scripts.script('adsm_restart.sh');
     final buf = StringBuffer()
       ..writeln('set -euo pipefail')
       ..writeln('SHARE="\$HOME/.local/share/agentdock/host"')
@@ -3047,14 +2864,14 @@ fi
     }
     buf
       ..writeln('cat > "\$BIN/agentdock-adsm" <<\'ADSM_WRAP\'')
-      ..writeln(_adsmWrapper.trimRight())
+      ..writeln(wrappers.adsm.trimRight())
       ..writeln('ADSM_WRAP')
       ..writeln('cat > "\$BIN/archon" <<\'ARCHON_WRAP\'')
-      ..writeln(_archonWrapper.trimRight())
+      ..writeln(wrappers.archon.trimRight())
       ..writeln('ARCHON_WRAP')
       ..writeln('chmod +x "\$BIN/archon"')
       ..write(_recordBuildScript())
-      ..writeln(restartScript);
+      ..writeln(restart);
     await _runScriptViaStdin(
       client,
       hostId: hostId,
@@ -3067,8 +2884,11 @@ fi
     SSHClient client, {
     required String hostId,
     required Map<String, Uint8List> payloads,
-    String restartScript = _adsmRestartScript,
+    String? restartScript,
   }) async {
+    final wrappers = await _hostWrappers();
+    final restart =
+        restartScript ?? await _scripts.script('adsm_restart.sh');
     final homeOut = await _run(
       client,
       r'printf %s "$HOME"',
@@ -3110,8 +2930,8 @@ fi
       }
 
       for (final wrapper in {
-        '$binDir/agentdock-adsm': _adsmWrapper,
-        '$binDir/archon': _archonWrapper,
+        '$binDir/agentdock-adsm': wrappers.adsm,
+        '$binDir/archon': wrappers.archon,
       }.entries) {
         final wrapperFile = await sftp.open(
           wrapper.key,
@@ -3142,7 +2962,7 @@ fi
 
     await _run(
       client,
-      '${_recordBuildScript()}$restartScript',
+      '${_recordBuildScript()}$restart',
       hostId: hostId,
       timeout: const Duration(seconds: 45),
     );

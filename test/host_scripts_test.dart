@@ -52,6 +52,42 @@ void main() {
       },
       sha: 'e100d5c33e5756d6370369b64f67471373fd3e30f68f1ed7dec867a9b29144d6',
     ),
+    'adsm_stop.sh': (
+      params: const {},
+      sha: '84eb4f318bf0e876ade41de6f0ffe5063a9fbbbb7250b54cf41f503a98e886f9',
+    ),
+    'adsm_quick_ping.sh': (
+      params: const {},
+      sha: '8ad2a7d597c831a9533155845873a9487178c8e13cc39c932f4888445cad716a',
+    ),
+    'adsm_probe.sh': (
+      params: const {},
+      sha: '453c6c072bf8e6c9f27f9a0544d57e15233db4770c4d13d99fed360d958695e7',
+    ),
+    'adsm_ensure_running.sh': (
+      params: const {},
+      sha: '367f8f6c19b4759b97f477b629dad94bfbae126f2ab090db6bf37d1b69e8953b',
+    ),
+    'adsm_restart.sh': (
+      params: const {},
+      sha: '8cde308324562d246e630a95e6d0f136ceaa49be1a1767b20be8cdd909c9b46c',
+    ),
+    'adsm_restart_windows.sh': (
+      params: const {},
+      sha: 'd774b56241e0e985e0b58637762a2a3aa00299be7e670c6c6faf052bac3332eb',
+    ),
+    'adsm_status_windows.sh': (
+      params: const {},
+      sha: '5b18bcf0eda18bdc4cc07e44f222ca6a94a3d16c45bb0ab9f29b542f0ad03cfb',
+    ),
+    'agentdock_adsm_wrapper.sh': (
+      params: const {},
+      sha: 'b864cb993533d1670f00fdf49a6e11d1502e42a5475f6b66580ecf8438a51351',
+    ),
+    'archon_wrapper.sh': (
+      params: const {},
+      sha: '4daa91659fa964c8a5470805543f0cd0cb9096338d347ed2c1597ad515297b78',
+    ),
   };
 
   group('moved host scripts are byte-identical', () {
@@ -93,6 +129,42 @@ void main() {
       isEmpty,
       reason: 'the golden map names a script that is not in assets/',
     );
+  });
+
+  group('the fixes inside these scripts survived the move', () {
+    test('the daemon restart still matches a capitalised Python', () async {
+      // `[Pp]` so a host whose interpreter reports as `Python3` (macOS
+      // framework builds, some conda shims) is matched too — the
+      // lowercase-only pattern left the old daemon running and the new code
+      // never took effect.
+      for (final name in ['adsm_restart.sh', 'adsm_stop.sh']) {
+        expect(
+          await installer.script(name),
+          contains(r"[Pp]ython[0-9.]* -m adsm serve"),
+          reason: '$name lost the capitalised-Python pkill pattern',
+        );
+      }
+    });
+
+    test('the restart leaves the build file for the gate to read', () async {
+      // `~/.agentdock/adsm.build` is what the next connect compares against
+      // kAdsmPayloadDigest. The restart must not delete it, and the upload
+      // writes it just before (see _recordBuildScript, still in Dart because
+      // adsm_build_digest_test reads that call site).
+      final restart = await installer.script('adsm_restart.sh');
+      expect(restart, isNot(contains('adsm.build')));
+      expect(restart, contains(r'rm -f "$HOME/.agentdock/adsm.sock"'));
+    });
+
+    test('the wrappers still prefer the newest Python 3', () async {
+      // A host whose bare `python3` is 3.8 cannot run the daemon; the wrapper
+      // walks 3.14 down and only falls back to `python3`.
+      for (final name in ['agentdock_adsm_wrapper.sh', 'archon_wrapper.sh']) {
+        final text = await installer.script(name);
+        expect(text, startsWith('#!/usr/bin/env bash\n'));
+        expect(text, contains('python3.14 python3.13'));
+      }
+    });
   });
 
   group('parameter substitution', () {
