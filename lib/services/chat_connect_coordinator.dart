@@ -363,6 +363,10 @@ class ChatConnectCoordinator extends StateNotifier<Map<String, ConnectProgress>>
   /// decision on the host (missing binary, refused auth) is not.
   bool _isRetryable(Object e) {
     if (e is MissingToolException) return false;
+    // A jump host that refuses to reach the target answers the same way every
+    // time, and each attempt is a full bastion login — the storm this loop
+    // used to cause when "connect failed" read as a transient blip.
+    if (classifySshFailure(e).isFatal) return false;
     if (e is TimeoutException || e is SocketException) return true;
     final lower = e.toString().toLowerCase();
     if (lower.contains('sign-in required') ||
