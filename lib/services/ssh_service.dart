@@ -930,6 +930,20 @@ class SshService {
     }
   }
 
+  /// Parse the identity off the UI isolate.
+  ///
+  /// Static on purpose. `Isolate.run` sends its closure to another isolate,
+  /// and Dart captures one context per scope: a closure created inside
+  /// [_createClient] shares that context with the `onVerifyHostKey` callback,
+  /// which references [hostKeys] — so the parse closure silently carried
+  /// `this`, an `SshService` with sockets and timers, and `Isolate.run` threw
+  /// "unsendable object" before `fromPem` ran. Every remote connect then died
+  /// in 3 ms as "Could not parse SSH private key" with a key that parsed fine
+  /// everywhere else. A static method has no `this` to capture.
+  static Future<List<SSHKeyPair>> _parseIdentities(
+    String pem,
+    String? passphrase,
+  ) => Isolate.run(() => SSHKeyPair.fromPem(pem, passphrase));
   Future<SSHClient> _createClient(
     Host host, {
     Set<String>? visited,
@@ -976,16 +990,17 @@ class SshService {
           // PEM/ASN.1 and encrypted-key decoding are synchronous CPU work.
           // Keep them off Flutter's event loop; the parsed immutable keypairs
           // are sendable and then cached for all later host connections.
-          pairs = await Isolate.run(
-            () => SSHKeyPair.fromPem(identityPem, normalizedPassphrase),
-          );
+          pairs = await _parseIdentities(identityPem, normalizedPassphrase);
           _cachedIdentityPem = identityPem;
           _cachedIdentityPassphrase = normalizedPassphrase;
           _cachedIdentities = pairs;
         }
       } catch (e) {
+        // Keep the cause: for a whole evening this read "wrong passphrase?"
+        // while the key was fine and Isolate.run was refusing an unsendable
+        // closure (see [_parseIdentities]).
         throw StateError(
-          'Could not parse SSH private key (wrong passphrase?).',
+          'Could not parse SSH private key (wrong passphrase?): $e',
         );
       }
     }
