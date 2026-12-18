@@ -944,7 +944,10 @@ class ChatBubble extends StatelessWidget {
 
     final desktop = useDesktopShell(context);
     final onText = isUser ? AppColors.onBubbleUser : AppColors.chatAgentText;
-    final metaColor = AppColors.chatMeta;
+    // The user pill is lighter than the canvas, so the shared meta grey fell
+    // to 4.17:1 inside it.
+    final metaColor =
+        isUser ? AppColors.chatMetaOnBubble : AppColors.chatMeta;
     final bodyStyle = theme.textTheme.bodyMedium?.copyWith(
       color: onText,
       height: 1.45,

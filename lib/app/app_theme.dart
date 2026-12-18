@@ -31,6 +31,14 @@ abstract final class AppColors {
   static const onBubbleUser = Color(0xFFF0F0F2);
   static const chatAgentText = Color(0xFFE8E8EA);
   static const chatMeta = Color(0xFF8B8B93);
+
+  /// Timestamp / copy-button grey *inside* the user pill.
+  ///
+  /// [chatMeta] on [bubbleUser] is 4.17:1 — under AA for the 11 px text it is
+  /// used for — because the pill is lighter than the canvas the colour was
+  /// picked against. This clears 4.5:1 on [bubbleUser] (≈5.0:1); agent rows
+  /// sit on [surface] and keep [chatMeta].
+  static const chatMetaOnBubble = Color(0xFF9A9AA3);
   static const chatInlineCodeBg = Color(0xFF2A2A30);
 }
 
