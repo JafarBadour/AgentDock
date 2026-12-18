@@ -9,6 +9,7 @@ import '../../app/providers.dart';
 import '../../data/secure/safe_log.dart';
 import '../connect/claude_login_sheet.dart';
 import '../connect/codex_login_sheet.dart';
+import 'embedded_panel_header.dart';
 
 /// Which secret the detail editor is for.
 enum ApiKeyKind {
@@ -137,25 +138,10 @@ class _ApiKeysScreenState extends ConsumerState<ApiKeysScreen> {
       return Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          Padding(
-            padding: const EdgeInsets.fromLTRB(4, 0, 4, 0),
-            child: Row(
-              children: [
-                IconButton(
-                  tooltip: 'Back',
-                  icon: const Icon(Icons.arrow_back),
-                  onPressed: () => closeSettingsSubpage(context, ref),
-                ),
-                Expanded(
-                  child: Text(
-                    'API keys',
-                    style: Theme.of(context).textTheme.titleMedium,
-                  ),
-                ),
-              ],
-            ),
+          EmbeddedPanelHeader(
+            title: 'API keys',
+            onBack: () => closeSettingsSubpage(context, ref),
           ),
-          const Divider(height: 1),
           Expanded(child: body),
         ],
       );
@@ -237,13 +223,19 @@ class _ApiKeyEditScreenState extends ConsumerState<ApiKeyEditScreen> {
   }
 
   Future<void> _save() async {
+    final raw = _controller.text.trim();
+    if (raw.isEmpty) {
+      // The store treats an empty value as a delete, so "Save key" on the
+      // blank field used to wipe the stored key and report it as saved.
+      setState(() => _status = 'Paste a key first — use Remove to clear it.');
+      return;
+    }
     setState(() {
       _saving = true;
       _status = null;
     });
     try {
       final store = ref.read(secureStoreProvider);
-      final raw = _controller.text;
       switch (widget.kind) {
         case ApiKeyKind.cursor:
           await store.saveCursorApiKey(raw);
@@ -361,25 +353,7 @@ class _ApiKeyEditScreenState extends ConsumerState<ApiKeyEditScreen> {
       return Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          Padding(
-            padding: const EdgeInsets.fromLTRB(4, 0, 4, 0),
-            child: Row(
-              children: [
-                IconButton(
-                  tooltip: 'Back',
-                  icon: const Icon(Icons.arrow_back),
-                  onPressed: _back,
-                ),
-                Expanded(
-                  child: Text(
-                    kind.title,
-                    style: Theme.of(context).textTheme.titleMedium,
-                  ),
-                ),
-              ],
-            ),
-          ),
-          const Divider(height: 1),
+          EmbeddedPanelHeader(title: kind.title, onBack: _back),
           Expanded(child: body),
         ],
       );
