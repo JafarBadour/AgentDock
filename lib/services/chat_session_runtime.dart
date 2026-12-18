@@ -1571,9 +1571,7 @@ class ChatSessionRuntime extends ChangeNotifier {
       }
     }
 
-    final durable = _session.transport == AcpTransport.durable;
-    if (durable &&
-        (promptInFlight || _session.isPromptActive || sendingToHost)) {
+    if (promptInFlight || _session.isPromptActive || sendingToHost) {
       // Hand the turn to the host: complete the local await so the UI unlocks,
       // then tear down only the SSH ADSM client channel. Daemon + tmux keep working.
       remoteTurnActive = true;
@@ -1582,8 +1580,8 @@ class ChatSessionRuntime extends ChangeNotifier {
       sendingToHost = false;
       closed = true;
       unawaited(_session.close());
-    } else if (durable && !closed) {
-      // Idle durable session — drop the bridge; reconnect on resume.
+    } else if (!closed) {
+      // Idle session — drop the bridge; reconnect on resume.
       closed = true;
       unawaited(_session.close());
     }
@@ -2325,7 +2323,9 @@ class ChatSessionRuntime extends ChangeNotifier {
         _rememberDelivered(userMessageId);
       }
 
-      // Legacy ADSM (<0.4.3): prompt() blocked until the full turn finished.
+      // The turn is already over: either it finished while the send was still
+      // in flight (short answers do), or nothing started. Either way whatever
+      // streamed belongs on disk now, because no turn_complete is coming.
       if (!_session.isPromptActive) {
         if (assistantBuffer.trim().isEmpty && thoughtBuffer.trim().isNotEmpty) {
           assistantBuffer = thoughtBuffer;
@@ -2401,7 +2401,7 @@ class ChatSessionRuntime extends ChangeNotifier {
           _armHostBusyWatchdog();
           notifyListeners();
         } else if (!_session.isPromptActive && !remoteTurnActive) {
-          // Legacy turn finished inline, or nothing started.
+          // Turn finished inside the send, or nothing started.
           promptInFlight = false;
           _settleBusyWatchdog();
           notifyListeners();
@@ -2504,25 +2504,20 @@ class ChatSessionRuntime extends ChangeNotifier {
         ? const Duration(days: 1)
         : DateTime.now().difference(_lastHostActivityAt!);
 
-    final durable = _session.transport == AcpTransport.durable;
-    // Mid-turn assistant text ("let me check…") is normal before more tools.
-    // Only treat leftover in_progress rows as stale quickly on non-durable
-    // bridges; on ADSM, ask the host before clearing busy chrome.
+    // Mid-turn assistant text ("let me check…") is normal before more tools,
+    // so a leftover in_progress row is given minutes, not seconds: ADSM is
+    // asked about the host before any busy chrome is cleared.
     final answered = _turnHasAssistantReply;
-    final toolStaleAfter = durable
-        ? (answered ? const Duration(minutes: 2) : const Duration(minutes: 3))
-        : (answered
-              ? const Duration(seconds: 25)
-              : const Duration(seconds: 45));
-    final promptStaleAfter = durable
-        ? (answered ? const Duration(minutes: 3) : const Duration(minutes: 4))
-        : (answered
-              ? const Duration(seconds: 40)
-              : const Duration(seconds: 90));
+    final toolStaleAfter = answered
+        ? const Duration(minutes: 2)
+        : const Duration(minutes: 3);
+    final promptStaleAfter = answered
+        ? const Duration(minutes: 3)
+        : const Duration(minutes: 4);
 
-    // Durable: host status is authoritative when we can reach ADSM. A failed
-    // poll must not keep recycling a stale "running" forever (VPN off, etc.).
-    if (durable && _session is AdsmSession) {
+    // Host status is authoritative when we can reach ADSM. A failed poll must
+    // not keep recycling a stale "running" forever (VPN off, etc.).
+    if (_session is AdsmSession) {
       final adsm = _session as AdsmSession;
       if (!adsm.bridgeClient.isOpen) {
         if (silentFor >= const Duration(seconds: 35)) {
