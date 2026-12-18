@@ -318,7 +318,10 @@ class _CodexHostLoginPanelState extends ConsumerState<CodexHostLoginPanel> {
       _hosts = hosts;
       _selected ??= hosts.isNotEmpty ? hosts.first : null;
     });
-    if (_selected != null) unawaited(_refreshStatus());
+    // No SSH on open. Settings → API keys used to dial hosts.first the moment
+    // the page appeared, which on a sleeping laptop stalled the panel and ran
+    // a connect nobody asked for. Status stays unknown until the user picks a
+    // host or presses Refresh.
   }
 
   Future<void> _refreshStatus() async {
@@ -399,8 +402,11 @@ class _CodexHostLoginPanelState extends ConsumerState<CodexHostLoginPanel> {
                 ? 'Checking login status…'
                 : _loggedIn == true
                     ? 'Signed in on ${_selected!.displayLabel}'
-                    : 'Sign in on the remote host with your ChatGPT account '
-                        '(Plus/Pro/Team). No API key needed.',
+                    : _loggedIn == false
+                        ? 'Not signed in on ${_selected!.displayLabel}'
+                        : 'Sign in on the remote host with your ChatGPT '
+                            'account (Plus/Pro/Team). No API key needed. '
+                            'Press Refresh to check a host.',
           ),
         ),
         DropdownButtonFormField<Host>(
