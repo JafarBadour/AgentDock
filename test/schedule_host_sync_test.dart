@@ -20,7 +20,7 @@ import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
 /// Never pushes the agent record over SSH.
 class _QuietDock extends AgentDockService {
-  _QuietDock(SshService ssh, AppDatabase db) : super(ssh, db);
+  _QuietDock(super.ssh, super.db);
 
   @override
   Future<void> pushChatById(String chatId) async {}
@@ -29,12 +29,12 @@ class _QuietDock extends AgentDockService {
 /// Stands in for the host: either refuses the job or accepts it.
 class _ScriptedSync extends ScheduleSyncService {
   _ScriptedSync({
-    required AppDatabase db,
-    required SshService ssh,
-    required SecureStore secureStore,
-    required AgentDockService dock,
+    required super.db,
+    required super.ssh,
+    required super.secureStore,
+    required super.dock,
     this.failure,
-  }) : super(db: db, ssh: ssh, secureStore: secureStore, dock: dock);
+  });
 
   final Object? failure;
   final List<Map<String, dynamic>> pushed = [];
@@ -47,10 +47,20 @@ class _ScriptedSync extends ScheduleSyncService {
   }
 }
 
+/// A viewport tall enough to lay out the whole form, so taps land and the
+/// error text is really in the tree rather than scrolled out of it.
+void _useTallViewport(WidgetTester tester) {
+  tester.view.physicalSize = const Size(1200, 4000);
+  tester.view.devicePixelRatio = 1.0;
+  addTearDown(tester.view.reset);
+}
+
 void main() {
   setUpAll(() {
     sqfliteFfiInit();
-    databaseFactory = databaseFactoryFfi;
+    // No isolate: a widget test's fake clock never lets the isolate-backed
+    // factory's futures complete, so every pumpAndSettle times out.
+    databaseFactory = databaseFactoryFfiNoIsolate;
   });
 
   late AppDatabase db;
@@ -170,6 +180,7 @@ void main() {
       dock: dock,
       failure: Exception('daemon is down'),
     );
+    _useTallViewport(tester);
     await tester.pumpWidget(
       ProviderScope(
         overrides: [

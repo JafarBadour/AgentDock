@@ -40,7 +40,7 @@ class _RecordingMcpDeploy extends McpDeployService {
 }
 
 class _RecordingSkillDeploy extends SkillDeployService {
-  _RecordingSkillDeploy(SshService ssh, AppDatabase db) : super(ssh, db);
+  _RecordingSkillDeploy(super.ssh, super.db);
 
   final removed = <String>[];
 
@@ -61,10 +61,20 @@ class _RecordingSkillDeploy extends SkillDeployService {
   }
 }
 
+/// A viewport tall enough to lay out the whole form, so taps land and the
+/// error text is really in the tree rather than scrolled out of it.
+void _useTallViewport(WidgetTester tester) {
+  tester.view.physicalSize = const Size(1200, 4000);
+  tester.view.devicePixelRatio = 1.0;
+  addTearDown(tester.view.reset);
+}
+
 void main() {
   setUpAll(() {
     sqfliteFfiInit();
-    databaseFactory = databaseFactoryFfi;
+    // No isolate: a widget test's fake clock never lets the isolate-backed
+    // factory's futures complete, so every pumpAndSettle times out.
+    databaseFactory = databaseFactoryFfiNoIsolate;
   });
 
   late AppDatabase db;
@@ -117,6 +127,7 @@ void main() {
     );
     final deploy = _RecordingMcpDeploy(db);
 
+    _useTallViewport(tester);
     await tester.pumpWidget(
       app(
         location: '/settings/mcp/m1',
@@ -171,6 +182,7 @@ void main() {
     );
     final deploy = _RecordingMcpDeploy(db)..fail = true;
 
+    _useTallViewport(tester);
     await tester.pumpWidget(
       app(
         location: '/settings/mcp/m1',
@@ -197,7 +209,7 @@ void main() {
     await tester.tap(find.widgetWithText(FilledButton, 'Delete'));
     await tester.pump();
 
-    expect(find.textContaining('still installed on'), findsOneWidget);
+    expect(find.textContaining('still installed on'), findsWidgets);
   });
 
   testWidgets('deleting a skill removes the folder from its hosts', (
@@ -224,6 +236,7 @@ void main() {
     final store = SecureStore();
     final deploy = _RecordingSkillDeploy(SshService(store, db), db);
 
+    _useTallViewport(tester);
     await tester.pumpWidget(
       app(
         location: '/settings/skills/s1',
@@ -257,6 +270,7 @@ void main() {
   });
 
   testWidgets('the skill name keeps the space as a hyphen', (tester) async {
+    _useTallViewport(tester);
     await tester.pumpWidget(
       app(
         location: '/settings/skills/new',

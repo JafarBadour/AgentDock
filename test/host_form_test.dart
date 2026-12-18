@@ -9,6 +9,7 @@ import 'package:agenthorde/features/hosts/host_edit_screen.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:go_router/go_router.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
 /// Never touches the keychain or the filesystem.
@@ -34,10 +35,20 @@ class _MemorySecureStore extends SecureStore {
   }
 }
 
+/// A viewport tall enough to lay out the whole form, so taps land and the
+/// error text is really in the tree rather than scrolled out of it.
+void _useTallViewport(WidgetTester tester) {
+  tester.view.physicalSize = const Size(1200, 4000);
+  tester.view.devicePixelRatio = 1.0;
+  addTearDown(tester.view.reset);
+}
+
 void main() {
   setUpAll(() {
     sqfliteFfiInit();
-    databaseFactory = databaseFactoryFfi;
+    // No isolate: a widget test's fake clock never lets the isolate-backed
+    // factory's futures complete, so every pumpAndSettle times out.
+    databaseFactory = databaseFactoryFfiNoIsolate;
   });
 
   late AppDatabase db;
@@ -48,12 +59,34 @@ void main() {
     store = _MemorySecureStore();
   });
 
-  Widget app(Widget child) => ProviderScope(
+  /// The screen pops through go_router, so it needs a real router around it.
+  Widget app({String? hostId}) => ProviderScope(
         overrides: [
           appDatabaseProvider.overrideWithValue(db),
           secureStoreProvider.overrideWithValue(store),
         ],
-        child: MaterialApp(home: child),
+        child: MaterialApp.router(
+          routerConfig: GoRouter(
+            initialLocation: hostId == null ? '/hosts/new' : '/hosts/edit/$hostId',
+            routes: [
+              GoRoute(
+                path: '/hosts',
+                builder: (_, _) => const Scaffold(body: Text('hosts root')),
+                routes: [
+                  GoRoute(
+                    path: 'new',
+                    builder: (_, _) => const HostEditScreen(),
+                  ),
+                  GoRoute(
+                    path: 'edit/:hostId',
+                    builder: (_, state) =>
+                        HostEditScreen(hostId: state.pathParameters['hostId']),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
       );
 
   Future<Host> seedHostWithHistory() async {
@@ -94,7 +127,8 @@ void main() {
   testWidgets('a port outside 1-65535 is rejected instead of becoming 22', (
     tester,
   ) async {
-    await tester.pumpWidget(app(const HostEditScreen()));
+    _useTallViewport(tester);
+    await tester.pumpWidget(app());
     await tester.pumpAndSettle();
 
     await tester.enterText(
@@ -114,7 +148,8 @@ void main() {
   });
 
   testWidgets('the port field refuses non-digits', (tester) async {
-    await tester.pumpWidget(app(const HostEditScreen()));
+    _useTallViewport(tester);
+    await tester.pumpWidget(app());
     await tester.pumpAndSettle();
 
     await tester.enterText(find.widgetWithText(TextFormField, 'Port'), '22abc');
@@ -124,7 +159,8 @@ void main() {
   });
 
   testWidgets('an empty hostname is named, not silently saved', (tester) async {
-    await tester.pumpWidget(app(const HostEditScreen()));
+    _useTallViewport(tester);
+    await tester.pumpWidget(app());
     await tester.pumpAndSettle();
 
     await tester.tap(find.widgetWithText(FilledButton, 'Save'));
@@ -139,7 +175,8 @@ void main() {
     tester,
   ) async {
     final host = await seedHostWithHistory();
-    await tester.pumpWidget(app(HostEditScreen(hostId: host.id)));
+    _useTallViewport(tester);
+    await tester.pumpWidget(app(hostId: host.id));
     await tester.pumpAndSettle();
 
     await tester.tap(find.byIcon(Icons.delete_outline));
@@ -159,7 +196,8 @@ void main() {
 
   testWidgets('confirming the dialog deletes the host', (tester) async {
     final host = await seedHostWithHistory();
-    await tester.pumpWidget(app(HostEditScreen(hostId: host.id)));
+    _useTallViewport(tester);
+    await tester.pumpWidget(app(hostId: host.id));
     await tester.pumpAndSettle();
 
     await tester.tap(find.byIcon(Icons.delete_outline));
@@ -172,15 +210,8 @@ void main() {
 
   testWidgets('back on an edited form offers to keep editing', (tester) async {
     final host = await seedHostWithHistory();
-    await tester.pumpWidget(
-      app(
-        Navigator(
-          onGenerateRoute: (_) => MaterialPageRoute<void>(
-            builder: (_) => HostEditScreen(hostId: host.id),
-          ),
-        ),
-      ),
-    );
+    _useTallViewport(tester);
+    await tester.pumpWidget(app(hostId: host.id));
     await tester.pumpAndSettle();
 
     await tester.enterText(
