@@ -467,7 +467,14 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
     }
   }
 
-  void _bindRuntime(ChatSessionRuntime runtime) {
+  /// Attach this screen to [runtime].
+  ///
+  /// [jumpToLatest] only when the user's own action caused the bind (send,
+  /// deferred flush, /compress). Every bind used to scroll to the live end,
+  /// and a bind happens on adoption too — reconnect, a sibling device
+  /// attaching, the post-frame adopt in `build` — so a reader scrolled up in
+  /// history was yanked to the bottom by a flapping bridge they could not see.
+  void _bindRuntime(ChatSessionRuntime runtime, {bool jumpToLatest = false}) {
     if (_runtimeListener != null && _runtime != null) {
       _runtime!.removeListener(_runtimeListener!);
     }
@@ -541,7 +548,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
     _publishTranscript();
     _chromeUiEpoch.value++;
     _transcriptUiEpoch.value++;
-    _jumpToLatest();
+    if (jumpToLatest) _jumpToLatest();
     // Coming back to a chat whose turn already finished should drain the queue.
     runtime.resumeOutboundQueue();
     unawaited(runtime.recoverTrailingUserPromptIfStuck());
@@ -1361,7 +1368,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
     }
     _deferredSendText = null;
     _deferredSendImages = const [];
-    _bindRuntime(runtime);
+    _bindRuntime(runtime, jumpToLatest: true);
     try {
       await runtime.enqueueOrPrompt(text, images: images);
       _jumpToLatest();
@@ -1741,7 +1748,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
     if (live != null && !live.closed) {
       setState(() => _sending = true);
       try {
-        _bindRuntime(live);
+        _bindRuntime(live, jumpToLatest: true);
         await live.enqueueOrPrompt(text, images: images);
         _jumpToLatest();
       } catch (e) {
@@ -1843,7 +1850,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
         }
         return;
       }
-      _bindRuntime(runtime);
+      _bindRuntime(runtime, jumpToLatest: true);
       const compressPrompt =
           'Summarize this conversation for a future agent that will continue '
           'the work. Include goals, decisions, open tasks, key file paths, '
