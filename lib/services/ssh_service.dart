@@ -594,7 +594,11 @@ class SshService {
     Duration timeout = const Duration(seconds: 1),
   }) async {
     try {
-      final out = await exec(host, _hostMetricsScript, timeout: timeout);
+      final out = await exec(
+        host,
+        await _scripts.script('host_metrics.sh'),
+        timeout: timeout,
+      );
       return _parseHostSystemMetrics(out);
     } on TimeoutException {
       return const HostSystemMetrics(error: 'Timed out (>1s)');
@@ -609,6 +613,9 @@ class SshService {
   /// Read as a file rather than through an RPC on purpose: the daemon is
   /// often the thing that died, and this still has to work then. It also
   /// means a host on an older ADSM can be read without upgrading it first.
+  ///
+  /// The tail itself is Python rather than `tail`, so This PC behaves like a
+  /// Linux box — ADSM needs python on the host anyway.
   Future<AgentLogSnapshot> fetchAgentLog(
     Host host, {
     int lines = 500,
@@ -616,7 +623,16 @@ class SshService {
   }) async {
     final n = lines.clamp(1, 5000);
     try {
-      final out = await exec(host, _agentLogScript(n), timeout: timeout);
+      final out = await exec(
+        host,
+        await _scripts.script(
+          'agent_log_tail.sh',
+          // A clamped integer inside a Python expression: quoting it would
+          // make `maxlen='500'`, which is a TypeError, not a safer script.
+          params: {'lines': ShellRaw('$n')},
+        ),
+        timeout: timeout,
+      );
       return AgentLogSnapshot.parse(out);
     } on TimeoutException {
       return AgentLogSnapshot(
@@ -629,105 +645,6 @@ class SshService {
       );
     }
   }
-
-  /// Python rather than `tail`, so This PC behaves like a Linux box — ADSM
-  /// needs python on the host anyway.
-  static String _agentLogScript(int lines) =>
-      _agentLogTemplate.replaceAll('__LINES__', '$lines');
-
-  static const _agentLogTemplate = r'''
-set +e
-python3 - <<'ADSMLOG'
-import collections, os
-path = os.path.join(os.path.expanduser("~"), ".agentdock", "adsm.log")
-try:
-    # The last write dates the last line, which is what lets the app put a
-    # time on a log from a daemon too old to stamp its own lines.
-    print("#adsm-log-mtime %d" % int(os.path.getmtime(path)))
-    with open(path, "r", encoding="utf-8", errors="replace") as fh:
-        tail = collections.deque(fh, maxlen=__LINES__)
-except FileNotFoundError:
-    print("(no adsm.log on this host yet)")
-except Exception as e:
-    print("(could not read adsm.log: %s)" % e)
-else:
-    for line in tail:
-        print(line.rstrip("\n"))
-ADSMLOG
-''';
-
-  static const _hostMetricsScript = r'''
-set +e
-python3 - <<'PY'
-import os, re, shutil, subprocess, sys
-
-def emit(k, v):
-    if v is None:
-        return
-    print(f"{k}={v}")
-
-# --- disk (root) ---
-try:
-    u = shutil.disk_usage("/")
-    emit("DISK_FREE", u.free)
-    emit("DISK_TOTAL", u.total)
-except Exception:
-    pass
-
-# --- memory ---
-try:
-    if sys.platform == "darwin":
-        total = int(subprocess.check_output(["sysctl", "-n", "hw.memsize"], text=True).strip())
-        vm = subprocess.check_output(["vm_stat"], text=True)
-        m = re.search(r"page size of (\d+)", vm)
-        page = int(m.group(1)) if m else 4096
-        def pages(label):
-            mm = re.search(rf"{re.escape(label)}:\s+(\d+)", vm)
-            return int(mm.group(1)) if mm else 0
-        # Approx used: active + wired + compressed (fallback speculative).
-        used_pages = (
-            pages("Pages active")
-            + pages("Pages wired down")
-            + pages("Pages occupied by compressor")
-        )
-        if used_pages <= 0:
-            used_pages = total // page - pages("Pages free") - pages("Pages speculative")
-        used = max(0, min(total, used_pages * page))
-        emit("MEM_USED", used)
-        emit("MEM_TOTAL", total)
-    elif os.path.exists("/proc/meminfo"):
-        info = {}
-        with open("/proc/meminfo", encoding="utf-8", errors="replace") as f:
-            for line in f:
-                parts = line.split()
-                if len(parts) >= 2 and parts[0].endswith(":"):
-                    info[parts[0][:-1]] = int(parts[1]) * 1024
-        total = info.get("MemTotal")
-        avail = info.get("MemAvailable")
-        if total:
-            emit("MEM_TOTAL", total)
-            if avail is not None:
-                emit("MEM_USED", max(0, total - avail))
-except Exception:
-    pass
-
-# --- cpu (sum of process %cpu / ncpu; fast, no sleep sample) ---
-try:
-    ncpu = os.cpu_count() or 1
-    out = subprocess.check_output(["ps", "-A", "-o", "%cpu="], text=True, stderr=subprocess.DEVNULL)
-    s = 0.0
-    for tok in out.split():
-        try:
-            s += float(tok)
-        except ValueError:
-            pass
-    pct = max(0.0, min(100.0, s / float(ncpu)))
-    emit("CPU_PCT", f"{pct:.1f}")
-except Exception:
-    pass
-PY
-exit 0
-''';
 
   static HostSystemMetrics _parseHostSystemMetrics(String out) {
     double? cpu;
@@ -1574,25 +1491,7 @@ exit 0
 
   /// Locate tmux via PATH, known paths, and HPC environment modules.
   Future<String?> _resolveTmuxPathOnHost(Host host) async {
-    const script = r'''
-set +e
-export PATH="$HOME/.local/bin:/usr/local/bin:/opt/homebrew/bin:$PATH"
-if command -v tmux >/dev/null 2>&1; then command -v tmux; exit 0; fi
-for p in /usr/bin/tmux /usr/local/bin/tmux /opt/homebrew/bin/tmux \
-         "$HOME/.local/bin/tmux"; do
-  if [ -x "$p" ]; then printf %s "$p"; exit 0; fi
-done
-if [ -f /etc/profile.d/modules.sh ]; then . /etc/profile.d/modules.sh; fi
-if [ -f /usr/share/lmod/lmod/init/bash ]; then . /usr/share/lmod/lmod/init/bash; fi
-if [ -f /usr/share/Modules/init/bash ]; then . /usr/share/Modules/init/bash; fi
-if command -v module >/dev/null 2>&1; then
-  module load tmux 2>/dev/null || true
-  module load tools/tmux 2>/dev/null || true
-  module load app/tmux 2>/dev/null || true
-  if command -v tmux >/dev/null 2>&1; then command -v tmux; exit 0; fi
-fi
-exit 1
-''';
+    final script = await _scripts.script('tmux_resolve.sh');
     try {
       final out = await exec(
         host,
@@ -2084,22 +1983,6 @@ exit 1
     return path;
   }
 
-  /// Where npm put an agent's Windows shim (`__NAMES__` are the candidate
-  /// names), as a native path. The daemon
-  /// starts agents with CreateProcess, which can run `C:\…\x.cmd` but not
-  /// the `/c/…/x` shell script that `command -v` finds in Git Bash.
-  static const _windowsNpmShimLookup = r'''
-for n in __NAMES__; do
-  f="$APPDATA/npm/$n.cmd"
-  if [ -f "$f" ]; then cygpath -w "$f"; exit 0; fi
-done
-for n in __NAMES__; do
-  w="$(where.exe "$n" 2>/dev/null | tr -d '\r' | grep -iE '\.(cmd|exe|bat)$' | head -n 1)"
-  if [ -n "$w" ]; then printf '%s\n' "$w"; exit 0; fi
-done
-exit 0
-''';
-
   /// [_ensureWindowsNpmAgent] for a Windows PC reached over SSH.
   Future<String> _ensureWindowsRemoteNpmAgent(
     Host host, {
@@ -2110,9 +1993,13 @@ exit 0
     void Function(String status)? onProgress,
   }) async {
     onProgress?.call('Looking for $label…');
-    final lookup = _windowsNpmShimLookup.replaceAll(
-      '__NAMES__',
-      shimNames.map(shellQuote).join(' '),
+    // Where npm put the shim, as a native path: the daemon starts agents with
+    // CreateProcess, which can run `C:\…\x.cmd` but not the `/c/…/x` shell
+    // script `command -v` finds in Git Bash. Each candidate name is quoted
+    // before it becomes a word of the script's `for` list.
+    final lookup = await _scripts.script(
+      'windows_npm_shim_lookup.sh',
+      params: {'names': ShellRaw(shimNames.map(shellQuote).join(' '))},
     );
     Future<String?> find() async {
       final out = await exec(
@@ -3048,29 +2935,7 @@ exit 0
   Future<String?> _resolveClaudeAcpPathOnHost(Host host) async {
     // Fast path: known install locations only — never source nvm (that hangs
     // on some hosts and left the UI stuck on "Checking Claude…").
-    const script = r'''
-set +e
-export PATH="$HOME/.local/bin:$HOME/.npm-global/bin:/usr/local/bin:/opt/homebrew/bin:$PATH"
-# claude-agent-acp before claude-code-acp, everywhere: the second name is
-# also the deprecated @zed-industries adapter, whose frozen model list has
-# no newer models. A host with both installed must not land on it.
-for p in \
-  "$HOME/.local/bin/claude-agent-acp" \
-  "$HOME/.local/bin/claude-code-acp" \
-  "$HOME/.npm-global/bin/claude-agent-acp" \
-  "$HOME/.npm-global/bin/claude-code-acp" \
-  /usr/local/bin/claude-agent-acp \
-  /usr/local/bin/claude-code-acp; do
-  if [ -x "$p" ]; then printf %s "$p"; exit 0; fi
-done
-for p in "$HOME"/.nvm/versions/node/*/bin/claude-agent-acp \
-         "$HOME"/.nvm/versions/node/*/bin/claude-code-acp; do
-  if [ -x "$p" ]; then printf %s "$p"; exit 0; fi
-done
-command -v claude-agent-acp 2>/dev/null && exit 0
-command -v claude-code-acp 2>/dev/null && exit 0
-exit 1
-''';
+    final script = await _scripts.script('claude_acp_resolve.sh');
     try {
       final out = await exec(
         host,
@@ -3097,22 +2962,7 @@ exit 1
 
   Future<String?> _resolveCodexAcpPathOnHost(Host host) async {
     // Known install locations only — never source nvm here (it can hang).
-    const script = r'''
-set +e
-export PATH="$HOME/.local/bin:$HOME/.npm-global/bin:/usr/local/bin:/opt/homebrew/bin:$PATH"
-for p in \
-  "$HOME/.local/bin/codex-acp" \
-  "$HOME/.npm-global/bin/codex-acp" \
-  /usr/local/bin/codex-acp \
-  /opt/homebrew/bin/codex-acp; do
-  if [ -x "$p" ]; then printf %s "$p"; exit 0; fi
-done
-for p in "$HOME"/.nvm/versions/node/*/bin/codex-acp; do
-  if [ -x "$p" ]; then printf %s "$p"; exit 0; fi
-done
-command -v codex-acp 2>/dev/null && exit 0
-exit 1
-''';
+    final script = await _scripts.script('codex_acp_resolve.sh');
     try {
       final out = await exec(
         host,

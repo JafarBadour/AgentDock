@@ -88,6 +88,34 @@ void main() {
       params: const {},
       sha: '4daa91659fa964c8a5470805543f0cd0cb9096338d347ed2c1597ad515297b78',
     ),
+    'host_metrics.sh': (
+      params: const {},
+      sha: '43a6a08879525c9274c121d849482e03cb582b47a5a35677a7e4d6de9dd9428f',
+    ),
+    // `fetchAgentLog` clamps to 1..5000 and defaults to 500.
+    'agent_log_tail.sh': (
+      params: const {'lines': ShellRaw('500')},
+      sha: 'a1ac9125b1ecda6ec23ff0cce88498f3a603376b759b23f4b70dbd0000031a71',
+    ),
+    'tmux_resolve.sh': (
+      params: const {},
+      sha: '7c9fd37134afa0488a872080e1076b9045f2475a6033e233a532fb75d13d9fdc',
+    ),
+    'claude_acp_resolve.sh': (
+      params: const {},
+      sha: '193e9c21d4e590d8c4eb6c95e949b6df15398968f4f85b8f1e7a154344f9d6ed',
+    ),
+    'codex_acp_resolve.sh': (
+      params: const {},
+      sha: '03a531abce403e8c249b67958a968f51359f9548d8893f9fcb62ebab4f9a0699',
+    ),
+    // `_ensureWindowsRemoteNpmAgent` passes the shim names already quoted.
+    'windows_npm_shim_lookup.sh': (
+      params: const {
+        'names': ShellRaw("'claude-agent-acp' 'claude-code-acp'"),
+      },
+      sha: '905bd078e0229f6b515f0655aab6715d28e48edea48bf15a748e045ea667d8f4',
+    ),
   };
 
   group('moved host scripts are byte-identical', () {
@@ -154,6 +182,23 @@ void main() {
       final restart = await installer.script('adsm_restart.sh');
       expect(restart, isNot(contains('adsm.build')));
       expect(restart, contains(r'rm -f "$HOME/.agentdock/adsm.sock"'));
+    });
+
+    test('the adapter probes still prefer the maintained adapter', () async {
+      // claude-agent-acp before claude-code-acp everywhere: the second name
+      // is also the deprecated @zed-industries adapter, whose frozen model
+      // list has no newer models. A host with both installed must not land
+      // on it.
+      final text = await installer.script('claude_acp_resolve.sh');
+      expect(
+        text.indexOf('claude-agent-acp'),
+        lessThan(text.indexOf('claude-code-acp')),
+      );
+      // And neither probe may source nvm — that hangs on some hosts and left
+      // the UI stuck on "Checking Claude…".
+      for (final name in ['claude_acp_resolve.sh', 'codex_acp_resolve.sh']) {
+        expect(await installer.script(name), isNot(contains('nvm.sh')));
+      }
     });
 
     test('the wrappers still prefer the newest Python 3', () async {
