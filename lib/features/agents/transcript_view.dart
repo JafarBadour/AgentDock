@@ -407,7 +407,55 @@ class _TranscriptViewState extends State<TranscriptView> {
         onTap: widget.onLoadOlder,
       );
     }
-    return KeyedSubtree(key: key, child: RepaintBoundary(child: body));
+    // Who is speaking is the one thing a screen reader could not recover from
+    // this list: user and agent bubbles differ only by fill colour and inset,
+    // so the whole transcript read as one undifferentiated stream of text.
+    final label = _rowSemanticsLabel(snap, i);
+    return KeyedSubtree(
+      key: key,
+      child: RepaintBoundary(
+        child: label == null
+            ? body
+            : Semantics(container: true, label: label, child: body),
+      ),
+    );
+  }
+
+  /// "You said" / "Agent said" / … for the row at list [index].
+  ///
+  /// Null where the row's own widget already announces itself — [ThinkingFold]
+  /// and [ToolCallGroupCard] carry a `button` + expanded state, and a second
+  /// container label over them would just be read twice.
+  String? _rowSemanticsLabel(TranscriptSnapshot snap, int index) {
+    final tail = snap.tailCount;
+    if (index < tail) {
+      final chrono = tail - 1 - index;
+      var cursor = 0;
+      if (snap.hasLiveThinking) {
+        if (chrono == cursor) return null;
+        cursor++;
+      }
+      if (snap.hasLiveAssistant) {
+        if (chrono == cursor) {
+          return snap.streaming ? 'Agent is replying' : 'Agent said';
+        }
+        cursor++;
+      }
+      return 'You said, queued';
+    }
+    final b = index - tail;
+    if (b >= snap.blocks.length) return null; // "load earlier" button
+    final block = snap.blocks[snap.blocks.length - 1 - b];
+    if (block.thinkingOnly != null) return null;
+    if (block.tools != null) return null;
+    final entry = block.entry;
+    if (entry?.tool != null) return null;
+    return switch (entry?.message?.role) {
+      MessageRole.user => 'You said',
+      MessageRole.assistant => 'Agent said',
+      MessageRole.system => 'Note',
+      _ => null,
+    };
   }
 
   Widget _buildTailRow(TranscriptSnapshot snap, int chrono) {
@@ -646,37 +694,44 @@ class _ThinkingFoldState extends State<ThinkingFold> {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  InkWell(
-                    borderRadius: BorderRadius.circular(8),
-                    onTap: () => setState(() => _expanded = !_expanded),
-                    child: Row(
-                      children: [
-                        Icon(
-                          Icons.psychology_alt_outlined,
-                          size: 16,
-                          color: labelColor,
-                        ),
-                        const SizedBox(width: 6),
-                        Expanded(
-                          child: Shimmer(
-                            enabled: widget.streaming && widget.animate,
-                            child: Text(
-                              widget.streaming ? 'Thinking…' : 'Thinking',
-                              style: theme.textTheme.labelMedium?.copyWith(
-                                color: labelColor,
-                                fontWeight: FontWeight.w600,
+                  Semantics(
+                    button: true,
+                    expanded: _expanded,
+                    label: widget.streaming
+                        ? 'Agent reasoning, in progress'
+                        : 'Agent reasoning',
+                    child: InkWell(
+                      borderRadius: BorderRadius.circular(8),
+                      onTap: () => setState(() => _expanded = !_expanded),
+                      child: Row(
+                        children: [
+                          Icon(
+                            Icons.psychology_alt_outlined,
+                            size: 16,
+                            color: labelColor,
+                          ),
+                          const SizedBox(width: 6),
+                          Expanded(
+                            child: Shimmer(
+                              enabled: widget.streaming && widget.animate,
+                              child: Text(
+                                widget.streaming ? 'Thinking…' : 'Thinking',
+                                style: theme.textTheme.labelMedium?.copyWith(
+                                  color: labelColor,
+                                  fontWeight: FontWeight.w600,
+                                ),
                               ),
                             ),
                           ),
-                        ),
-                        Icon(
-                          _expanded
-                              ? Icons.expand_less_rounded
-                              : Icons.expand_more_rounded,
-                          size: 18,
-                          color: labelColor,
-                        ),
-                      ],
+                          Icon(
+                            _expanded
+                                ? Icons.expand_less_rounded
+                                : Icons.expand_more_rounded,
+                            size: 18,
+                            color: labelColor,
+                          ),
+                        ],
+                      ),
                     ),
                   ),
                   if (_expanded) ...[
@@ -918,11 +973,15 @@ class _MetaIconButton extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    // 28 px is under the minimum touch target on both phone platforms, and
+    // these sit directly under the message text where a mis-hit lands on the
+    // transcript instead. Desktop keeps the dense version.
+    final min = useDesktopShell(context) ? 28.0 : 44.0;
     return IconButton(
       tooltip: tooltip,
       visualDensity: VisualDensity.compact,
       padding: EdgeInsets.zero,
-      constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
+      constraints: BoxConstraints(minWidth: min, minHeight: min),
       onPressed: onPressed,
       icon: Icon(icon, size: size, color: color.withValues(alpha: 0.85)),
     );

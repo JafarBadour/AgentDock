@@ -2575,6 +2575,14 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
     );
   }
 
+  /// Diameter of the composer's circular buttons (send / mic).
+  ///
+  /// 36 px is below every platform's minimum touch target, and these two sit
+  /// side by side at the very bottom of a phone screen where the thumb is
+  /// least accurate — a mis-hit sends instead of recording. Desktop keeps the
+  /// compact circle: the pointer is exact and the composer row is short.
+  double get _composerButtonSize => useDesktopShell(context) ? 36 : 44;
+
   /// Filled circle inside the composer: Send, Queue, or Stop.
   Widget _buildInlinePrimaryButton({
     required ThemeData theme,
@@ -2627,8 +2635,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
                   unawaited(_send());
                 },
           child: SizedBox(
-            width: 36,
-            height: 36,
+            width: _composerButtonSize,
+            height: _composerButtonSize,
             child: Center(
               child: busy
                   ? SizedBox(
@@ -2668,8 +2676,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
           child: InkWell(
             onTap: busy ? null : () => unawaited(_finishVoiceRecord()),
             child: SizedBox(
-              width: 36,
-              height: 36,
+              width: _composerButtonSize,
+              height: _composerButtonSize,
               child: Icon(
                 Icons.stop_rounded,
                 size: 20,
@@ -2706,8 +2714,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
                 ? Offset(_voiceDragDx * 0.25, _voiceDragDy * 0.2)
                 : Offset.zero,
             child: SizedBox(
-              width: 36,
-              height: 36,
+              width: _composerButtonSize,
+              height: _composerButtonSize,
               child: Stack(
                 alignment: Alignment.center,
                 clipBehavior: Clip.none,
@@ -2737,8 +2745,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
                     shape: const CircleBorder(),
                     clipBehavior: Clip.antiAlias,
                     child: SizedBox(
-                      width: 36,
-                      height: 36,
+                      width: _composerButtonSize,
+                      height: _composerButtonSize,
                       child: Icon(
                         cancel ? Icons.delete_outline : Icons.mic_none_outlined,
                         size: 22,
@@ -3317,7 +3325,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
                   // Activity strip overlays the list so turn status cannot
                   // resize the scroll viewport; its height is reserved below
                   // so the newest line never hides behind it.
-                  overlayHeight: AgentActivityStrip.height,
+                  overlayHeight: AgentActivityStrip.heightFor(context),
                   overlay: ListenableBuilder(
                     listenable: _chromeUiEpoch,
                     builder: (context, _) {

@@ -28,7 +28,23 @@ class AgentActivityStrip extends StatelessWidget {
   final bool animate;
 
   /// Matches the old strip so turning it on and off cannot shift the layout.
+  ///
+  /// This is the height at the system's default text scale only — use
+  /// [heightFor] everywhere a real layout is involved.
   static const height = 32.0;
+
+  /// Height at [context]'s text scale.
+  ///
+  /// The label is one line of `labelSmall`-ish text inside 32 fixed pixels, so
+  /// at the accessibility text sizes the strip clipped its own label and the
+  /// user could not read what the agent was doing. Scales with the text and
+  /// stays the number [TranscriptView.overlayHeight] reserves — reserving a
+  /// different height is what used to hide the newest line behind the strip.
+  static double heightFor(BuildContext context) {
+    const chrome = 12.0; // vertical padding + border
+    final scaled = MediaQuery.textScalerOf(context).scale(height - chrome);
+    return (scaled + chrome).clamp(height, 96.0);
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -39,7 +55,7 @@ class AgentActivityStrip extends StatelessWidget {
     return Material(
       color: fill,
       child: Container(
-        height: height,
+        height: heightFor(context),
         decoration: BoxDecoration(
           border: Border(
             top: BorderSide(

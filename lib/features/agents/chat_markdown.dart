@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import 'package:markdown/markdown.dart' as md;
 
 import '../../app/app_theme.dart';
+import '../../app/platform_layout.dart';
 import 'message_body.dart';
 
 /// Builds the widget for `![alt](src)`, or null when [src] is not something
@@ -615,11 +616,14 @@ class _CopyCodeButton extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    // Sits in the corner of a code block, so a 28 px target meant a miss
+    // selected the code instead of copying it. Phone gets 44.
+    final min = useDesktopShell(context) ? 28.0 : 44.0;
     return IconButton(
       tooltip: 'Copy code',
       visualDensity: VisualDensity.compact,
       padding: EdgeInsets.zero,
-      constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
+      constraints: BoxConstraints(minWidth: min, minHeight: min),
       iconSize: 14,
       onPressed: () => Clipboard.setData(ClipboardData(text: code)),
       icon: Icon(
