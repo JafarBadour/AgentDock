@@ -157,6 +157,7 @@ class _TerminalSessionScreenState extends ConsumerState<TerminalSessionScreen> {
   }
 
   Future<void> _connectLocalPty(Host host) async {
+    _bindResize();
     final shell = _localShellExecutable();
     final rows = _terminal.viewHeight > 0 ? _terminal.viewHeight : 24;
     final cols = _terminal.viewWidth > 0 ? _terminal.viewWidth : 80;
@@ -177,6 +178,7 @@ class _TerminalSessionScreenState extends ConsumerState<TerminalSessionScreen> {
     );
     _pty = pty;
     _usingLocalPty = true;
+    _pushCurrentSize();
 
     _terminal.buffer.clear();
     _terminal.buffer.setCursor(0, 0);
@@ -191,14 +193,6 @@ class _TerminalSessionScreenState extends ConsumerState<TerminalSessionScreen> {
     _terminal.onTitleChange = (title) {
       if (!mounted) return;
       setState(() => _title = title.isEmpty ? host.displayLabel : title);
-    };
-
-    _terminal.onResize = (width, height, pixelWidth, pixelHeight) {
-      try {
-        pty.resize(height, width);
-      } catch (e) {
-        SafeLog.d('local pty resize failed', e);
-      }
     };
 
     _terminal.onOutput = (data) {
@@ -227,6 +221,46 @@ class _TerminalSessionScreenState extends ConsumerState<TerminalSessionScreen> {
     }
   }
 
+  /// Rotating the phone (or opening the keyboard) while the SSH handshake was
+  /// still running used to be dropped: onResize was only wired up after the
+  /// await, so the shell kept the pre-rotation geometry and wrapped wrongly
+  /// for the whole session.
+  void _bindResize() {
+    _terminal.onResize = (width, height, pixelWidth, pixelHeight) {
+      final pty = _pty;
+      if (pty != null) {
+        try {
+          pty.resize(height, width);
+        } catch (e) {
+          SafeLog.d('local pty resize failed', e);
+        }
+        return;
+      }
+      try {
+        _session?.resizeTerminal(width, height, pixelWidth, pixelHeight);
+      } catch (e) {
+        SafeLog.d('resizeTerminal failed', e);
+      }
+    };
+  }
+
+  /// Push the size the terminal has right now at whatever just opened.
+  void _pushCurrentSize() {
+    final width = _terminal.viewWidth;
+    final height = _terminal.viewHeight;
+    if (width <= 0 || height <= 0) return;
+    final pty = _pty;
+    try {
+      if (pty != null) {
+        pty.resize(height, width);
+      } else {
+        _session?.resizeTerminal(width, height);
+      }
+    } catch (e) {
+      SafeLog.d('terminal initial resize failed', e);
+    }
+  }
+
   Future<void> _connectSsh(Host host) async {
     if (isLocalThisComputerHost(host) && !await isLocalSshPortOpen(host)) {
       final hint = localThisComputerSshHint();
@@ -240,6 +274,10 @@ class _TerminalSessionScreenState extends ConsumerState<TerminalSessionScreen> {
       }
       return;
     }
+
+    // Wire resize before the awaits below, so a rotation during the handshake
+    // is applied to the session the moment it exists.
+    _bindResize();
 
     final ssh = ref.read(sshServiceProvider);
     // Exclusive client so an interactive shell is not fighting ADSM/agent
@@ -262,6 +300,7 @@ class _TerminalSessionScreenState extends ConsumerState<TerminalSessionScreen> {
           onTimeout: () => throw TimeoutException('Opening shell timed out'),
         );
     _session = session;
+    _pushCurrentSize();
 
     _terminal.buffer.clear();
     _terminal.buffer.setCursor(0, 0);
@@ -282,14 +321,6 @@ class _TerminalSessionScreenState extends ConsumerState<TerminalSessionScreen> {
     _terminal.onTitleChange = (title) {
       if (!mounted) return;
       setState(() => _title = title.isEmpty ? host.displayLabel : title);
-    };
-
-    _terminal.onResize = (width, height, pixelWidth, pixelHeight) {
-      try {
-        session.resizeTerminal(width, height, pixelWidth, pixelHeight);
-      } catch (e) {
-        SafeLog.d('resizeTerminal failed', e);
-      }
     };
 
     _terminal.onOutput = (data) {
@@ -376,6 +407,8 @@ class _TerminalSessionScreenState extends ConsumerState<TerminalSessionScreen> {
   @override
   void dispose() {
     _terminalController.removeListener(_onSelectionChanged);
+    // Leaked on every terminal the user opened before this.
+    _terminalController.dispose();
     unawaited(_disconnect());
     super.dispose();
   }

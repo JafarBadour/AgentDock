@@ -91,18 +91,24 @@ final goRouterProvider = Provider<GoRouter>((ref) {
               GoRoute(
                 path: '/hosts',
                 builder: (context, state) => const HostsScreen(),
+                // These three are full-screen: a terminal or a host form laid
+                // out inside the shell renders its last rows and its Save row
+                // under the phone's bottom navigation bar.
                 routes: [
                   GoRoute(
                     path: 'new',
+                    parentNavigatorKey: _rootKey,
                     builder: (context, state) => const HostEditScreen(),
                   ),
                   GoRoute(
                     path: 'edit/:hostId',
+                    parentNavigatorKey: _rootKey,
                     builder: (context, state) =>
                         HostEditScreen(hostId: state.pathParameters['hostId']),
                   ),
                   GoRoute(
                     path: 'terminal/:hostId',
+                    parentNavigatorKey: _rootKey,
                     builder: (context, state) => TerminalSessionScreen(
                       hostId: state.pathParameters['hostId']!,
                       initialDirectory: state.uri.queryParameters['cwd'],
