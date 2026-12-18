@@ -4,8 +4,17 @@ One chat's ACP lifecycle — initialize, session/new or /load, prompt, cancel,
 permissions — plus the journal tail that turns the agent's stdout into host
 events and durable transcript rows.
 
-Starting the process those pipes belong to is [agent_launch]'s job: tmux,
-`run.sh`, the 0600 env file, the FIFO and its holder, liveness and kill.
+What used to sit in this file alongside it is two modules now:
+
+  * [agent_launch] — the process those pipes belong to: tmux, `run.sh`, the
+    0600 env file, the FIFO and its holder, the Windows child, liveness and
+    kill. No ACP anywhere in it.
+  * [provider_capabilities] — pure mapping between a provider's ACP vocabulary
+    and the app's: model catalogues out of `configOptions`, Codex
+    `model[effort=level]` presets, and the ask/agent/plan mode ids.
+
+Both are re-exported here for one release, so an out-of-tree caller or a
+pinned test import keeps working; new code should name the module it means.
 
 On Windows the agent is a daemon-owned child process instead (see winproc).
 """
@@ -38,6 +47,21 @@ from .agent_launch import (  # noqa: F401 — re-exported for one release
     ensure_agent_worker,
     ensure_tmux_worker,
     kill_agent,
+)
+from .provider_capabilities import (  # noqa: F401 — re-exported for one release
+    _CODEX_EFFORT_ATTR,
+    _config_option,
+    _flatten_config_select_options,
+    _uses_config_options,
+    app_mode_id,
+    codex_current_model_from_config_options,
+    codex_models_from_config_options,
+    codex_presets_from_native_models,
+    current_model_from_config_options,
+    models_from_config_options,
+    resolve_mode_id,
+    split_codex_model_id,
+    split_codex_native_model_id,
 )
 
 # Returns the event seq (daemon) or None (tests).
@@ -75,70 +99,6 @@ def _is_session_not_found(exc: BaseException) -> bool:
     return "-32603" in text and "session" in text
 
 
-def _flatten_config_select_options(options: Any) -> list[dict[str, Any]]:
-    """Flatten nested select option groups from ACP configOptions."""
-    if not isinstance(options, list):
-        return []
-    out: list[dict[str, Any]] = []
-    for entry in options:
-        if not isinstance(entry, dict):
-            continue
-        nested = entry.get("options")
-        if isinstance(nested, list):
-            for sub in nested:
-                if isinstance(sub, dict) and sub.get("value") is not None:
-                    out.append(dict(sub))
-        elif entry.get("value") is not None:
-            out.append(dict(entry))
-    return out
-
-
-def models_from_config_options(config_options: Any) -> list[dict[str, Any]]:
-    """Extract model catalogue from Claude-style session configOptions."""
-    if not isinstance(config_options, list):
-        return []
-    model_opt: Optional[dict[str, Any]] = None
-    for entry in config_options:
-        if not isinstance(entry, dict):
-            continue
-        opt_id = entry.get("id") or entry.get("configId") or entry.get("config_id")
-        category = entry.get("category")
-        if opt_id == "model" or category == "model":
-            model_opt = entry
-            break
-    if model_opt is None:
-        return []
-    out: list[dict[str, Any]] = []
-    for item in _flatten_config_select_options(model_opt.get("options")):
-        value = item.get("value")
-        if value is None:
-            continue
-        name = item.get("name") or str(value)
-        out.append({"modelId": str(value), "name": str(name)})
-    return out
-
-
-def current_model_from_config_options(config_options: Any) -> Optional[str]:
-    if not isinstance(config_options, list):
-        return None
-    for entry in config_options:
-        if not isinstance(entry, dict):
-            continue
-        opt_id = entry.get("id") or entry.get("configId") or entry.get("config_id")
-        category = entry.get("category")
-        if opt_id == "model" or category == "model":
-            cur = entry.get("currentValue") or entry.get("current_value")
-            return str(cur) if cur is not None else None
-    return None
-
-
-def _uses_config_options(provider: str) -> bool:
-    """Providers whose ACP adapter exposes models via session configOptions."""
-    return (provider or "").lower() in ("claude", "codex")
-
-
-_CODEX_EFFORT_ATTR = "effort"
-
 # History replayed into a fresh ACP session (see _history_bootstrap_prompt).
 # The cap is the byte budget; the message count is only a sanity ceiling. A
 # flat 40-message cap used to fill the window with short assistant preambles
@@ -147,111 +107,6 @@ _BOOTSTRAP_BUDGET = 28_000
 _BOOTSTRAP_MAX_MESSAGES = 200
 _BOOTSTRAP_MAX_CHARS_PER_MESSAGE = 6_000
 _BOOTSTRAP_MIN_USER_TURNS = 6
-
-
-def _config_option(config_options: Any, opt_id: str) -> Optional[dict[str, Any]]:
-    if not isinstance(config_options, list):
-        return None
-    for entry in config_options:
-        if not isinstance(entry, dict):
-            continue
-        eid = entry.get("id") or entry.get("configId") or entry.get("config_id")
-        if eid == opt_id:
-            return entry
-    return None
-
-
-def split_codex_model_id(model_id: str) -> tuple[str, Optional[str]]:
-    """`gpt-5.5[effort=high]` -> (`gpt-5.5`, `high`); plain ids pass through."""
-    mid = (model_id or "").strip()
-    open_i = mid.find("[")
-    close_i = mid.rfind("]")
-    if open_i < 0 or close_i <= open_i:
-        return mid, None
-    base = mid[:open_i]
-    effort: Optional[str] = None
-    for pair in mid[open_i + 1 : close_i].split(","):
-        k, _, v = pair.partition("=")
-        if k.strip() == _CODEX_EFFORT_ATTR and v.strip():
-            effort = v.strip()
-    return base, effort
-
-
-def codex_models_from_config_options(config_options: Any) -> list[dict[str, Any]]:
-    """Codex exposes model and reasoning effort as two independent selects.
-
-    The app treats a model as a single preset string (like Cursor's
-    `model[thinking=true]` ids), so we advertise the cross product as
-    `model[effort=level]` presets. Without an effort option the plain model
-    list is returned unchanged.
-    """
-    base = models_from_config_options(config_options)
-    effort_opt = _config_option(config_options, "reasoning_effort")
-    if not base or effort_opt is None:
-        return base
-    levels = [
-        str(o.get("value"))
-        for o in _flatten_config_select_options(effort_opt.get("options"))
-        if o.get("value") is not None
-    ]
-    if not levels:
-        return base
-    out: list[dict[str, Any]] = []
-    for m in base:
-        for level in levels:
-            out.append(
-                {
-                    "modelId": f"{m['modelId']}[{_CODEX_EFFORT_ATTR}={level}]",
-                    "name": m["name"],
-                }
-            )
-    return out
-
-
-def split_codex_native_model_id(model_id: str) -> tuple[str, Optional[str]]:
-    """codex-acp's legacy `models` ids look like `gpt-6-astra[high]`."""
-    mid = (model_id or "").strip()
-    open_i = mid.find("[")
-    close_i = mid.rfind("]")
-    if open_i < 0 or close_i <= open_i:
-        return mid, None
-    inner = mid[open_i + 1 : close_i].strip()
-    if not inner or "=" in inner:
-        return split_codex_model_id(mid)
-    return mid[:open_i], inner
-
-
-def codex_presets_from_native_models(models: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Turn `gpt-6-astra[high]` / `6 Astra (high)` into app presets
-    `gpt-6-astra[effort=high]` / `6 Astra` (effort becomes a badge)."""
-    out: list[dict[str, Any]] = []
-    for m in models:
-        raw = str(m.get("modelId") or m.get("model_id") or "")
-        if not raw:
-            continue
-        base, eff = split_codex_native_model_id(raw)
-        name = str(m.get("name") or base)
-        if eff:
-            suffix = f" ({eff})"
-            if name.endswith(suffix):
-                name = name[: -len(suffix)]
-            out.append({"modelId": f"{base}[{_CODEX_EFFORT_ATTR}={eff}]", "name": name})
-        else:
-            out.append({"modelId": base, "name": name})
-    return out
-
-
-def codex_current_model_from_config_options(config_options: Any) -> Optional[str]:
-    cur = current_model_from_config_options(config_options)
-    if cur is None:
-        return None
-    effort_opt = _config_option(config_options, "reasoning_effort")
-    if effort_opt is None:
-        return cur
-    level = effort_opt.get("currentValue") or effort_opt.get("current_value")
-    if level is None:
-        return cur
-    return f"{cur}[{_CODEX_EFFORT_ATTR}={level}]"
 
 
 def segment_message_id(chat_id: str, turn_id: str, seq: int) -> str:
@@ -1444,80 +1299,19 @@ class Worker:
             raise RuntimeError(f"collaboration_mode: {e}") from e
 
     def _app_mode_id(self, native: str) -> str:
-        """Map a provider mode id back to the app's ask/agent/plan."""
-        n = (native or "").strip()
-        low = n.lower()
-        if self.provider == "codex":
-            if self._codex_plan:
-                return "plan"
-            if low in ("ask", "agent"):
-                return low
-            if low == "read-only":
-                return "ask"
-            if low in ("agent-full-access", "full-access", "auto"):
-                return "agent"
-            return n
-        if low in ("ask", "agent", "plan"):
-            return low
-        if self.provider == "claude":
-            if low == "dontask":
-                return "ask"
-            if low in ("default", "acceptedits", "bypasspermissions", "auto"):
-                return "agent"
-            return n
-        return n
+        """This chat's ask/agent/plan for a provider mode id."""
+        return app_mode_id(
+            native, provider=self.provider, codex_plan=self._codex_plan
+        )
 
     def _resolve_mode_id(self, mode_id: str) -> str:
-        """Map app modes (ask/agent/plan) onto provider ACP mode ids."""
-        mid = (mode_id or "").strip()
-        if not mid:
-            return mid
-        available = list(self.available_modes or [])
-        by_lower = {m.lower(): m for m in available}
-        # Codex advertises an `agent` id too, but the app's "agent" must
-        # become full access when the chat runs with the allow-all policy,
-        # so map before the exact-match shortcut.
-        if mid.lower() in by_lower and self.provider != "codex":
-            return by_lower[mid.lower()]
-        if self.provider == "codex":
-            # codex-acp approval presets: read-only ("ask for approval"),
-            # agent ("approve for me"), agent-full-access. Plan is a separate
-            # `collaboration_mode` config option layered on read-only (see
-            # set_mode), so it maps to read-only here.
-            if mid.lower() == "agent":
-                candidates = (
-                    ["agent-full-access", "full-access", "agent", "auto"]
-                    if self.full_access
-                    else ["agent", "auto"]
-                )
-            elif mid.lower() in ("ask", "plan"):
-                candidates = ["read-only"]
-            else:
-                candidates = [mid]
-            for c in candidates:
-                if c.lower() in by_lower:
-                    return by_lower[c.lower()]
-            return candidates[0]
-        if self.provider == "claude":
-            # Claude ACP: auto/default/acceptEdits/plan/dontAsk/bypassPermissions
-            if mid.lower() == "agent":
-                prefer = (
-                    "bypassPermissions" if self.full_access else "default"
-                )
-            elif mid.lower() == "ask":
-                prefer = "dontAsk"
-            elif mid.lower() == "plan":
-                prefer = "plan"
-            else:
-                prefer = mid
-            if prefer.lower() in by_lower:
-                return by_lower[prefer.lower()]
-            if self.full_access and "bypasspermissions" in by_lower:
-                return by_lower["bypasspermissions"]
-            if "default" in by_lower:
-                return by_lower["default"]
-            return prefer
-        return mid
+        """The provider ACP mode id for one of the app's modes."""
+        return resolve_mode_id(
+            mode_id,
+            provider=self.provider,
+            available_modes=self.available_modes,
+            full_access=self.full_access,
+        )
 
     def _turn_in_flight(self) -> bool:
         if self._turn_task is not None and not self._turn_task.done():

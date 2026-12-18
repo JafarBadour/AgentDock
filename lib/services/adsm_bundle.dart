@@ -20,6 +20,7 @@ const kBundledAdsmFiles = <String>[
   'diag.py',
   'worker.py',
   'agent_launch.py',
+  'provider_capabilities.py',
   'daemon.py',
   'cli.py',
   'scheduler.py',

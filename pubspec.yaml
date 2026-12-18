@@ -84,6 +84,7 @@ flutter:
     - host/adsm/diag.py
     - host/adsm/worker.py
     - host/adsm/agent_launch.py
+    - host/adsm/provider_capabilities.py
     - host/adsm/daemon.py
     - host/adsm/cli.py
     - host/adsm/scheduler.py

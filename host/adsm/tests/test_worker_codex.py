@@ -12,13 +12,13 @@ import asyncio
 import unittest
 
 from adsm.agent_launch import _env_file, _run_script
-from adsm.worker import (
-    Worker,
+from adsm.provider_capabilities import (
     codex_current_model_from_config_options,
     codex_models_from_config_options,
     split_codex_model_id,
     split_codex_native_model_id,
 )
+from adsm.worker import Worker
 
 
 CODEX_CONFIG_OPTIONS = [
