@@ -2126,15 +2126,8 @@ class ChatSessionRuntime extends ChangeNotifier {
         } catch (e) {
           lastError = e;
           SafeLog.d('prompt delivery attempt $attempt failed', e);
-          final msg = e.toString().toLowerCase();
           final retryable =
-              msg.contains('channel closed') ||
-              msg.contains('timed out') ||
-              msg.contains('timeout') ||
-              msg.contains('adsm write') ||
-              msg.contains('connection') ||
-              msg.contains('socket') ||
-              msg.contains('broken pipe');
+              classifyPromptFailure(e) == PromptFailure.retryable;
           if (agentNeedsReensure(e)) {
             // The worker cannot be reached — reconnect runs agents.ensure
             // again, restating what the app is already holding. See
@@ -2201,7 +2194,7 @@ class ChatSessionRuntime extends ChangeNotifier {
       // Late failure from a session that Force-run / reconnect already replaced.
       if (epoch != _promptEpoch) {
         transportFailed = true;
-      } else if (e.toString().toLowerCase().contains('already running')) {
+      } else if (classifyPromptFailure(e) == PromptFailure.hostBusy) {
         // Host still on the previous turn — park the bubble and wait.
         SafeLog.d('prompt deferred: host still running chat=$chatId');
         remoteTurnActive = true;

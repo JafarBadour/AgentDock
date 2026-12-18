@@ -78,10 +78,109 @@ void main() {
       );
     });
 
-    test('an old host that answers nothing is still the legacy path', () {
+    test('an old host that hands back the turn result is the legacy path', () {
+      expect(
+        classifyPromptReply(<String, dynamic>{'stopReason': 'end_turn'}),
+        PromptReplyKind.legacyTurnFinished,
+      );
+    });
+
+    // "Turn already finished" was the default, so every unknown reply shape
+    // read as a completed turn and the user's message was marked delivered
+    // without ever being sent. Failing the delivery keeps it in the queue.
+    test('a reply shape we do not understand is not a delivery', () {
       expect(
         classifyPromptReply(<String, dynamic>{}),
-        PromptReplyKind.legacyTurnFinished,
+        PromptReplyKind.unrecognised,
+      );
+      expect(
+        classifyPromptReply(<String, dynamic>{'queued': true}),
+        PromptReplyKind.unrecognised,
+      );
+    });
+  });
+
+  group('classifying a delivery failure', () {
+    test('a structured code outranks the wording', () {
+      // The host does not send these yet; the client has to be ready for the
+      // day it does, so control flow stops depending on English prose.
+      expect(
+        classifyPromptFailure(
+          AdsmRpcError({'code': -32603, 'message': 'der Agent arbeitet noch'}),
+        ),
+        PromptFailure.fatal,
+        reason: 'no symbolic code and no known wording',
+      );
+      expect(
+        classifyPromptFailure(
+          AdsmRpcError({
+            'code': -32603,
+            'message': 'der Agent arbeitet noch',
+            'data': {'code': 'agent_busy'},
+          }),
+        ),
+        PromptFailure.hostBusy,
+      );
+    });
+
+    test('the wording is still read when there is no code', () {
+      expect(
+        classifyPromptFailure(
+          AdsmRpcError({
+            'code': -32603,
+            'message': 'agent is already running a turn — wait for it',
+          }),
+        ),
+        PromptFailure.hostBusy,
+      );
+      expect(
+        classifyPromptFailure(StateError('ADSM channel closed')),
+        PromptFailure.retryable,
+      );
+    });
+
+    test('the numeric JSON-RPC code is not mistaken for a symbolic one', () {
+      expect(adsmErrorCode(AdsmRpcError({'code': -32603})), isNull);
+      expect(adsmErrorCode(AdsmRpcError({'code': 'agent_busy'})), 'agent_busy');
+      expect(adsmErrorCode(StateError('boom')), isNull);
+    });
+
+    test('the error text is unchanged, so the old guards still match', () {
+      // `agentNeedsReensure`, `isTransientBridgeError` and friends all match
+      // on the message text of whatever the request threw.
+      expect(
+        AdsmRpcError({'code': -32603, 'message': 'x'}).toString(),
+        Exception({'code': -32603, 'message': 'x'}.toString()).toString(),
+      );
+    });
+  });
+
+  group('prioritising RPC replies over notifications', () {
+    test('a reply frame is recognised', () {
+      expect(
+        AdsmClient.looksLikeRpcResponse('{"id": 7, "result": {"agents": []}}'),
+        isTrue,
+      );
+      expect(
+        AdsmClient.looksLikeRpcResponse(
+          '{"id": 7, "error": {"code": -32603, "message": "no"}}',
+        ),
+        isTrue,
+      );
+    });
+
+    test('a notification is not, even when it carries an id', () {
+      expect(
+        AdsmClient.looksLikeRpcResponse(
+          '{"method": "event", "params": {"chatId": "c", "id": "m1"}}',
+        ),
+        isFalse,
+      );
+      expect(
+        AdsmClient.looksLikeRpcResponse(
+          '{"id": "m1", "method": "event", "params": {}}',
+        ),
+        isFalse,
       );
     });
   });
