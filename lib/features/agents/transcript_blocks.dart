@@ -95,6 +95,13 @@ List<TranscriptEntry> entriesByTime(List<TranscriptEntry> input) {
 }
 
 /// Cache key for [buildTranscriptBlocks] memoization.
+///
+/// Fingerprints *every* entry's identity and tool status, not just the tail.
+/// Keying on the last entry alone meant a parallel tool that finished behind
+/// the newest row kept painting "running" until something else happened to
+/// change the tail, and a turn backfilled above the tail (reconnect replay)
+/// never repainted at all — the key was identical, so the memoized blocks
+/// were handed back unchanged.
 String transcriptBlocksCacheKey(
   List<TranscriptEntry> entries, {
   required bool openTurnActive,
@@ -105,9 +112,22 @@ String transcriptBlocksCacheKey(
   final outBucket = tool == null ? 0 : (tool.rawOutput?.length ?? 0) >> 12;
   final contentBucket = tool == null ? 0 : (tool.content?.length ?? 0) >> 12;
   final msgLen = last?.message?.content.length ?? 0;
+  // Rolling hash, not a concatenation: this runs on every coalesced flush, so
+  // it must stay O(n) in cheap integer work (the VM caches `String.hashCode`)
+  // rather than build an O(total id length) string.
+  var rolling = 0;
+  for (final e in entries) {
+    final t = e.tool;
+    final id = t?.toolCallId ?? e.messageId;
+    rolling = 0x1fffffff & (rolling * 31 + (id == null ? 0 : id.hashCode));
+    if (t != null) {
+      rolling = 0x1fffffff & (rolling * 31 + t.status.hashCode);
+    }
+  }
   return '${entries.length}|$openTurnActive|'
       '${last?.messageId ?? ''}|${tool?.toolCallId ?? ''}|'
-      '${tool?.status ?? ''}|${msgLen >> 5}|$outBucket|$contentBucket';
+      '${tool?.status ?? ''}|${msgLen >> 5}|$outBucket|$contentBucket|'
+      '$rolling';
 }
 
 /// Collapse tool spam between user messages into one expandable row.
