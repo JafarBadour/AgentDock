@@ -62,6 +62,7 @@ def _is_session_not_found(exc: BaseException) -> bool:
         return True
     return "-32603" in text and "session" in text
 
+
 def _flatten_config_select_options(options: Any) -> list[dict[str, Any]]:
     """Flatten nested select option groups from ACP configOptions."""
     if not isinstance(options, list):
