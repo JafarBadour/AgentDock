@@ -435,6 +435,119 @@ class TranscriptBuffer {
 
   bool has(String messageId) => entries.any((e) => e.messageId == messageId);
 
+  /// Tool calls from today, with their payloads where still cached — the
+  /// code-churn chip measures real edits, so the summaries will not do.
+  Iterable<ToolCallState> toolsSinceStartOfLocalDay() sync* {
+    final start = DateTime(
+      DateTime.now().year,
+      DateTime.now().month,
+      DateTime.now().day,
+    );
+    for (final e in entries) {
+      final tool = e.tool;
+      if (tool == null) continue;
+      final at = e.createdAt;
+      if (at != null && at.isBefore(start)) continue;
+      yield payloadOrSummary(tool)!;
+    }
+  }
+
+  /// Reads + searches since the last user message (current turn).
+  /// Uses UI summaries — enough for explore chips without decoding payloads.
+  Iterable<ToolCallState> toolSummariesSinceLastUserMessage() sync* {
+    for (var i = _lastUserMessageIndex() + 1; i < entries.length; i++) {
+      final tool = entries[i].tool;
+      if (tool != null) yield tool;
+    }
+  }
+
+  /// The same window as [toolSummariesSinceLastUserMessage], with payloads.
+  Iterable<ToolCallState> toolsSinceLastUserMessage() sync* {
+    for (var i = _lastUserMessageIndex() + 1; i < entries.length; i++) {
+      final tool = entries[i].tool;
+      if (tool != null) yield payloadOrSummary(tool)!;
+    }
+  }
+
+  /// Index of the newest user bubble, or -1 when the window holds none (so
+  /// the turn is "everything mounted").
+  int _lastUserMessageIndex() {
+    for (var i = entries.length - 1; i >= 0; i--) {
+      final m = entries[i].message;
+      if (m != null && m.role == MessageRole.user) return i;
+    }
+    return -1;
+  }
+
+  /// True when this turn already produced visible progress (answer / tools).
+  /// The live buffers are the caller's, so they are passed in.
+  bool turnHasProgress({required bool hasLiveText}) {
+    for (var i = entries.length - 1; i >= 0; i--) {
+      final m = entries[i].message;
+      if (m != null && m.role == MessageRole.user) break;
+      if (m != null &&
+          m.role == MessageRole.assistant &&
+          m.content.trim().isNotEmpty) {
+        return true;
+      }
+      if (entries[i].tool != null) return true;
+    }
+    return hasLiveText;
+  }
+
+  /// True when the agent already posted a visible answer this turn.
+  bool turnHasAssistantReply({required bool hasLiveAnswer}) {
+    if (hasLiveAnswer) return true;
+    for (var i = entries.length - 1; i >= 0; i--) {
+      final m = entries[i].message;
+      if (m != null && m.role == MessageRole.user) break;
+      if (m != null &&
+          m.role == MessageRole.assistant &&
+          m.content.trim().isNotEmpty) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /// The trailing user bubble, if the window ends on one.
+  ///
+  /// A tool row or an assistant answer after it means the host did receive
+  /// it, so there is nothing to recover; a system row (a thought, a turn
+  /// footer) says nothing either way and is stepped over.
+  ChatMessage? trailingUserMessage() {
+    for (var i = entries.length - 1; i >= 0; i--) {
+      final e = entries[i];
+      if (e.tool != null) return null;
+      final m = e.message;
+      if (m == null) continue;
+      if (m.role == MessageRole.system) continue;
+      if (m.role == MessageRole.assistant) return null;
+      if (m.role == MessageRole.user) return m;
+    }
+    return null;
+  }
+
+  /// The trailing *run* of user bubbles, newest first.
+  ///
+  /// The walk used to stop at the first non-empty assistant message and skip
+  /// everything else on the way, so a turn the agent answered with tool calls
+  /// alone — no text to stop on — was invisible, and every question before it
+  /// was force-resent as well. Any progress recorded after a user message
+  /// means the host did receive it.
+  List<ChatMessage> trailingUserRun() {
+    final lost = <ChatMessage>[];
+    for (var i = entries.length - 1; i >= 0; i--) {
+      final entry = entries[i];
+      if (entry.tool != null) break;
+      final m = entry.message;
+      if (m == null) continue;
+      if (m.role != MessageRole.user) break;
+      lost.add(m);
+    }
+    return lost;
+  }
+
   /// The message row for [messageId], if the window holds one.
   ChatMessage? messageFor(String messageId) {
     for (final e in entries) {

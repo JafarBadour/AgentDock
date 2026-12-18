@@ -1,3 +1,30 @@
+/// One chat's live agent session: the transport, the turn, and everything
+/// that has to survive the screen being closed.
+///
+/// The runtime is the orchestrator. Four components under it own the state
+/// that used to be interleaved here, and each can be tested without a host,
+/// a socket or a screen:
+///
+///  * [OutboundQueue] — what this device still owes the host. The queue, the
+///    delivered-id ledger, reconcile, drain, requeue and trailing recovery.
+///    It reaches back through [OutboundQueueHost], which this class
+///    implements: claim the turn, send a prompt, move a row in or out of the
+///    transcript.
+///  * [TurnState] — where the chat stands. The four busy-chrome flags as one
+///    state with named transitions, plus the overlays that coexist with any
+///    of them (reconnecting, the host having stopped the agent, the stale-
+///    running and Stop-grace watchdog flags).
+///  * [TranscriptBuffer] — the mounted tail: rows, byte budget, tool index
+///    and payload cache. No transport, no timers.
+///  * [ReconnectPolicy] — how hard to dial, shared with
+///    [AdsmBridgePool.acquire] so there is one answer for the whole app.
+///
+/// What stays here is what needs all four at once: driving a prompt to the
+/// host and surviving its failures, routing the ACP event stream, the busy
+/// watchdog's timer, the streaming assistant/thought buffers and their
+/// checkpoints, reconnect, and the model/permission toolbar state.
+library;
+
 import 'dart:async';
 import 'dart:convert';
 import 'dart:math';
@@ -270,66 +297,20 @@ class ChatSessionRuntime extends ChangeNotifier implements OutboundQueueHost {
 
   /// Live code churn from edit/write tools since local midnight.
   CodeChangeStats get codeDelta =>
-      CodeChangeStats.fromTools(_toolsSinceStartOfLocalDay());
+      CodeChangeStats.fromTools(_transcript.toolsSinceStartOfLocalDay());
 
   /// Code churn for the open turn (since last user message).
   CodeChangeStats get turnCodeDelta =>
-      CodeChangeStats.fromTools(_toolsSinceLastUserMessage());
+      CodeChangeStats.fromTools(_transcript.toolsSinceLastUserMessage());
 
   /// Latest ACP context-window reading (`usage_update`).
   int? usageTokensUsed;
   int? usageContextSize;
 
   /// Cheap explore chip — summaries only (no raw I/O re-scan).
-  ExploreStats get turnExploreStats =>
-      ExploreStats.fromTools(_toolSummariesSinceLastUserMessage());
-
-  Iterable<ToolCallState> _toolsSinceStartOfLocalDay() sync* {
-    final start = DateTime(
-      DateTime.now().year,
-      DateTime.now().month,
-      DateTime.now().day,
-    );
-    for (final e in entries) {
-      final tool = e.tool;
-      if (tool == null) continue;
-      final at = e.createdAt;
-      if (at != null && at.isBefore(start)) continue;
-      yield _payloadOrSummary(tool)!;
-    }
-  }
-
-  /// Reads + searches since the last user message (current turn).
-  /// Uses UI summaries — enough for explore chips without decoding payloads.
-  Iterable<ToolCallState> _toolSummariesSinceLastUserMessage() sync* {
-    var start = 0;
-    for (var i = entries.length - 1; i >= 0; i--) {
-      final m = entries[i].message;
-      if (m != null && m.role == MessageRole.user) {
-        start = i + 1;
-        break;
-      }
-    }
-    for (var i = start; i < entries.length; i++) {
-      final tool = entries[i].tool;
-      if (tool != null) yield tool;
-    }
-  }
-
-  Iterable<ToolCallState> _toolsSinceLastUserMessage() sync* {
-    var start = 0;
-    for (var i = entries.length - 1; i >= 0; i--) {
-      final m = entries[i].message;
-      if (m != null && m.role == MessageRole.user) {
-        start = i + 1;
-        break;
-      }
-    }
-    for (var i = start; i < entries.length; i++) {
-      final tool = entries[i].tool;
-      if (tool != null) yield _payloadOrSummary(tool)!;
-    }
-  }
+  ExploreStats get turnExploreStats => ExploreStats.fromTools(
+    _transcript.toolSummariesSinceLastUserMessage(),
+  );
 
   Chat? chatMeta;
 
@@ -450,11 +431,6 @@ class ChatSessionRuntime extends ChangeNotifier implements OutboundQueueHost {
 
   /// Ask-mode tool approval waiting for the user on this device.
   PendingPermissionRequest? pendingPermission;
-
-  /// The full tool (payloads and all) when the buffer still has it cached,
-  /// else the UI summary; the code/explore stats need the payloads.
-  ToolCallState? _payloadOrSummary(ToolCallState? tool) =>
-      _transcript.payloadOrSummary(tool);
 
   void hydrateFromMessages(List<ChatMessage> messages) =>
       hydrateParsed(parseTranscriptRows(messages));
@@ -896,24 +872,8 @@ class ChatSessionRuntime extends ChangeNotifier implements OutboundQueueHost {
     notifyListeners();
   }
 
-  /// The trailing user bubble, if the transcript ends on one.
-  ///
-  /// A tool row or an assistant answer after it means the host did receive it,
-  /// so there is nothing to recover; a system row (a thought, a turn footer)
-  /// says nothing either way and is stepped over.
   @override
-  ChatMessage? trailingUserMessage() {
-    for (var i = entries.length - 1; i >= 0; i--) {
-      final e = entries[i];
-      if (e.tool != null) return null;
-      final m = e.message;
-      if (m == null) continue;
-      if (m.role == MessageRole.system) continue;
-      if (m.role == MessageRole.assistant) return null;
-      if (m.role == MessageRole.user) return m;
-    }
-    return null;
-  }
+  ChatMessage? trailingUserMessage() => _transcript.trailingUserMessage();
 
   /// If the transcript ends on a user bubble the host never took, re-queue it
   /// once; see [OutboundQueue.recoverTrailingUserPromptIfStuck].
@@ -968,26 +928,8 @@ class ChatSessionRuntime extends ChangeNotifier implements OutboundQueueHost {
     }
   }
 
-  /// The trailing run of user bubbles, newest first.
-  ///
-  /// Only the trailing run counts. The walk used to stop at the first
-  /// non-empty assistant message and skip everything else on the way, so a
-  /// turn the agent answered with tool calls alone — no text to stop on — was
-  /// invisible, and every question before it was force-resent as well. Any
-  /// progress recorded after a user message means the host did receive it.
   @override
-  List<ChatMessage> trailingUserRun() {
-    final lost = <ChatMessage>[];
-    for (var i = entries.length - 1; i >= 0; i--) {
-      final entry = entries[i];
-      if (entry.tool != null) break;
-      final m = entry.message;
-      if (m == null) continue;
-      if (m.role != MessageRole.user) break;
-      lost.add(m);
-    }
-    return lost;
-  }
+  List<ChatMessage> trailingUserRun() => _transcript.trailingUserRun();
 
   /// The app is going into the background — stop fighting for a socket the OS
   /// is about to kill. For durable sessions the host agent keeps the turn.
@@ -1981,36 +1923,16 @@ class ChatSessionRuntime extends ChangeNotifier implements OutboundQueueHost {
   }
 
   /// True when this turn already produced visible progress (answer / tools).
-  bool get _turnHasProgress {
-    for (var i = entries.length - 1; i >= 0; i--) {
-      final m = entries[i].message;
-      if (m != null && m.role == MessageRole.user) break;
-      if (m != null &&
-          m.role == MessageRole.assistant &&
-          m.content.trim().isNotEmpty) {
-        return true;
-      }
-      if (entries[i].tool != null) return true;
-    }
-    if (assistantBuffer.trim().isNotEmpty) return true;
-    if (thoughtBuffer.trim().isNotEmpty) return true;
-    return false;
-  }
+  /// Text still in the live buffers counts: the user can read it.
+  bool get _turnHasProgress => _transcript.turnHasProgress(
+    hasLiveText:
+        assistantBuffer.trim().isNotEmpty || thoughtBuffer.trim().isNotEmpty,
+  );
 
   /// True when the agent already posted a visible answer this turn.
-  bool get _turnHasAssistantReply {
-    if (assistantBuffer.trim().isNotEmpty) return true;
-    for (var i = entries.length - 1; i >= 0; i--) {
-      final m = entries[i].message;
-      if (m != null && m.role == MessageRole.user) break;
-      if (m != null &&
-          m.role == MessageRole.assistant &&
-          m.content.trim().isNotEmpty) {
-        return true;
-      }
-    }
-    return false;
-  }
+  bool get _turnHasAssistantReply => _transcript.turnHasAssistantReply(
+    hasLiveAnswer: assistantBuffer.trim().isNotEmpty,
+  );
 
   Future<void> _clearStickyBusyAfterLostHost({
     required String reason,
