@@ -62,16 +62,49 @@ class BackgroundKeepAlive {
     return prefs.getBool(prefKey) ?? true;
   }
 
-  Future<void> setEnabled(bool enabled) async {
+  /// Apply the "Run in background" setting; true when it is really in effect.
+  ///
+  /// Turning it on can fail — a denied notification permission or an OEM that
+  /// refuses the foreground service. The Settings switch used to flip to On
+  /// regardless, so the user believed agents would survive a home-button press
+  /// when nothing was holding the process.
+  Future<bool> setEnabled(bool enabled) async {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setBool(prefKey, enabled);
     if (enabled) {
-      await ensureRunning();
-    } else if (_vpnLabel == null) {
+      return ensureRunning();
+    }
+    if (_vpnLabel == null) {
       await release();
     } else {
       // VPN tunnel still needs the foreground service.
       await hold(sessionCount: _sessionCount);
+    }
+    return true;
+  }
+
+  /// True when the OS will let us show the persistent notification.
+  Future<bool> hasNotificationPermission() async {
+    if (!isMobile) return true;
+    try {
+      final permission =
+          await FlutterForegroundTask.checkNotificationPermission();
+      return permission == NotificationPermission.granted;
+    } catch (e) {
+      SafeLog.d('notification permission check failed', e);
+      return false;
+    }
+  }
+
+  /// Ask for the notification permission the foreground service needs.
+  Future<bool> requestNotificationPermission() async {
+    if (!isMobile) return true;
+    try {
+      final result = await FlutterForegroundTask.requestNotificationPermission();
+      return result == NotificationPermission.granted;
+    } catch (e) {
+      SafeLog.d('notification permission request failed', e);
+      return false;
     }
   }
 
@@ -177,14 +210,23 @@ class BackgroundKeepAlive {
         );
       }
       if (result is ServiceRequestFailure) {
-        SafeLog.d('foreground keep-alive failed', result.error);
+        // Why "Run in background" can read Off right after the user set it.
+        SafeLog.event(
+          'keepalive.refused',
+          fields: {'sessions': sessionCount, 'vpn': _vpnLabel != null},
+          error: result.error,
+        );
         _holding = false;
         return false;
       }
       _holding = true;
       return true;
     } catch (e) {
-      SafeLog.d('foreground keep-alive start error', e);
+      SafeLog.event(
+        'keepalive.start.failed',
+        fields: {'sessions': sessionCount},
+        error: e,
+      );
       _holding = false;
       return false;
     }
