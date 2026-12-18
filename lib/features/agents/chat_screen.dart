@@ -40,8 +40,7 @@ import '../connect/claude_login_sheet.dart';
 import '../connect/codex_login_sheet.dart';
 import 'model_picker_sheet.dart';
 import 'project_files_screen.dart';
-import 'transcript_blocks.dart';
-import 'transcript_snapshot.dart';
+import 'transcript_publisher.dart';
 import 'transcript_view.dart';
 import 'voice_dictation_controller.dart';
 import '../../services/transcript_budget.dart';
@@ -115,15 +114,12 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
   /// Streaming invalidates the small status labels ([_chromeUiEpoch]) far
   /// more often than the Scaffold chrome around the transcript
   /// ([_transcriptUiEpoch]: queue bar, permission prompt, error banners).
-  /// The list itself listens to [_transcriptN] only.
+  /// The list itself listens to [TranscriptPublisher.snapshot] only.
   final ValueNotifier<int> _chromeUiEpoch = ValueNotifier(0);
   final ValueNotifier<int> _transcriptUiEpoch = ValueNotifier(0);
 
-  /// What the transcript list paints. Only [TranscriptView] listens, so a
-  /// stream flush never rebuilds the chrome around it.
-  final ValueNotifier<TranscriptSnapshot> _transcriptN = ValueNotifier(
-    TranscriptSnapshot.empty,
-  );
+  /// Fingerprint, memoized blocks and the snapshot the list paints.
+  final TranscriptPublisher _publisher = TranscriptPublisher();
   final TranscriptController _transcriptCtl = TranscriptController();
   final ValueNotifier<({bool streaming, bool connected, int queuedCount})>
   _composerRuntimeN = ValueNotifier((
@@ -135,14 +131,6 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
   int _lastOutboundQueueLen = 0;
   int _messageCount = 0;
   bool _compressing = false;
-
-  /// Memoized [buildTranscriptBlocks] result (keyed on the cheap fingerprint).
-  List<ChatBlock>? _cachedBlocks;
-  String? _blocksCacheKey;
-
-  /// Fingerprint of transcript content; activity-only changes skip list rebuild.
-  String _lastTranscriptFp = '';
-
   /// Press-to-talk dictation: every `_voice*` field and the start/release
   /// race it arbitrates now live here.
   late final VoiceDictationController _voice;
@@ -324,26 +312,6 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
     // frames. Connect happens on send or an explicit Connect tap.
   }
 
-  List<ChatBlock> _blocksForMemoized(
-    List<TranscriptEntry> entries, {
-    bool openTurnActive = false,
-  }) {
-    final key = transcriptBlocksCacheKey(
-      entries,
-      openTurnActive: openTurnActive,
-    );
-    if (_cachedBlocks != null && _blocksCacheKey == key) {
-      return _cachedBlocks!;
-    }
-    final blocks = buildTranscriptBlocks(
-      entries,
-      openTurnActive: openTurnActive,
-    );
-    _cachedBlocks = blocks;
-    _blocksCacheKey = key;
-    return blocks;
-  }
-
   /// While the transcript is on screen the user is by definition seeing it, so
   /// keep the read watermark moving. Debounced: a streaming turn notifies far
   /// too often to write on every tick.
@@ -448,7 +416,10 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
     runtime.addListener(_runtimeListener!);
     _lastOutboundQueueLen = runtime.outboundQueue.length;
     _syncComposerRuntime(runtime);
-    _lastTranscriptFp = _transcriptContentFingerprint(runtime);
+    _publisher.lastFingerprint = _publisher.fingerprintOf(
+      RuntimeTranscriptSource(runtime),
+      dbEntryCount: _dbEntries.length,
+    );
     _publishTranscript();
     _chromeUiEpoch.value++;
     _transcriptUiEpoch.value++;
@@ -516,38 +487,15 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
       _ => '',
     };
   }
-
-  String _transcriptContentFingerprint(ChatSessionRuntime? runtime) {
-    if (runtime == null) {
-      return 'db:${_dbEntries.length}';
-    }
-    final tools = <String>[];
-    for (final e in runtime.entries) {
-      final t = e.tool;
-      if (t == null || !t.isActive) continue;
-      // Bucket output length so stdout growth does not thrash the list.
-      final outBucket = (t.rawOutput?.length ?? 0) >> 12; // 4 KiB buckets
-      tools.add('${t.toolCallId}:${t.status}:$outBucket');
-      if (tools.length >= 8) break;
-    }
-    return [
-      runtime.entries.length,
-      runtime.outboundQueue.length,
-      runtime.liveAssistantMessageId ?? '',
-      runtime.assistantBuffer.length >> 5, // 32-char buckets
-      runtime.thoughtBuffer.length >> 5,
-      runtime.isWorking ? 1 : 0,
-      runtime.pendingPermission?.requestId ?? '',
-      tools.join(','),
-    ].join('|');
-  }
-
   void _flushRuntimeUi() {
     if (!mounted || !_runtimeUiDirty) return;
     _runtimeUiDirty = false;
-    final fp = _transcriptContentFingerprint(_runtime);
-    if (fp != _lastTranscriptFp) {
-      _lastTranscriptFp = fp;
+    final fp = _publisher.fingerprintOf(
+      _transcriptSource,
+      dbEntryCount: _dbEntries.length,
+    );
+    if (fp != _publisher.lastFingerprint) {
+      _publisher.lastFingerprint = fp;
       _publishTranscript();
       // Chrome that mirrors transcript state (queue bar, permission prompt,
       // error banners) — cheap Scaffold rebuild, never the list itself.
@@ -564,42 +512,27 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
   /// Session closed — paint the SQLite transcript instead.
   void _dropRuntime() {
     _runtime = null;
-    _lastTranscriptFp = '';
+    _publisher.lastFingerprint = '';
     _publishTranscript();
+  }
+
+  /// The live session as the publisher sees it, or null when offline.
+  TranscriptSource? get _transcriptSource {
+    final runtime = _runtime;
+    return runtime == null ? null : RuntimeTranscriptSource(runtime);
   }
 
   /// Build the immutable picture the list paints and hand it to the view.
   void _publishTranscript() {
     if (!mounted) return;
-    final runtime = _runtime;
-    final queue = runtime?.outboundQueue ?? const <ChatMessage>[];
-    final queuedIds = {for (final m in queue) m.id};
-    // Queued messages live in the DB but stay out of [entries] until promoted,
-    // so filter defensively in case a stale row is still present.
-    final rawEntries = runtime?.entries ?? _dbEntries;
-    final liveAssistantId = runtime?.liveAssistantMessageId;
-    final filtered = [
-      for (final e in rawEntries)
-        if (e.messageId == null ||
-            (!queuedIds.contains(e.messageId) &&
-                e.messageId != liveAssistantId))
-          e,
-    ];
-    final entries = entriesByTime(filtered);
-    final streaming = runtime?.isWorking ?? false;
-    final blocks = _blocksForMemoized(entries, openTurnActive: streaming);
-    final next = TranscriptSnapshot(
-      blocks: blocks,
-      liveThinking: runtime?.thoughtBuffer ?? '',
-      liveAssistant: runtime?.assistantBuffer ?? '',
-      liveAssistantId: liveAssistantId,
-      streaming: streaming,
-      queued: queue.isEmpty ? const [] : List<ChatMessage>.from(queue),
+    _publisher.publish(
+      source: _transcriptSource,
+      dbEntries: _dbEntries,
       hasMoreOlder: _hasMoreOlderArchive,
       loadingOlder: _loadingOlderHistory,
     );
-    _transcriptN.value = next;
   }
+
 
   Future<void> _prefetchModelCatalogIfNeeded(
     ChatSessionRuntime runtime, {
@@ -1701,7 +1634,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
     _runtimeUiCoalesce?.cancel();
     _chromeUiEpoch.dispose();
     _transcriptUiEpoch.dispose();
-    _transcriptN.dispose();
+    _publisher.dispose();
     _transcriptCtl.dispose();
     _composerRuntimeN.dispose();
     _connectingN.dispose();
@@ -1753,7 +1686,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
 
     // Scaffold chrome rebuilds on [_transcriptUiEpoch] (content changes,
     // ≤3 Hz); status labels on [_chromeUiEpoch]. The transcript list is a
-    // [TranscriptView] fed by [_transcriptN] and never rebuilt from here.
+    // [TranscriptView] fed by [TranscriptPublisher] and never rebuilt here.
     final Widget shell = ListenableBuilder(
       listenable: _transcriptUiEpoch,
       child: _buildComposer(),
@@ -2280,7 +2213,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
                 ),
               Expanded(
                 child: TranscriptView(
-                  snapshot: _transcriptN,
+                  snapshot: _publisher.snapshot,
                   controller: _transcriptCtl,
                   resolveToolDetails: _resolveToolGroupDetails,
                   onLoadOlder: _loadOlderHistoryChunk,
