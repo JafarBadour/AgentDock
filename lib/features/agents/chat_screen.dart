@@ -24,12 +24,14 @@ import '../../services/chat_connect_coordinator.dart';
 import '../../services/chat_session_runtime.dart';
 import '../../services/cursor_acp_service.dart';
 import '../../services/ssh_service.dart';
+import 'agent_activity_label.dart';
 import 'agent_activity_strip.dart';
 import '../archon/archon_voice_bar.dart';
 import 'agent_setup_guide.dart';
 import 'agent_status_indicators.dart';
 import 'chat_composer.dart';
 import 'chat_connection_banner.dart';
+import 'chat_connection_sheet.dart';
 import 'chat_title_bar.dart';
 import 'chat_toolbar_row.dart';
 import 'composer_model_footer.dart';
@@ -877,87 +879,23 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
     final chat = _chat;
     if (host == null || chat == null || !mounted) return;
 
-    final action = await showModalBottomSheet<String>(
-      context: context,
-      showDragHandle: true,
-      builder: (ctx) {
-        final status = _connectStatus;
-        return SafeArea(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              ListTile(
-                title: Text(
-                  connecting
-                      ? (status ?? 'Connecting…')
-                      : connected
-                      ? 'Agent connected'
-                      : 'Agent disconnected',
-                ),
-                subtitle: Text(host.displayLabel),
-              ),
-              if (connecting)
-                ListTile(
-                  leading: Icon(
-                    Icons.stop_circle_outlined,
-                    color: Theme.of(ctx).colorScheme.error,
-                  ),
-                  title: const Text('Cancel connecting'),
-                  onTap: () => Navigator.pop(ctx, 'cancel'),
-                ),
-              if (!connected && !connecting)
-                ListTile(
-                  leading: const Icon(Icons.link),
-                  title: const Text('Connect'),
-                  onTap: () => Navigator.pop(ctx, 'connect'),
-                ),
-              if (connected)
-                ListTile(
-                  leading: const Icon(Icons.link_off),
-                  title: const Text('Disconnect this chat'),
-                  onTap: () => Navigator.pop(ctx, 'disconnect'),
-                ),
-              ListTile(
-                leading: const Icon(Icons.restart_alt),
-                title: const Text('Force reconnect'),
-                subtitle: const Text(
-                  'Drops the SSH bridge and attaches again — the agent '
-                  'keeps running on the host',
-                ),
-                onTap: () => Navigator.pop(ctx, 'force_reconnect'),
-              ),
-              ListTile(
-                leading: const Icon(Icons.refresh),
-                title: const Text('Start a new session'),
-                subtitle: const Text(
-                  'Fresh ACP session so newly added MCP tools attach',
-                ),
-                onTap: () => Navigator.pop(ctx, 'new_session'),
-              ),
-              ListTile(
-                leading: Icon(
-                  Icons.power_settings_new,
-                  color: Theme.of(ctx).colorScheme.error,
-                ),
-                title: const Text('Turn off ADSM'),
-                subtitle: const Text('Stops the daemon on this host'),
-                onTap: () => Navigator.pop(ctx, 'stop_adsm'),
-              ),
-            ],
-          ),
-        );
-      },
+    final action = await showChatConnectionSheet(
+      context,
+      connecting: connecting,
+      connected: connected,
+      hostLabel: host.displayLabel,
+      status: _connectStatus,
     );
     if (!mounted || action == null) return;
 
     switch (action) {
-      case 'cancel':
+      case ChatConnectionAction.cancel:
         _cancelConnect();
-      case 'connect':
+      case ChatConnectionAction.connect:
         unawaited(_ensureAcp());
-      case 'force_reconnect':
+      case ChatConnectionAction.forceReconnect:
         unawaited(_forceReconnect());
-      case 'disconnect':
+      case ChatConnectionAction.disconnect:
         _cancelConnect();
         await ref.read(activeAcpSessionsProvider.notifier).close(chat.id);
         if (mounted) {
@@ -967,30 +905,12 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
             _error = null;
           });
         }
-      case 'new_session':
+      case ChatConnectionAction.newSession:
         unawaited(_startFreshSession());
-      case 'stop_adsm':
-        final ok = await showDialog<bool>(
-          context: context,
-          builder: (ctx) => AlertDialog(
-            title: const Text('Turn off ADSM?'),
-            content: Text(
-              'Stops the ADSM daemon on ${host.displayLabel}. '
-              'Open chats disconnect until you reconnect.',
-            ),
-            actions: [
-              TextButton(
-                onPressed: () => Navigator.pop(ctx, false),
-                child: const Text('Cancel'),
-              ),
-              FilledButton(
-                onPressed: () => Navigator.pop(ctx, true),
-                child: const Text('Turn off'),
-              ),
-            ],
-          ),
-        );
-        if (ok != true || !mounted) return;
+      case ChatConnectionAction.stopAdsm:
+        if (!await confirmStopAdsm(context, host.displayLabel) || !mounted) {
+          return;
+        }
         _cancelConnect();
         try {
           await ref.read(activeAcpSessionsProvider.notifier).close(chat.id);
@@ -1945,7 +1865,6 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
                   onDismiss: () =>
                       _dismissError(runtime: showGuide ? null : runtime),
                 ),
-
               Expanded(
                 child: TranscriptView(
                   snapshot: _publisher.snapshot,
@@ -1965,7 +1884,13 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
                         return const SizedBox.shrink();
                       }
                       return AgentActivityStrip(
-                        label: _buildStreamingActivityLabel(theme, rt),
+                        label: streamingActivityLabel(
+                          theme: theme,
+                          explore: rt.turnExploreStats,
+                          active: rt.activeToolSummaries,
+                          activityLabel: rt.activityLabel,
+                          sendingToHost: rt.sendingToHost,
+                        ),
                       );
                     },
                   ),
@@ -2012,65 +1937,6 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
       host: mentionHost,
       rootPath: mentionRoot,
       child: droppable,
-    );
-  }
-
-  Widget _buildStreamingActivityLabel(ThemeData theme, ChatSessionRuntime rt) {
-    final explore = rt.turnExploreStats;
-    final style = theme.textTheme.bodyMedium?.copyWith(
-      color: theme.colorScheme.onSurfaceVariant,
-      fontWeight: FontWeight.w500,
-      fontFeatures: const [FontFeature.tabularFigures()],
-    );
-    final active = rt.activeToolSummaries;
-    final polling = [
-      for (final t in active)
-        if (t.isPollingWait) t,
-    ];
-    final act = rt.activityLabel;
-    if (polling.isNotEmpty) {
-      final label = '${polling.first.displayTitle} · Polling';
-      final text = label.endsWith('…') || label.endsWith('...')
-          ? label
-          : '$label…';
-      return Text(
-        text,
-        maxLines: 1,
-        overflow: TextOverflow.ellipsis,
-        style: style,
-      );
-    }
-    if (explore.isNotEmpty) {
-      return ExploreStatsLabel(
-        files: explore.fileCount,
-        searches: explore.searchCount,
-        style: style,
-        showEllipsis: true,
-      );
-    }
-    final String label;
-    if (rt.sendingToHost) {
-      label = act?.isNotEmpty == true ? act! : 'Sending to host…';
-    } else if (act != null && act.isNotEmpty) {
-      label = act;
-    } else if (active.length == 1) {
-      label = active.first.displayTitle;
-    } else if (active.length > 1) {
-      final agents = active.where((t) => t.isSubagent).length;
-      label = agents == active.length
-          ? '$agents subagents working'
-          : 'Working · ${active.length} tools';
-    } else {
-      label = 'Thinking';
-    }
-    final text = label.endsWith('…') || label.endsWith('...')
-        ? label
-        : '$label…';
-    return Text(
-      text,
-      maxLines: 1,
-      overflow: TextOverflow.ellipsis,
-      style: style,
     );
   }
 
