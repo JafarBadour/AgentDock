@@ -130,7 +130,11 @@ class MultiDeviceTest(unittest.IsolatedAsyncioTestCase):
         await self.daemon._worker_emit(
             {"chatId": "c1", "kind": "turn_complete", "reason": "end_turn"}
         )
-        kinds = [m["params"]["kind"] for m in chat_list.lines]
+        kinds = [
+            m["params"]["kind"]
+            for m in chat_list.lines
+            if m.get("method") == "event"
+        ]
         self.assertEqual(kinds, ["turn_complete"])
 
 

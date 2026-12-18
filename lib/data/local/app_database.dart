@@ -1880,6 +1880,37 @@ GROUP BY m.chat_id
     };
   }
 
+  /// Record what the host last said about [chatId], and when it said it.
+  ///
+  /// The agents list used to derive "working" from an in-memory runtime alone,
+  /// so a chat nobody had opened on this device read idle while its agent was
+  /// running — the one view a many-agents product cannot have wrong. The host
+  /// already says so on the digest link's `tick`; this is where it lands.
+  ///
+  /// [asOf] is folded into the existing `status` column as `running@<iso>`
+  /// rather than given a column of its own: a schema migration for a value
+  /// that is worthless the moment it is stale is a poor trade, and the chats
+  /// table has had fifteen bare `ALTER TABLE`s already. [Chat.fromMap] splits
+  /// it back off, and anything that does not know about the suffix reads the
+  /// status it always did.
+  ///
+  /// Writes only the status column: `updated_at` is the activity clock the
+  /// agents list sorts by and `mergeSessionState` arbitrates on, and a status
+  /// beat every ten seconds must not touch it.
+  Future<void> updateChatStatus(
+    String chatId,
+    ChatStatus status, {
+    DateTime? asOf,
+  }) async {
+    final db = await database;
+    await db.update(
+      'chats',
+      {'status': encodeChatStatus(status, asOf)},
+      where: 'id = ?',
+      whereArgs: [chatId],
+    );
+  }
+
   Future<void> setJournalOffset(String chatId, int offset) async {
     final db = await database;
     await db.update(
