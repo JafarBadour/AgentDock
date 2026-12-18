@@ -319,5 +319,122 @@ class DaemonTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.build().survey(T0).worth_waking)
 
 
+class WakeLoopIsStartedTest(unittest.IsolatedAsyncioTestCase):
+    """Nothing used to start the loop.
+
+    `archon schedule` wrote rows, `archon due` read them, and no process ever
+    acted on either — so the skill's promise of waking on a timer was
+    prompt-level fiction. ADSM starts it now, on the one host Archon lives on.
+    """
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        patch = mock.patch.dict(os.environ, {"HOME": self._tmp.name})
+        patch.start()
+        self.addCleanup(patch.stop)
+        from adsm import paths as adsm_paths
+        from adsm.daemon import Daemon
+
+        adsm_paths.ensure_layout()
+        self.adsm_paths = adsm_paths
+        self.adsm = Daemon()
+        self.addCleanup(self._cancel)
+
+    def _cancel(self) -> None:
+        task = self.adsm._archon_wake_task
+        if task is not None:
+            task.cancel()
+
+    def _place_archon(self) -> None:
+        from archon import CHAT_ID
+
+        self.adsm_paths.agent_record_path(CHAT_ID).write_text(
+            json.dumps({"id": CHAT_ID, "provider": "claude"}), encoding="utf-8"
+        )
+
+    async def test_a_host_without_archon_starts_no_loop(self) -> None:
+        # Every host runs ADSM; only one runs Archon. Surveying agents that
+        # are not Archon's to manage, on a host with no Archon chat to prompt,
+        # is a paid turn spent on nothing.
+        self.adsm.start_archon_wake_loop()
+        self.assertIsNone(self.adsm._archon_wake_task)
+
+    async def test_the_loop_runs_where_archon_lives(self) -> None:
+        self._place_archon()
+        self.adsm.start_archon_wake_loop()
+        self.assertIsNotNone(self.adsm._archon_wake_task)
+
+    async def test_starting_twice_does_not_run_two_loops(self) -> None:
+        self._place_archon()
+        self.adsm.start_archon_wake_loop()
+        first = self.adsm._archon_wake_task
+        self.adsm.start_archon_wake_loop()
+        self.assertIs(first, self.adsm._archon_wake_task)
+
+    async def test_a_wake_lands_as_a_prompt_in_archons_own_chat(self) -> None:
+        from archon import CHAT_ID
+        from archon.daemon import Wake
+
+        prompts: list = []
+        ensured: list = []
+
+        async def prompt(params):
+            prompts.append(params)
+            return {"accepted": True}
+
+        async def ensure(params):
+            ensured.append(params)
+            return {}
+
+        with mock.patch.object(self.adsm, "_prompt", prompt), \
+                mock.patch.object(self.adsm, "_ensure", ensure):
+            await self.adsm._archon_wake(
+                Wake(reason="schedule", at=T0, prompt="Scheduled work came due")
+            )
+
+        # No worker for Archon yet: a wake delivered into nothing would be a
+        # wake that silently did nothing at all.
+        self.assertEqual([CHAT_ID], [p["chatId"] for p in ensured])
+        self.assertEqual([CHAT_ID], [p["chatId"] for p in prompts])
+        self.assertEqual("Scheduled work came due", prompts[0]["text"])
+
+
+class ArchonLogReadTest(unittest.IsolatedAsyncioTestCase):
+    """`archon.log` answers the app, on every host it may be asked on."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        patch = mock.patch.dict(os.environ, {"HOME": self._tmp.name})
+        patch.start()
+        self.addCleanup(patch.stop)
+        from adsm import paths as adsm_paths
+        from adsm.daemon import Daemon
+
+        adsm_paths.ensure_layout()
+        self.adsm = Daemon()
+
+    async def test_a_host_without_archon_is_not_given_a_database(self) -> None:
+        # Opening the store creates the folder and an empty database. Doing
+        # that from a log read left an Archon-shaped directory on every host
+        # the app ever asked, and showed an empty log for an Archon that does
+        # not live there.
+        from archon import paths as archon_paths
+
+        answer = await self.adsm._archon_log({"limit": 10})
+        self.assertEqual([], answer["actions"])
+        self.assertFalse(archon_paths.db_path().exists())
+
+    async def test_the_log_comes_back_where_archon_does_run(self) -> None:
+        from archon import paths as archon_paths
+        from archon.store import ArchonStore
+
+        archon_paths.ensure_layout()
+        ArchonStore().record_action("done", target="a", summary="CI green")
+        answer = await self.adsm._archon_log({"limit": 10})
+        self.assertEqual(["done"], [a["command"] for a in answer["actions"]])
+
+
 if __name__ == "__main__":
     unittest.main()

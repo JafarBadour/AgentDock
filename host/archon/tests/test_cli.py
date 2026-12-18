@@ -132,6 +132,58 @@ class ArchonCliTest(unittest.TestCase):
         self.assertTrue(self.run_cli(["cancel", entry])["cancelled"])
         self.assertEqual([], self.run_cli(["pending"])["entries"])
 
+    def test_status_answers_about_the_agent_it_was_asked_about(self) -> None:
+        # The chatId was parsed and then ignored: `status` printed every agent
+        # on the host, so Archon read whichever came first as the answer.
+        listing = {
+            "ok": True,
+            "result": {
+                "agents": [
+                    {"chatId": "other", "status": "running"},
+                    {"chatId": "a", "status": "idle"},
+                ]
+            },
+        }
+        with mock.patch.object(self.cli, "daemon_call", return_value=listing):
+            got = self.run_cli(["status", "a"])
+        self.assertEqual("a", got["result"]["chatId"])
+        self.assertEqual("idle", got["result"]["status"])
+
+    def test_status_for_an_agent_that_is_not_there_says_so(self) -> None:
+        listing = {"ok": True, "result": {"agents": []}}
+        out = io.StringIO()
+        with mock.patch.object(self.cli, "daemon_call", return_value=listing):
+            with redirect_stdout(out):
+                code = self.cli.main(["status", "ghost"])
+        self.assertEqual(1, code)
+        self.assertEqual("no_agent", json.loads(out.getvalue())["error"])
+
+    def test_routes_reports_no_app_from_this_host_alone(self) -> None:
+        # Asking the app whether an app exists can only ever report "no app"
+        # as a failed call, which Archon reads as a broken host.
+        with mock.patch.object(
+            self.cli,
+            "daemon_call",
+            return_value={"ok": True, "result": {"apps": 0}},
+        ):
+            got = self.run_cli(["remote", "routes"])
+        self.assertFalse(got["ok"])
+        self.assertEqual("no_app", got["error"])
+        self.assertEqual(0, got["apps"])
+
+    def test_routes_asks_the_app_once_one_is_connected(self) -> None:
+        hosts = {"ok": True, "result": {"hosts": [{"hostId": "h2"}]}}
+        with mock.patch.object(
+            self.cli,
+            "daemon_call",
+            return_value={"ok": True, "result": {"apps": 1}},
+        ):
+            with mock.patch.object(self.cli, "relay", return_value=hosts):
+                got = self.run_cli(["remote", "routes"])
+        self.assertTrue(got["ok"])
+        self.assertEqual(1, got["apps"])
+        self.assertEqual([{"hostId": "h2"}], got["result"]["hosts"])
+
     def test_every_command_prints_parsable_json(self) -> None:
         # The skill parses stdout; prose mixed in would break Archon's tools.
         self._agent("a", title="Build", permission_ask=False)
@@ -207,14 +259,26 @@ class ActionLogTest(unittest.TestCase):
         self.assertEqual("remote prompt", entry["command"])
         self.assertEqual("hostB/c9", entry["target"])
 
-    def test_remote_read_names_the_agent_it_went_to_look_at(self) -> None:
-        # Plain `read` asks this host's daemon, which holds nothing for a chat
-        # living elsewhere — so taking a remote chat over meant prompting
-        # blind until `remote read` existed.
+    def test_looking_at_an_agent_stays_out_of_the_log(self) -> None:
+        # The Archon tab says reads are left out, and Archon reads on every
+        # wake. `read`, `status` and `remote read` were logged anyway, so the
+        # tab filled with Archon's own housekeeping and buried what it did.
+        self._agent("a", title="Build", permission_ask=False)
+        self.run_cli(["read", "a"])
+        self.run_cli(["status", "a"])
         self.run_cli(["remote", "read", "hostB", "c9", "--tail", "5"])
-        entry = self._log()[0]
-        self.assertEqual("remote read", entry["command"])
-        self.assertEqual("hostB/c9", entry["target"])
+        self.assertEqual([], self._log())
+
+    def test_the_log_is_trimmed_by_the_command_that_writes_it(self) -> None:
+        # Trimming only ever ran inside the wake loop, which nothing started,
+        # so in production the log grew with every command forever.
+        for i in range(8):
+            self.store.record_action("remember", target="user", summary=f"{i}")
+        with mock.patch.object(self.cli, "_LOG_KEEP", 3):
+            self.run_cli(["remember", "user", "newest"])
+        log = self._log()
+        self.assertEqual(3, len(log))
+        self.assertEqual("newest", log[0]["summary"])
 
     def test_host_level_work_is_always_logged(self) -> None:
         # Restarting the user's daemon is their machine, not an agent's chat.
@@ -234,14 +298,6 @@ class ActionLogTest(unittest.TestCase):
         self.run_cli(["remember", "user", "first"])
         self.run_cli(["schedule", "second", "--in", "60"])
         self.assertEqual("schedule", self._log()[0]["command"])
-
-    def test_the_log_is_bounded(self) -> None:
-        for i in range(30):
-            self.store.record_action("remember", target="user", summary=f"{i}")
-        self.store.trim_actions(keep=10)
-        self.assertEqual(10, len(self.store.actions(limit=100)))
-        # The newest survive, not the oldest.
-        self.assertEqual("29", self.store.actions()[0]["summary"])
 
     def test_a_broken_log_never_fails_the_command(self) -> None:
         # Bookkeeping must not turn a working action into a failed one: the

@@ -151,9 +151,21 @@ def _detail(*, target: Optional[str] = None, summary: Optional[str] = None) -> N
 
 
 # Reading is not doing. These answer questions Archon asks itself on every
-# wake, and logging them would bury the things it actually did.
+# wake, and logging them would bury the things it actually did. The Archon tab
+# says reads are left out, so `read`/`status` belong here too — they were being
+# logged, which made the tab disagree with itself.
 _QUIET = frozenset({"log", "agents", "goals", "blocked", "recall", "due",
-                    "pending", "remote routes", "remote agents"})
+                    "pending", "read", "status",
+                    "remote routes", "remote agents", "remote read"})
+
+# What the action log is trimmed to. Trimmed here rather than only in the wake
+# loop: a host whose Archon is only ever spoken to grows the log forever.
+_LOG_KEEP = 2000
+
+# How long `goals` waits for the app to describe the other hosts. It must
+# cover the app's own action budget (45s) plus the trip back, or a reachable
+# fleet reads as an unreachable one.
+_AGENTS_TIMEOUT_SECONDS = 50.0
 
 
 def main(argv: Optional[list[str]] = None) -> int:
@@ -177,12 +189,14 @@ def main(argv: Optional[list[str]] = None) -> int:
     if argv_list[0] not in _QUIET and command not in _QUIET:
         try:
             paths.ensure_layout()
-            ArchonStore().record_action(
+            store = ArchonStore()
+            store.record_action(
                 command,
                 target=_DETAIL.get("target"),
                 summary=_DETAIL.get("summary"),
                 ok=code == 0,
             )
+            store.trim_actions(keep=_LOG_KEEP)
         except Exception:  # noqa: BLE001
             # Never let bookkeeping turn a working command into a failure.
             pass
@@ -283,7 +297,29 @@ def _run(argv: Optional[list[str]] = None) -> int:
 
     if args.cmd == "remote":
         if args.remote_cmd == "routes":
-            _print(relay("routes", timeout=10.0))
+            # Asked of this host's own daemon first. "Can anything route for
+            # me?" is exactly the question an app has to be present to answer,
+            # so asking the app alone could never report the no-app case as
+            # anything but a failed call.
+            local = daemon_call("archon.routes", {}, timeout=10.0)
+            apps = int(((local.get("result") or {}).get("apps") or 0)) if (
+                local.get("ok")
+            ) else 0
+            routes: dict[str, Any] = {"ok": apps > 0, "apps": apps}
+            if apps:
+                answer = relay("routes", timeout=10.0)
+                if answer.get("ok"):
+                    routes["result"] = answer.get("result")
+                else:
+                    routes["error"] = answer.get("error")
+                    routes["message"] = answer.get("message")
+            else:
+                routes["error"] = "no_app"
+                routes["message"] = (
+                    "No AgentHorde app is connected, so I cannot reach other "
+                    "hosts right now."
+                )
+            _print(routes)
             return 0
         if args.remote_cmd == "agents":
             answer = relay("agents")
@@ -348,7 +384,11 @@ def _run(argv: Optional[list[str]] = None) -> int:
         )
         elsewhere: list[dict[str, Any]] = []
         route_error: Optional[str] = None
-        answer = relay("agents", timeout=20.0)
+        # The app probes every host before it answers. It does that in
+        # parallel now, but its own budget is still 45s — asking for an answer
+        # inside 20s reported "could not look" on any fleet the app could
+        # actually reach, and Archon told the user there was nothing to do.
+        answer = relay("agents", timeout=_AGENTS_TIMEOUT_SECONDS)
         if answer.get("ok"):
             for entry in (answer.get("result") or {}).get("agents") or []:
                 if not entry.get("managed"):
@@ -429,9 +469,31 @@ def _run(argv: Optional[list[str]] = None) -> int:
 
     if args.cmd == "status":
         answer = daemon_call("agents.list", {})
-        _detail(target=args.chat_id)
-        _print(answer)
-        return 0 if answer.get("ok") else 1
+        if not answer.get("ok"):
+            _print(answer)
+            return 1
+        # The chatId used to be ignored entirely: `status` printed every agent
+        # on the host, so Archon read whichever one happened to be first as
+        # the answer about the one it asked about.
+        agents = ((answer.get("result") or {}).get("agents")) or []
+        mine = next(
+            (a for a in agents if str(a.get("chatId") or "") == args.chat_id),
+            None,
+        )
+        if mine is None:
+            _print(
+                {
+                    "ok": False,
+                    "error": "no_agent",
+                    "message": (
+                        f"No live agent {args.chat_id} on this host — nothing "
+                        "is running for it right now."
+                    ),
+                }
+            )
+            return 1
+        _print({"ok": True, "result": mine})
+        return 0
 
     if args.cmd == "stop":
         refusal = guarded(args.chat_id)

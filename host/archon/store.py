@@ -24,6 +24,13 @@ KIND_TIMER = "timer"
 KIND_REMINDER = "reminder"
 KIND_JOB = "job"
 
+# Three processes open this file: the `archon` command Archon runs, the wake
+# loop inside the daemon, and `archon.log` answering the app. Without a wait
+# they collide the moment Archon acts while the user is reading its log, and
+# SQLite's answer to that is to fail the whole command with "database is
+# locked" rather than wait a few milliseconds.
+_BUSY_TIMEOUT_SECONDS = 30
+
 
 def now_utc() -> datetime:
     return datetime.now(timezone.utc)
@@ -81,11 +88,22 @@ class ArchonStore:
         with self._connect() as db:
             db.executescript(_SCHEMA)
 
+    @property
+    def path(self) -> Path:
+        return self._path
+
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
-        db = sqlite3.connect(str(self._path))
+        db = sqlite3.connect(str(self._path), timeout=_BUSY_TIMEOUT_SECONDS)
         db.row_factory = sqlite3.Row
         try:
+            # WAL so a wake writing its action row does not block the app
+            # reading the log through the daemon, and vice versa. Set on every
+            # connect because it is a no-op once the file already has it.
+            db.execute("PRAGMA journal_mode=WAL")
+            db.execute(
+                "PRAGMA busy_timeout={}".format(_BUSY_TIMEOUT_SECONDS * 1000)
+            )
             yield db
             db.commit()
         finally:

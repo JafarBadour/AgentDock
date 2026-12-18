@@ -115,6 +115,25 @@ class ArchonStoreTest(unittest.TestCase):
         got = [m["body"] for m in self.store.recall("user", limit=3)]
         self.assertEqual(["fact 7", "fact 8", "fact 9"], got)
 
+    def test_a_reader_and_a_writer_do_not_lock_each_other_out(self) -> None:
+        # Three processes open this file — the `archon` command, the wake loop
+        # and the daemon answering the app's log read. On the default journal
+        # a wake landing while the user read the log failed the whole command
+        # with "database is locked".
+        import sqlite3
+
+        self.store.record_action("done", target="a", summary="CI green")
+        db = sqlite3.connect(str(self.paths.db_path()))
+        self.addCleanup(db.close)
+        self.assertEqual(
+            "wal", db.execute("PRAGMA journal_mode").fetchone()[0].lower()
+        )
+        # A held read transaction must not stop a write landing.
+        db.execute("BEGIN")
+        db.execute("SELECT * FROM actions").fetchall()
+        self.store.record_action("prompt", target="b", summary="ship it")
+        self.assertEqual(2, len(self.store.actions()))
+
     def test_the_store_survives_a_restart(self) -> None:
         from archon.store import ArchonStore
 

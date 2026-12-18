@@ -78,10 +78,22 @@ class Daemon:
         self._global_subscribers: set[asyncio.StreamWriter] = set()
         self._digest_subscribers: set[asyncio.StreamWriter] = set()
         # Apps offering to reach hosts on Archon's behalf, and the calls
-        # waiting on them.
-        self._relay_subscribers: set[asyncio.StreamWriter] = set()
+        # waiting on them. Mapped to the last time each proved it was still a
+        # usable route (subscribe or reply), because a wedged SSH tunnel keeps
+        # accepting writes long after the app behind it stopped answering —
+        # and in insertion order, so the oldest route is offered a call first.
+        self._relay_subscribers: dict[asyncio.StreamWriter, float] = {}
         self._relay_waiters: dict[str, asyncio.Future[dict[str, Any]]] = {}
         self._relay_seq = 0
+        # Call ids must be unique across daemon restarts. The app remembers
+        # which calls it has already performed so a redelivery cannot prompt
+        # an agent twice, and a restarted daemon counting from `relay-1` again
+        # made every call look like one already answered: Archon got "No app
+        # answered within 60s" with the app sitting right there.
+        self._relay_run = os.urandom(4).hex()
+        # Archon's wake loop, on the host Archon lives on (see
+        # _start_archon_wake_loop).
+        self._archon_wake_task: Optional[asyncio.Task] = None
         self._event_log: dict[str, list[dict[str, Any]]] = {}
         # In-flight `rpc.chunk` transfers: (writer_id, req_id) → buffer.
         self._chunk_bufs: dict[tuple[int, Any], dict[str, Any]] = {}
@@ -137,6 +149,7 @@ class Daemon:
 
         self.scheduler.start()
         asyncio.create_task(self._maintenance_loop())
+        self.start_archon_wake_loop()
 
         async with self._server:
             await self._server.serve_forever()
@@ -382,12 +395,12 @@ class Daemon:
         return seq
 
     def _drop_relay(self, writer: asyncio.StreamWriter) -> None:
-        self._relay_subscribers.discard(writer)
+        self._relay_subscribers.pop(writer, None)
 
     def _drop_writer(self, writer: asyncio.StreamWriter) -> None:
         self._global_subscribers.discard(writer)
         self._digest_subscribers.discard(writer)
-        self._relay_subscribers.discard(writer)
+        self._relay_subscribers.pop(writer, None)
         for s in self._subscribers.values():
             s.discard(writer)
         wid = id(writer)
@@ -528,9 +541,9 @@ class Daemon:
             elif method == "archon.relay":
                 result = await self._archon_relay(params)
             elif method == "archon.reply":
-                result = await self._archon_reply(params)
+                result = await self._archon_reply(params, writer)
             elif method == "archon.routes":
-                result = {"apps": len(self._relay_subscribers)}
+                result = self._archon_routes()
             elif method == "archon.log":
                 result = await self._archon_log(params)
             else:
@@ -670,6 +683,47 @@ class Daemon:
         await self._broadcast_chat_changed(chat_id, change)
         return {"ok": True}
 
+    # Archon's wake loop lives in host/archon and reasons only from files on
+    # this disk. What it could never do on its own is *be a process*: nothing
+    # started it, so `archon schedule` wrote rows nobody read and the skill's
+    # promise of waking on a timer was prompt-level fiction. The daemon is the
+    # right host for it — it is already long-lived on the machine Archon runs
+    # on, and it is the only thing that can hand Archon's session a prompt.
+    def start_archon_wake_loop(self) -> None:
+        """Run Archon's wake loop, but only where Archon actually lives."""
+        if self._archon_wake_task is not None:
+            return
+        try:
+            from archon import CHAT_ID as archon_chat_id
+            from archon.daemon import ArchonDaemon
+        except Exception as e:  # noqa: BLE001
+            # A host provisioned before Archon shipped has no package.
+            diag.log(f"Archon wake loop unavailable: {e}")
+            return
+        # Every host runs ADSM; only one runs Archon. Starting the loop on the
+        # others would survey agent records that are not Archon's to manage
+        # and prompt a chat that does not exist there.
+        if not paths.agent_record_path(archon_chat_id).exists():
+            return
+        try:
+            self._archon_wake_task = asyncio.create_task(
+                ArchonDaemon(wake=self._archon_wake).run()
+            )
+        except Exception as e:  # noqa: BLE001
+            diag.log(f"Archon wake loop not started: {e}")
+
+    async def _archon_wake(self, wake: Any) -> None:
+        """Deliver one wake to Archon's own session."""
+        from archon import CHAT_ID as archon_chat_id
+
+        if archon_chat_id not in self.workers:
+            # Nobody has opened Archon's chat since this daemon started. A
+            # wake with no session does nothing at all, so bring it up from
+            # its own record the way a device would — cwd, binary and
+            # provider are all recorded there.
+            await self._ensure({"chatId": archon_chat_id})
+        await self._prompt({"chatId": archon_chat_id, "text": wake.prompt})
+
     # Archon runs on one host but manages agents on all of them. It cannot
     # open an SSH connection to another host itself — the credentials are the
     # user's and live in the app. So the app is the route: it already holds
@@ -680,13 +734,59 @@ class Daemon:
     # which is a normal state to be in at 3am and is reported as such rather
     # than left to hang.
     _RELAY_TIMEOUT_SECONDS = 60.0
+    # Below this an attempt is not worth making: the app still has to reach
+    # another host and get an answer back inside it.
+    _RELAY_MIN_WINDOW_SECONDS = 2.0
+    # A route that has neither re-subscribed nor answered in this long is gone
+    # in every way except its socket. The app re-subscribes on a timer, so a
+    # live one always beats this.
+    _RELAY_SUBSCRIBER_TTL_SECONDS = 300.0
+
+    def _touch_relay(self, writer: asyncio.StreamWriter) -> None:
+        """Mark [writer] as still a usable route for Archon."""
+        if writer in self._relay_subscribers:
+            self._relay_subscribers[writer] = asyncio.get_running_loop().time()
+
+    def _live_relay_subscribers(self) -> list[asyncio.StreamWriter]:
+        """Routes worth offering a call to, oldest first."""
+        now = asyncio.get_running_loop().time()
+        for w in [
+            w
+            for w, seen in self._relay_subscribers.items()
+            if now - seen > self._RELAY_SUBSCRIBER_TTL_SECONDS
+        ]:
+            self._drop_relay(w)
+        return list(self._relay_subscribers)
+
+    def _archon_routes(self) -> dict[str, Any]:
+        """Whether anything can route for Archon right now.
+
+        Answerable without an app, which is the whole point: asking the app
+        whether an app exists can only ever report the no-app case as a failed
+        call, and Archon reads that as a broken host.
+        """
+        apps = len(self._live_relay_subscribers())
+        return {"ok": apps > 0, "apps": apps}
 
     async def _archon_relay(self, params: dict[str, Any]) -> dict[str, Any]:
-        """Ask a live app to do something Archon cannot reach on its own."""
+        """Ask a live app to do something Archon cannot reach on its own.
+
+        Handed to **one** app at a time, falling through to the next if that
+        one cannot be written to or does not answer in its share of the
+        budget. Broadcasting looked cheaper — whoever can do it replies — but
+        every connected app performed the action, so a user with a phone and a
+        laptop open got each of Archon's prompts twice.
+        """
         action = str(params.get("action") or "")
         if not action:
             raise ValueError("action required")
-        if not self._relay_subscribers:
+        payload = params.get("payload") or {}
+        timeout = float(params.get("timeout") or self._RELAY_TIMEOUT_SECONDS)
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+
+        candidates = self._live_relay_subscribers()
+        if not candidates:
             return {
                 "ok": False,
                 "error": "no_app",
@@ -696,51 +796,78 @@ class Daemon:
                 ),
             }
 
-        self._relay_seq += 1
-        call_id = f"relay-{self._relay_seq}"
-        loop = asyncio.get_running_loop()
-        waiter: asyncio.Future[dict[str, Any]] = loop.create_future()
-        self._relay_waiters[call_id] = waiter
+        while candidates:
+            writer = candidates.pop(0)
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                break
+            # Split what is left between the routes still to try, so one
+            # wedged app cannot spend the whole budget by itself.
+            window = min(
+                remaining,
+                max(
+                    remaining / (len(candidates) + 1),
+                    self._RELAY_MIN_WINDOW_SECONDS,
+                ),
+            )
+            answer = await self._offer_relay(writer, action, payload, window)
+            if answer is not None:
+                return answer
 
-        # Offered to every connected app; the first to answer wins. Apps reach
-        # different sets of hosts, so the one that can do it is the one that
-        # replies rather than one picked here blind.
-        event = protocol.event(
-            "", 0, "archon_request",
-            callId=call_id,
-            action=action,
-            payload=params.get("payload") or {},
-        )
-        raw = protocol.encode(event)
-        dead: list[asyncio.StreamWriter] = []
-        for w in list(self._relay_subscribers):
-            try:
-                w.write(raw)
-                await w.drain()
-            except Exception:  # noqa: BLE001
-                dead.append(w)
-        for w in dead:
-            self._drop_relay(w)
+        # Every route died while the call was in flight — a different answer
+        # from "nobody replied", and the one Archon should hear.
         if not self._relay_subscribers:
-            self._relay_waiters.pop(call_id, None)
             return {
                 "ok": False,
                 "error": "no_app",
                 "message": "The app disconnected before it could answer.",
             }
+        return {
+            "ok": False,
+            "error": "timeout",
+            "message": (
+                f"No app answered within {int(timeout)}s — it may have "
+                "lost its connection to that host."
+            ),
+        }
 
-        timeout = float(params.get("timeout") or self._RELAY_TIMEOUT_SECONDS)
+    async def _offer_relay(
+        self,
+        writer: asyncio.StreamWriter,
+        action: str,
+        payload: Any,
+        window: float,
+    ) -> Optional[dict[str, Any]]:
+        """Give one app the call. None means "try the next route".
+
+        A fresh call id per attempt on purpose: a late answer from an app that
+        already ran out of time must not be mistaken for the next app's, and
+        the app's own claim-before-you-act check keys off this id.
+        """
+        self._relay_seq += 1
+        call_id = f"relay-{self._relay_run}-{self._relay_seq}"
+        loop = asyncio.get_running_loop()
+        waiter: asyncio.Future[dict[str, Any]] = loop.create_future()
+        self._relay_waiters[call_id] = waiter
         try:
-            return await asyncio.wait_for(waiter, timeout=timeout)
-        except asyncio.TimeoutError:
-            return {
-                "ok": False,
-                "error": "timeout",
-                "message": (
-                    f"No app answered within {int(timeout)}s — it may have "
-                    "lost its connection to that host."
-                ),
-            }
+            raw = protocol.encode(
+                protocol.event(
+                    "", 0, "archon_request",
+                    callId=call_id,
+                    action=action,
+                    payload=payload,
+                )
+            )
+            try:
+                writer.write(raw)
+                await writer.drain()
+            except Exception:  # noqa: BLE001
+                self._drop_relay(writer)
+                return None
+            try:
+                return await asyncio.wait_for(waiter, timeout=window)
+            except asyncio.TimeoutError:
+                return None
         finally:
             self._relay_waiters.pop(call_id, None)
 
@@ -754,17 +881,28 @@ class Daemon:
 
         def read() -> list[dict[str, Any]]:
             try:
+                from archon import paths as archon_paths
                 from archon.store import ArchonStore
 
+                # Opening the store creates the folder and an empty database.
+                # On a host Archon has never run on that is a lie told in
+                # files — and the app would show an empty log for an Archon
+                # that does not live there.
+                if not archon_paths.db_path().exists():
+                    return []
                 return ArchonStore().actions(limit=limit)
             except Exception:  # noqa: BLE001
-                # Archon may never have run on this host.
                 return []
 
         return {"actions": await asyncio.to_thread(read)}
 
-    async def _archon_reply(self, params: dict[str, Any]) -> dict[str, Any]:
+    async def _archon_reply(
+        self, params: dict[str, Any], writer: asyncio.StreamWriter
+    ) -> dict[str, Any]:
         """An app answering a relayed call."""
+        # Answering proves the route is alive, which is what keeps it from
+        # being expired as stale.
+        self._touch_relay(writer)
         call_id = str(params.get("callId") or "")
         waiter = self._relay_waiters.get(call_id)
         # A second app answering after the first, or answering a call that
@@ -866,8 +1004,11 @@ class Daemon:
                     writer.write(protocol.encode(ev))
             await writer.drain()
         elif params.get("relay"):
-            # An app volunteering as Archon's route to other hosts.
-            self._relay_subscribers.add(writer)
+            # An app volunteering as Archon's route to other hosts. Repeating
+            # it is how the app says it is still there: a tunnel that wedged
+            # still takes writes, so silence is indistinguishable from health
+            # without something the app has to keep doing.
+            self._relay_subscribers[writer] = asyncio.get_running_loop().time()
         elif params.get("digest"):
             self._digest_subscribers.add(writer)
         else:
