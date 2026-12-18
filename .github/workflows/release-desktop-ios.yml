@@ -358,6 +358,8 @@ jobs:
           BUILD_NUMBER: ${{ needs.version.outputs.build-number }}
           NOTARIZED: ${{ needs.macos.outputs.notarized }}
           ANDROID_SIGNED: ${{ needs.android.outputs.signed }}
+          # Relative links are not resolved in a release body, so spell it out.
+          DOCS_URL: ${{ github.server_url }}/${{ github.repository }}/blob/${{ github.ref_name }}/docs/RELEASE.md
         run: |
           set -euo pipefail
           {
@@ -370,7 +372,7 @@ jobs:
               echo "    quarantine flag after unzipping:"
               echo
               echo '    ```bash'
-              echo '    xattr -d com.apple.quarantine /Applications/AgentHorde.app'
+              echo '    xattr -dr com.apple.quarantine /Applications/AgentHorde.app'
               echo '    ```'
               echo
             fi
@@ -388,7 +390,7 @@ jobs:
             echo "- **Linux (Ubuntu)**: \`tar -xzf AgentHorde-$SLUG-linux-x64.tar.gz\` then run \`./agenthorde\`"
             echo "- **iOS**: \`AgentHorde-$SLUG-ios-unsigned.zip\` contains an unsigned \`AgentHorde.app\` — sign with your Apple Developer team in Xcode before installing on a device or submitting to App Store Connect"
             echo
-            echo "Release process, secrets and versioning: [docs/RELEASE.md](docs/RELEASE.md)."
+            echo "Release process, secrets and versioning: [docs/RELEASE.md]($DOCS_URL)."
           } > release-body.md
           cat release-body.md
       - name: Publish release

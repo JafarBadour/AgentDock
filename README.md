@@ -104,7 +104,7 @@ Downloading a macOS build: unless the release says it is notarized, macOS
 quarantines it and reports the app as *"damaged"*. After unzipping:
 
 ```bash
-xattr -d com.apple.quarantine /Applications/AgentHorde.app
+xattr -dr com.apple.quarantine /Applications/AgentHorde.app
 ```
 
 Full process, signing keys and the secrets CI expects:

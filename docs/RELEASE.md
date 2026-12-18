@@ -214,7 +214,7 @@ Until then the release body carries the workaround, because an un-notarized
 build with no instructions just looks broken:
 
 ```bash
-xattr -d com.apple.quarantine /Applications/AgentHorde.app
+xattr -dr com.apple.quarantine /Applications/AgentHorde.app
 ```
 
 The macOS and iOS bundles are archived with `ditto -c -k --keepParent`, not
