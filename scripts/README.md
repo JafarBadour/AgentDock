@@ -62,8 +62,14 @@ of 14 — the installed package then raised `ImportError` on `diag`, `transport`
 `images` or `winproc`, and `ensure-running` reported a daemon that never
 started. `test/adsm_version_sync_test.dart` now pins that loop against
 `host/adsm/*.py`, alongside the app's asset list and its upload list
-(`_bundledAdsmFiles`). Add a module to `host/adsm/` and all four have to learn
-about it; the test says which one did not.
+(`kBundledAdsmFiles` in `lib/services/adsm_bundle.dart`). Add a module to
+`host/adsm/` and all four have to learn about it; the test says which one did
+not.
+
+A module added here also changes the uploaded payload's digest, so run
+`dart run tool/gen_adsm_build.dart` — otherwise `flutter test` fails and, more
+to the point, hosts already running ADSM are judged up to date and never
+receive it.
 
 When the app cannot upload ADSM from its own assets it curls this script
 instead, so a module missing here is a host that cannot be provisioned at all —

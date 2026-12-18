@@ -181,7 +181,13 @@ def _spawn_detached(cmd: list[str], **kwargs) -> None:
 
 async def _status() -> int:
     if not transport.endpoint_exists():
-        print("ADSM not running (no socket)")
+        # Name the build even with nothing listening: "which code is installed
+        # here" is the first question when a daemon will not come up, and the
+        # digest file outlives the process that was meant to report it.
+        print(
+            "ADSM not running (no socket; installed build "
+            f"{paths.read_build('unknown')})"
+        )
         return 1
     try:
         reader, writer = await transport.open_connection()

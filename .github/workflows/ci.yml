@@ -85,6 +85,24 @@ jobs:
               ".github/analysis_baseline.txt to $count so it stays a ratchet."
           fi
 
+      # The ADSM payload digest decides whether a provisioned host is replaced,
+      # so a stale `adsm_build.g.dart` means a change that reaches nobody.
+      # `flutter test` already fails on it (adsm_build_digest_test), but it
+      # fails with a pair of hashes; running the generator says what to do in
+      # one line, and `git diff --exit-code` proves the committed file is the
+      # one the generator produces.
+      - name: ADSM payload digest is current
+        run: |
+          set -euo pipefail
+          dart run tool/gen_adsm_build.dart
+          if ! git diff --exit-code lib/services/adsm_build.g.dart; then
+            echo "::error::lib/services/adsm_build.g.dart is stale. Run" \
+              "\`dart run tool/gen_adsm_build.dart\` and commit the result —" \
+              "otherwise every host already running ADSM is judged up to date" \
+              "and never receives this change."
+            exit 1
+          fi
+
       - name: Test
         run: flutter test
 

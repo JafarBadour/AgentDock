@@ -6,9 +6,19 @@ import base64
 import json
 from typing import Any, Mapping, Optional
 
-# Bump when the wire protocol or daemon behaviour changes in a way the
-# phone must pick up (install script restarts the daemon on mismatch).
+# The release this daemon's source calls itself. It is no longer what decides
+# whether a host gets new code — the app compares a content digest of the
+# uploaded files (`build`, see paths.build_path) — so this names a release for
+# humans: logs, the "host has 0.7.x" message, and the handful of app-side
+# feature gates that must reason about daemons older than the digest scheme.
 VERSION = "0.7.19"
+
+# Wire-format generation. Bump only for a genuine protocol break: NDJSON
+# framing, `rpc.chunk` assembly, or a field whose meaning flips under an old
+# reader. New methods and new reply fields are backward compatible and need no
+# bump — the digest already guarantees the daemon gets replaced. Daemons that
+# predate this constant report no `wire`, which the app reads as 1.
+WIRE = 2
 
 # asyncio StreamReader.readline default is 64 KiB. Prompts with images and
 # transcript.sync payloads routinely exceed that and used to kill the client

@@ -809,6 +809,17 @@ class _AdsmHealthSheetState extends ConsumerState<AdsmHealthSheet> {
                 detail: 'app needs ${h.requiredVersion}',
                 ok: h.versionMeets,
               ),
+              // The row that answers "is this host running the code I think
+              // it is". The version above cannot: two daemons both reading
+              // 0.7.19 shipped four different behaviours in one day.
+              _HealthRow(
+                label: 'ADSM build',
+                value: h.buildSummary,
+                detail: h.buildMatches
+                    ? null
+                    : 'host will be updated on the next reconnect',
+                ok: h.buildMatches,
+              ),
               _HealthRow(
                 label: 'Daemon',
                 value: h.daemonPid != null

@@ -3,26 +3,35 @@
 Everything a tag does, what CI checks before it does it, and the secrets that
 decide whether the artifacts are trusted or merely built.
 
-## Two version numbers, deliberately
+## What decides a host gets new code: the payload digest
 
-**The app version** — `pubspec.yaml`'s `version:` line, `X.Y.Z+N`. It names a
-build of the Flutter app: what the About screen and the artifact file names say,
-and what Android's `versionCode` (`N`) and `versionName` (`X.Y.Z`) become.
+`kAdsmPayloadDigest` in `lib/services/adsm_build.g.dart` is sha256 over the
+sorted `<path> <sha256(bytes)>` manifest of every file the app uploads —
+`kBundledAdsmFiles` ∪ `kBundledArchonFiles` in `lib/services/adsm_bundle.dart`,
+which is also the list the upload itself reads. The app writes that digest to
+`~/.agentdock/adsm.build` as part of the upload; the daemon reads the file once
+at start-up and reports it as `build` in `ping` and `daemon.status`;
+`ensureAdsm` uploads whenever the host's `build` differs from the constant, and
+skips when it is equal.
 
-**ADSM's version** — `VERSION` in `host/adsm/protocol.py`, currently `0.7.x`,
-mirrored by `kRequiredAdsmVersion` in `lib/services/adsm_version.dart`. It names
-the *daemon that runs on your hosts*. The two have nothing to do with each
-other and must never be made to match: the app's number moves when the app
-ships, ADSM's moves when the host code changes.
+**At release time you do nothing**, as long as every commit that touched
+`host/adsm/` or `host/archon/` regenerated the file:
 
-### Why ADSM's number must bump on behaviour-only changes
+```bash
+dart run tool/gen_adsm_build.dart   # writes lib/services/adsm_build.g.dart
+```
 
-The app uploads `host/adsm/` to a host **only when the host reports a version
-older than `kRequiredAdsmVersion`**. A host already on the current number is
-"up to date" by definition and never receives new code — so a fix that adds no
-RPC, only better behaviour, reaches nobody unless the number moves.
+`test/adsm_build_digest_test.dart` recomputes the digest from `host/` and fails
+`flutter test` when the committed constant is stale, and `ci.yml` additionally
+runs the generator and fails on `git diff --exit-code` so the message names the
+command. A tag cannot ship a stale digest without CI going red first.
 
-This has gone wrong repeatedly, and always reads as something else:
+### Why this replaced the version gate
+
+The gate used to be "upload only when the host reports a version older than
+`kRequiredAdsmVersion`", so a host already on the current number was up to date
+*by definition* and never received new code. A fix that added no RPC, only
+better behaviour, reached nobody unless someone remembered to bump:
 
 - `chats.fork` shipped against an unbumped version and every provisioned host
   answered it with `-32601`; the feature looked dead.
@@ -31,14 +40,57 @@ This has gone wrong repeatedly, and always reads as something else:
   is connected" rather than "this host is stale".
 - All four of 2026-12-18's incident fixes were behaviour-only (the idle reaper,
   the daemon sweep, the journal position, the session id surviving a cancel).
-  Each needed its own bump for exactly that reason.
+  `test/adsm_version_sync_test.dart` pinned the daemon's *method set* per
+  version, and a behaviour-only change has an identical method set — so
+  0.7.16/17 and 0.7.18/19 were hand-copied identical lists, the test stayed
+  green, and the bumps happened only because someone noticed.
+- A host whose `VERSION` was hand-edited to the current number stayed "up to
+  date" forever; nothing ever compared content.
 
-`test/adsm_version_sync_test.dart` enforces the mechanical half of this: the
-two numbers must agree, every module on disk must be in the app's assets, in
-`_bundledAdsmFiles` (the upload list) and in `scripts/install-adsm.sh`'s fetch
-loop, and `methodsByVersion` must still describe the daemon's dispatch. It
-cannot enforce the judgement call — *did the host's behaviour change?* — so
-make it yourself, and when in doubt bump.
+The digest is not a judgement call. Change a shipped byte and the constant has
+to move, and every host whose recorded build differs gets the upload on its
+next connect.
+
+## The version numbers that remain
+
+**The app version** — `pubspec.yaml`'s `version:` line, `X.Y.Z+N`. It names a
+build of the Flutter app: what the About screen and the artifact file names say,
+and what Android's `versionCode` (`N`) and `versionName` (`X.Y.Z`) become.
+
+**ADSM's version** — `VERSION` in `host/adsm/protocol.py`, mirrored by
+`kRequiredAdsmVersion` in `lib/services/adsm_version.dart`. It no longer gates
+deployment; it names a release for humans. What still reads it:
+
+- the "host has v0.7.18, this app needs v0.7.19" line in the connect progress
+  and in `MissingToolException`;
+- `adsmVersionAhead` / `SshService.hostAhead`, the warning for a host running a
+  *newer* daemon than this app knows about (still not blocking — the wire is
+  backward compatible);
+- feature gates about daemons older than the digest scheme itself, e.g.
+  `adsmSupportsWireChunks` (≥ 0.4.2).
+
+Bump it when you cut a release with host changes worth naming. Nothing breaks
+if you forget — the digest already deployed the code — so it is a changelog
+entry, not a deployment mechanism. `test/adsm_version_sync_test.dart` keeps
+`VERSION` and `kRequiredAdsmVersion` equal so the two sides cannot disagree
+about which release they are.
+
+**ADSM's wire generation** — `WIRE` in `host/adsm/protocol.py`, mirrored by
+`kRequiredAdsmWire`. Currently `2`, and bumped only for a genuine protocol
+break: NDJSON framing, `rpc.chunk` assembly, or a field whose meaning flips
+under an old reader. New methods and new reply fields need no bump, because the
+digest guarantees the daemon is replaced. Daemons that predate the constant
+report no `wire`, which the app reads as `1`.
+
+### What the version-sync test still enforces
+
+Every module on disk must be in the app's assets, in `kBundledAdsmFiles` /
+`kBundledArchonFiles` (the upload list), and in `scripts/install-adsm.sh`'s
+fetch loop; `VERSION` must equal `kRequiredAdsmVersion` and `WIRE` must equal
+`kRequiredAdsmWire`; every method `daemon.py` dispatches must have a caller in
+`lib/` or a host CLI; and every method the app sends must have a handler. The
+280-line `methodsByVersion` map is gone — it could only ever catch a *new*
+method, which was never the failure.
 
 ### Where the app's number comes from
 
@@ -63,7 +115,8 @@ reinstall.
 ## Cutting a release
 
 ```bash
-# 1. Bump ADSM if host/adsm changed at all — see above.
+# 1. If host/adsm or host/archon changed: dart run tool/gen_adsm_build.dart
+#    (CI fails on a stale digest; a VERSION bump is optional and cosmetic).
 # 2. Bump pubspec's version: to the tag you are about to cut.
 # 3. Land both through a PR; CI must be green.
 git tag v0.1.4
