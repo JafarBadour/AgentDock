@@ -24,7 +24,6 @@ import '../../data/models/tool_call_state.dart';
 import '../../data/secure/safe_log.dart';
 import '../../services/adsm_client.dart';
 import '../../services/agent_session.dart';
-import '../../services/archon_voice.dart';
 import '../../services/chat_connect_coordinator.dart';
 import '../../services/chat_session_runtime.dart';
 import '../../services/cursor_acp_service.dart';
@@ -47,54 +46,9 @@ import 'project_files_screen.dart';
 import 'transcript_blocks.dart';
 import 'transcript_snapshot.dart';
 import 'transcript_view.dart';
+import 'voice_dictation_controller.dart';
 import '../../services/transcript_budget.dart';
 import '../../services/transcript_parse.dart';
-
-/// What a mic-button release should do, given where the recorder is.
-///
-/// Separated from the widget because the bug it fixes is invisible in the
-/// widget: the release handler used to be wired only while `_recordingVoice`,
-/// so a tap released *during* startup had no handler to run at all and the
-/// recorder came up latched on, with no Stop button anywhere.
-@visibleForTesting
-enum VoiceRelease {
-  /// Nothing is running — the press never opened the mic.
-  ignore,
-
-  /// The recorder is still starting: remember the release and apply it when
-  /// it comes up.
-  deferRelease,
-
-  /// As [deferRelease], but the finger had already slid into the cancel zone.
-  deferCancel,
-
-  /// Throw the recording away.
-  cancel,
-
-  /// Hands-free: keep recording until Stop.
-  lock,
-
-  /// Stop and transcribe.
-  finish,
-}
-
-/// Decide what a mic release means. Pure — see [VoiceRelease].
-@visibleForTesting
-VoiceRelease voiceReleaseAction({
-  required bool starting,
-  required bool recording,
-  required bool cancelArmed,
-  required bool lockArmed,
-  required bool locked,
-}) {
-  if (starting && !recording) {
-    return cancelArmed ? VoiceRelease.deferCancel : VoiceRelease.deferRelease;
-  }
-  if (!recording) return VoiceRelease.ignore;
-  if (cancelArmed) return VoiceRelease.cancel;
-  if (lockArmed || locked) return VoiceRelease.lock;
-  return VoiceRelease.finish;
-}
 
 class ChatScreen extends ConsumerStatefulWidget {
   const ChatScreen({super.key, required this.chatId});
@@ -185,11 +139,6 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
   final List<ChatImageRef> _pendingImages = [];
   bool _pickingImages = false;
   bool _composerHasText = false;
-  bool _recordingVoice = false;
-  bool _transcribingVoice = false;
-
-  /// Bumped when a new transcription starts or is abandoned so late results drop.
-  int _transcribeEpoch = 0;
   bool _showSlashMenu = false;
   bool _compressing = false;
 
@@ -200,27 +149,14 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
   /// Fingerprint of transcript content; activity-only changes skip list rebuild.
   String _lastTranscriptFp = '';
 
-  /// Telegram-style: recording continues after finger-up until stop.
-  bool _voiceLocked = false;
-  bool _voiceCancelArmed = false;
-  bool _voiceLockArmed = false;
-  double _voiceDragDx = 0;
-  double _voiceDragDy = 0;
-  DateTime? _voiceStartedAt;
-  Timer? _voiceTick;
-  int _voiceElapsedSec = 0;
-  late final AnimationController _voicePulse;
-  bool _voiceStarting = false;
-  bool _voiceReleasePending = false;
-  bool _voiceCancelPending = false;
+  /// Press-to-talk dictation: every `_voice*` field and the start/release
+  /// race it arbitrates now live here.
+  late final VoiceDictationController _voice;
 
   static const _slashCommands = [
     (cmd: 'compress', hint: 'Summarize this conversation for later schedules'),
     (cmd: 'schedule', hint: 'Schedule a prompt on the host'),
   ];
-
-  static const _voiceCancelThreshold = -72.0;
-  static const _voiceLockThreshold = -56.0;
 
   void _syncComposerDraft([String? text]) {
     _composerDrafts.setDraft(widget.chatId, text ?? _composer.text);
@@ -231,17 +167,18 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
   // everything dispose() touches through a provider is captured here.
   late final ChatComposerDrafts _composerDrafts;
   late final StateController<String?> _focusedChatId;
-  late final GcpSpeechService _speech;
 
   @override
   void initState() {
     super.initState();
     _composerDrafts = ref.read(chatComposerDraftsProvider.notifier);
     _focusedChatId = ref.read(focusedChatIdProvider.notifier);
-    _speech = ref.read(gcpSpeechServiceProvider);
-    _voicePulse = AnimationController(
+    _voice = VoiceDictationController(
+      recorder: GcpVoiceRecorder(ref.read(gcpSpeechServiceProvider)),
       vsync: this,
-      duration: const Duration(milliseconds: 700),
+      composer: _composer,
+      canRecord: () => !_sending && (_chat?.provider.isAvailable ?? false),
+      onNotice: _showVoiceNotice,
     );
     _composer.addListener(_onComposerChanged);
     final saved = ref.read(chatComposerDraftsProvider)[widget.chatId];
@@ -2033,272 +1970,30 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
     _composerRuntimeN.dispose();
     _connectingN.dispose();
     _connectStatusN.dispose();
-    _voiceTick?.cancel();
-    _voicePulse.dispose();
+    // Cancels an open recording and the elapsed ticker on its way out.
+    _voice.dispose();
     _composer.removeListener(_onComposerChanged);
     _syncComposerDraft();
-    if (_recordingVoice) {
-      unawaited(_speech.cancel());
-    }
     _composer.dispose();
     super.dispose();
   }
 
-  Future<void> _startVoiceHold() async {
-    if (_sending ||
-        _recordingVoice ||
-        _voiceStarting ||
-        !_chat!.provider.isAvailable) {
-      return;
-    }
-    // New recording abandons any in-flight transcription.
-    if (_transcribingVoice) {
-      _transcribeEpoch++;
-      setState(() => _transcribingVoice = false);
-    }
-    // Armed before the first await, not after `speech.start()`: a quick tap
-    // released during the permission probe used to leave no record of the
-    // release at all, so the recorder came up to a finger that was already
-    // gone and latched on with no Stop button anywhere.
-    _voiceStarting = true;
-    _voiceReleasePending = false;
-    _voiceCancelPending = false;
-    try {
-      final speech = ref.read(gcpSpeechServiceProvider);
-      final available = await speech.isAvailable();
-      if (!mounted) return;
-      if (!available) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text(
-              'Speech recognition unavailable — enable mic + speech permissions.',
-            ),
-          ),
-        );
-        return;
-      }
-      // Released (or dragged to cancel) while we were asking — don't open the
-      // mic at all.
-      if (_voiceCancelPending || _voiceReleasePending) {
-        _voiceCancelPending = false;
-        _voiceReleasePending = false;
-        return;
-      }
-      await speech.start();
-      if (!mounted) {
-        await speech.cancel();
-        return;
-      }
-      if (_voiceCancelPending) {
-        await speech.cancel();
-        _voiceCancelPending = false;
-        _voiceReleasePending = false;
-        return;
-      }
-      HapticFeedback.mediumImpact();
-      _voiceTick?.cancel();
-      setState(() {
-        _recordingVoice = true;
-        _voiceLocked = false;
-        _voiceCancelArmed = false;
-        _voiceLockArmed = false;
-        _voiceDragDx = 0;
-        _voiceDragDy = 0;
-        _voiceStartedAt = DateTime.now();
-        _voiceElapsedSec = 0;
-      });
-      unawaited(_voicePulse.repeat(reverse: true));
-      _voiceTick = Timer.periodic(const Duration(seconds: 1), (_) {
-        if (!mounted || _voiceStartedAt == null) return;
-        setState(() {
-          _voiceElapsedSec = DateTime.now()
-              .difference(_voiceStartedAt!)
-              .inSeconds;
-        });
-      });
-      if (_voiceReleasePending) {
-        _voiceReleasePending = false;
-        await _onVoicePointerUp();
-      }
-    } catch (e) {
-      SafeLog.d('voice start failed', e);
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(
-              'Mic failed: ${GcpSpeechService.userFacingMessage(e)}',
-            ),
-          ),
-        );
-      }
-    } finally {
-      _voiceStarting = false;
-    }
-  }
-
-  void _onVoiceDragUpdate(Offset delta) {
-    if (!_recordingVoice || _voiceLocked) return;
-    setState(() {
-      _voiceDragDx = (_voiceDragDx + delta.dx).clamp(-160.0, 24.0);
-      _voiceDragDy = (_voiceDragDy + delta.dy).clamp(-120.0, 24.0);
-      final cancel = _voiceDragDx <= _voiceCancelThreshold;
-      final lock = !cancel && _voiceDragDy <= _voiceLockThreshold;
-      if (cancel != _voiceCancelArmed) {
-        HapticFeedback.selectionClick();
-      } else if (lock != _voiceLockArmed) {
-        HapticFeedback.selectionClick();
-      }
-      _voiceCancelArmed = cancel;
-      _voiceLockArmed = lock;
-    });
-  }
-
-  Future<void> _onVoicePointerUp() async {
-    final action = voiceReleaseAction(
-      starting: _voiceStarting,
-      recording: _recordingVoice,
-      cancelArmed: _voiceCancelArmed,
-      lockArmed: _voiceLockArmed,
-      locked: _voiceLocked,
+  /// Dictation's own user-facing messages (mic unavailable, late transcript).
+  void _showVoiceNotice(String message, {Duration? duration}) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(message),
+        // SnackBar's own default, spelled out because the controller may ask
+        // for a shorter one.
+        duration: duration ?? const Duration(milliseconds: 4000),
+      ),
     );
-    switch (action) {
-      case VoiceRelease.ignore:
-        return;
-      case VoiceRelease.deferCancel:
-        _voiceReleasePending = true;
-        _voiceCancelPending = true;
-        return;
-      case VoiceRelease.deferRelease:
-        _voiceReleasePending = true;
-        return;
-      case VoiceRelease.cancel:
-        await _cancelVoiceRecord();
-        return;
-      case VoiceRelease.lock:
-        if (!_voiceLocked) {
-          HapticFeedback.lightImpact();
-          setState(() {
-            _voiceLocked = true;
-            _voiceLockArmed = false;
-            _voiceCancelArmed = false;
-            _voiceDragDx = 0;
-            _voiceDragDy = 0;
-          });
-        }
-        return;
-      case VoiceRelease.finish:
-        await _finishVoiceRecord();
-        return;
-    }
   }
 
-  Future<void> _cancelVoiceRecord() async {
-    if (!_recordingVoice) return;
-    final speech = ref.read(gcpSpeechServiceProvider);
-    _voiceTick?.cancel();
-    _voicePulse.stop();
-    _voicePulse.value = 0;
-    setState(() {
-      _recordingVoice = false;
-      _voiceLocked = false;
-      _voiceCancelArmed = false;
-      _voiceLockArmed = false;
-      _voiceDragDx = 0;
-      _voiceDragDy = 0;
-      _voiceStartedAt = null;
-      _voiceElapsedSec = 0;
-    });
-    HapticFeedback.heavyImpact();
-    try {
-      await speech.cancel();
-    } catch (e) {
-      SafeLog.d('voice cancel failed', e);
-    }
-  }
-
-  Future<void> _finishVoiceRecord() async {
-    if (!_recordingVoice || _transcribingVoice) return;
-    final speech = ref.read(gcpSpeechServiceProvider);
-    _voiceTick?.cancel();
-    _voicePulse.stop();
-    _voicePulse.value = 0;
-    final epoch = ++_transcribeEpoch;
-    final baseline = _composer.text;
-    setState(() {
-      _recordingVoice = false;
-      _voiceLocked = false;
-      _voiceCancelArmed = false;
-      _voiceLockArmed = false;
-      _voiceDragDx = 0;
-      _voiceDragDy = 0;
-      _voiceStartedAt = null;
-      _transcribingVoice = true;
-    });
-    HapticFeedback.lightImpact();
-    try {
-      final text = await speech.stopAndTranscribe().timeout(
-        const Duration(seconds: 2),
-        onTimeout: () => throw TimeoutException('Speech-to-text timed out'),
-      );
-      if (!mounted || epoch != _transcribeEpoch) return;
-      // User typed while we waited — their text wins; drop the transcript.
-      if (_composer.text != baseline) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text('Kept your typed text (skipped late transcript).'),
-            duration: Duration(seconds: 2),
-          ),
-        );
-        return;
-      }
-      if (text.isEmpty) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('No speech detected — try again.')),
-        );
-      } else {
-        _composer.text = baseline.trim().isEmpty
-            ? text
-            : '${baseline.trim()} $text';
-        _composer.selection = TextSelection.collapsed(
-          offset: _composer.text.length,
-        );
-      }
-    } on TimeoutException {
-      SafeLog.d('voice transcribe timed out (>3s)');
-      if (mounted && epoch == _transcribeEpoch) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text(
-              'Transcription took too long — type your message instead.',
-            ),
-          ),
-        );
-      }
-    } catch (e) {
-      SafeLog.d('voice transcribe failed', e);
-      if (mounted && epoch == _transcribeEpoch) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text(GcpSpeechService.userFacingMessage(e))),
-        );
-      }
-    } finally {
-      if (mounted && epoch == _transcribeEpoch) {
-        setState(() {
-          _transcribingVoice = false;
-          _voiceElapsedSec = 0;
-        });
-      }
-    }
-  }
-
-  String _fmtVoiceElapsed(int sec) {
-    final m = sec ~/ 60;
-    final s = sec % 60;
-    return '${m.toString().padLeft(1, '0')}:${s.toString().padLeft(2, '0')}';
-  }
 
   Widget _buildVoiceHintBar(ThemeData theme) {
-    if (_transcribingVoice) {
+    if (_voice.transcribing) {
       return Padding(
         padding: const EdgeInsets.only(bottom: 8),
         child: Row(
@@ -2322,11 +2017,11 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
         ),
       );
     }
-    if (!_recordingVoice) return const SizedBox.shrink();
+    if (!_voice.recording) return const SizedBox.shrink();
 
-    final cancel = _voiceCancelArmed;
-    final locked = _voiceLocked;
-    final lockHint = _voiceLockArmed && !locked;
+    final cancel = _voice.cancelArmed;
+    final locked = _voice.locked;
+    final lockHint = _voice.lockArmed && !locked;
     final label = cancel
         ? 'Release to cancel'
         : locked
@@ -2344,9 +2039,9 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
           Row(
             children: [
               AnimatedBuilder(
-                animation: _voicePulse,
+                animation: _voice.pulse,
                 builder: (context, child) {
-                  final t = _voicePulse.value;
+                  final t = _voice.pulse.value;
                   return Container(
                     width: 10,
                     height: 10,
@@ -2367,7 +2062,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
               ),
               const SizedBox(width: 8),
               Text(
-                _fmtVoiceElapsed(_voiceElapsedSec),
+                _voice.elapsedLabel,
                 style: theme.textTheme.labelLarge?.copyWith(
                   fontFeatures: const [FontFeature.tabularFigures()],
                   fontWeight: FontWeight.w700,
@@ -2387,10 +2082,10 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
               ),
               if (!locked && !cancel)
                 Opacity(
-                  opacity: (_voiceDragDx / _voiceCancelThreshold).clamp(
-                    0.0,
-                    1.0,
-                  ),
+                  opacity:
+                      (_voice.dragDx /
+                              VoiceDictationController.cancelThreshold)
+                          .clamp(0.0, 1.0),
                   child: Row(
                     mainAxisSize: MainAxisSize.min,
                     children: [
@@ -2431,7 +2126,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
   /// whole thing landed in the composer.
   Widget _liveWordsPreview(ThemeData theme) {
     return ValueListenableBuilder<String>(
-      valueListenable: _speech.liveWords,
+      valueListenable: _voice.liveWords,
       builder: (context, words, _) {
         final tail = GcpSpeechService.tailForPreview(words);
         if (tail.isEmpty) return const SizedBox.shrink();
@@ -2666,7 +2361,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
   Widget _buildInlineMicButton({required ThemeData theme}) {
     final busy = _sending || _compressing;
 
-    if (_voiceLocked && _recordingVoice) {
+    if (_voice.locked && _voice.recording) {
       return Tooltip(
         message: 'Stop & transcribe',
         child: Material(
@@ -2674,7 +2369,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
           shape: const CircleBorder(),
           clipBehavior: Clip.antiAlias,
           child: InkWell(
-            onTap: busy ? null : () => unawaited(_finishVoiceRecord()),
+            onTap: busy ? null : () => unawaited(_voice.finish()),
             child: SizedBox(
               width: _composerButtonSize,
               height: _composerButtonSize,
@@ -2693,25 +2388,25 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
       behavior: HitTestBehavior.opaque,
       onPointerDown: busy || !_chat!.provider.isAvailable
           ? null
-          : (_) => unawaited(_startVoiceHold()),
-      // Release is always wired, never gated on [_recordingVoice]. Gating it
+          : (_) => unawaited(_voice.press()),
+      // Release is always wired, never gated on the recording flag. Gating it
       // here meant a quick tap — up before the recorder finished starting —
       // had no handler to run, so recording latched on with no Stop button;
       // [_onVoicePointerUp] does the gating (and defers a release that lands
-      // mid-startup).
-      onPointerMove: (e) => _onVoiceDragUpdate(e.delta),
-      onPointerUp: (_) => unawaited(_onVoicePointerUp()),
-      onPointerCancel: (_) => unawaited(_onVoicePointerUp()),
+      // that lands mid-startup).
+      onPointerMove: (e) => _voice.dragBy(e.delta),
+      onPointerUp: (_) => unawaited(_voice.release()),
+      onPointerCancel: (_) => unawaited(_voice.release()),
       child: AnimatedBuilder(
-        animation: _voicePulse,
+        animation: _voice.pulse,
         builder: (context, _) {
-          final pulse = _recordingVoice ? _voicePulse.value : 0.0;
-          final cancel = _voiceCancelArmed;
-          final recording = _recordingVoice;
+          final pulse = _voice.recording ? _voice.pulse.value : 0.0;
+          final cancel = _voice.cancelArmed;
+          final recording = _voice.recording;
 
           return Transform.translate(
             offset: recording
-                ? Offset(_voiceDragDx * 0.25, _voiceDragDy * 0.2)
+                ? Offset(_voice.dragDx * 0.25, _voice.dragDy * 0.2)
                 : Offset.zero,
             child: SizedBox(
               width: _composerButtonSize,
@@ -2724,7 +2419,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
                     Positioned(
                       top: -22,
                       child: Opacity(
-                        opacity: (-_voiceDragDy / 56).clamp(0.0, 1.0),
+                        opacity: (-_voice.dragDy / 56).clamp(0.0, 1.0),
                         child: Icon(
                           Icons.lock_outline,
                           size: 16,
@@ -3451,9 +3146,14 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
       builder: (context, runtimeState, _) {
         return ValueListenableBuilder<int>(
           valueListenable: _composerUiEpoch,
-          builder: (context, _, __) {
+          builder: (context, _, _) {
             final theme = Theme.of(context);
-            return RepaintBoundary(
+            // Dictation state used to arrive as `setState`, rebuilding the
+            // whole screen for a 1 Hz elapsed-second tick. It only ever
+            // changes the composer, so only the composer listens.
+            return ListenableBuilder(
+              listenable: _voice,
+              builder: (context, _) => RepaintBoundary(
               child: SafeArea(
                 top: false,
                 child: Padding(
@@ -3462,7 +3162,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
                     mainAxisSize: MainAxisSize.min,
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
-                      if (_recordingVoice || _transcribingVoice)
+                      if (_voice.recording || _voice.transcribing)
                         _buildVoiceHintBar(theme),
                       if (_pendingImages.isNotEmpty)
                         Padding(
@@ -3591,6 +3291,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
                   ),
                 ),
               ),
+            ),
             );
           },
         );
