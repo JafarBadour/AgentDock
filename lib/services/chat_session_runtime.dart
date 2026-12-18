@@ -2659,6 +2659,13 @@ class ChatSessionRuntime extends ChangeNotifier {
         if (m != null && m.chatId == chatId) {
           unawaited(_adoptRemoteUserMessage(m));
         }
+      case AcpUpdateKind.notice:
+        // The host explaining itself (idle for a long time, still running).
+        // Same path as a message from another device: show it, keep it.
+        final m = update.message;
+        if (m != null && m.chatId == chatId) {
+          unawaited(_adoptRemoteUserMessage(m));
+        }
       case AcpUpdateKind.status:
         // Only accept ACP-suggested titles while the row is still a placeholder
         // ("New agent"). User renames must stick across devices.

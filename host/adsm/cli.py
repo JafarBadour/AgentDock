@@ -77,6 +77,7 @@ async def _ping_ok() -> bool:
 def _ensure_running(python: str) -> int:
     paths.ensure_layout()
     if _daemon_alive():
+        _stop_strays()
         print("ADSM already running")
         return 0
 
@@ -114,6 +115,45 @@ def _ensure_running(python: str) -> int:
         time.sleep(0.1)
     print("ADSM failed to start — see", log, file=sys.stderr)
     return 1
+
+
+def _live_pid() -> int:
+    """Pid of the daemon answering on the socket, 0 when unknown."""
+    try:
+        return int(asyncio.run(_daemon_status()).get("pid") or 0)
+    except Exception:  # noqa: BLE001
+        return 0
+
+
+async def _daemon_status() -> dict:
+    reader, writer = await transport.open_connection()
+    try:
+        writer.write(
+            protocol.encode({"id": 1, "method": "daemon.status", "params": {}})
+        )
+        await writer.drain()
+        line = await asyncio.wait_for(reader.readline(), timeout=3.0)
+        msg = protocol.decode_line(line.decode("utf-8", "replace")) or {}
+        result = msg.get("result")
+        return result if isinstance(result, dict) else {}
+    finally:
+        writer.close()
+        try:
+            await writer.wait_closed()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _stop_strays() -> None:
+    """Every `adsm serve` except the one on the socket is a leftover."""
+    from . import process_hygiene
+
+    keep = _live_pid()
+    if not keep:
+        return
+    reaped = process_hygiene.reap_stray_daemons(keep)
+    if reaped:
+        print(f"ADSM stopped {len(reaped)} stray daemon(s): {sorted(reaped)}")
 
 
 def _spawn_detached(cmd: list[str], **kwargs) -> None:
@@ -170,7 +210,9 @@ def _force_kill() -> None:
     # command line quotes this pattern can match itself.
     import time
 
-    pattern = "[p]ython[0-9.]* -m adsm serve"
+    # `[Pp]`: Homebrew's framework interpreter runs as `Python`, and a
+    # lowercase pattern left every macOS daemon alive across restarts.
+    pattern = "[Pp]ython[0-9.]* -m adsm serve"
     subprocess.run(["pkill", "-f", pattern], check=False, capture_output=True)
     for _ in range(10):
         alive = subprocess.run(

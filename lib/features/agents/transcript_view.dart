@@ -10,6 +10,7 @@ import 'package:super_sliver_list/super_sliver_list.dart';
 import '../../app/app_theme.dart';
 import '../../app/platform_layout.dart';
 import '../../data/models/chat_message.dart';
+import '../../data/models/host_notice_message.dart';
 import '../../data/models/prompt_image.dart';
 import '../../data/models/scheduled_job.dart';
 import '../../data/models/tool_call_state.dart';
@@ -721,7 +722,7 @@ class ChatBubble extends StatelessWidget {
   /// Exactly the markdown this bubble renders for [text] — also what
   /// [TranscriptView] pre-parses in the background.
   static String bodyTextFor(MessageRole role, String text) {
-    if (role == MessageRole.system) return text;
+    if (role == MessageRole.system) return HostNoticeMessage.display(text);
     final stripped = ChatImageCodec.displayText(text);
     return role == MessageRole.user
         ? AutoRunTag.displayBody(stripped)
@@ -739,20 +740,25 @@ class ChatBubble extends StatelessWidget {
     final bodyText = bodyTextFor(role, text);
 
     if (role == MessageRole.system) {
+      // A host notice is the host speaking, not the agent thinking — give it
+      // its own mark so it does not read as more of the agent's muttering.
+      final notice = HostNoticeMessage.isNotice(text);
       return Padding(
         padding: const EdgeInsets.symmetric(vertical: 4),
         child: Row(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Icon(
-              Icons.psychology_alt,
+              notice ? Icons.info_outline : Icons.psychology_alt,
               size: 14,
-              color: theme.colorScheme.outline,
+              color: notice
+                  ? theme.colorScheme.tertiary
+                  : theme.colorScheme.outline,
             ),
             const SizedBox(width: 6),
             Expanded(
               child: MessageBody(
-                text: text,
+                text: bodyText,
                 dense: true,
                 style: theme.textTheme.bodySmall?.copyWith(
                   fontStyle: FontStyle.italic,

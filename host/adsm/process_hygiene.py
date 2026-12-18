@@ -181,3 +181,116 @@ def trim_journal_file(
         return True
     except OSError:
         return False
+
+
+# ---------------------------------------------------------------------------
+# Stray daemons
+# ---------------------------------------------------------------------------
+
+def is_adsm_daemon_cmdline(args: str) -> bool:
+    """True for `<something>/python3.x -m adsm serve` and nothing else.
+
+    Both ends matter. The interpreter check is case-insensitive because
+    Homebrew's framework build runs as `Python`, which is how a lowercase
+    `pkill -f '[p]ython…'` missed every daemon on macOS and let one pile up
+    per restart (21 on one laptop, the oldest 106 days). The trailing check
+    keeps us off any shell whose command line merely *mentions* the daemon —
+    the install script's own `pkill` line, a `grep` — which a substring match
+    killed on the first live run.
+    """
+    tokens = args.split()
+    if len(tokens) < 4 or tokens[-3:] != ["-m", "adsm", "serve"]:
+        return False
+    exe = tokens[0].replace("\\", "/").rsplit("/", 1)[-1].lower()
+    return exe.startswith("python")
+
+
+def list_adsm_daemon_pids() -> list[int]:
+    """Every `python -m adsm serve` process on this host, by pid.
+
+    See [is_adsm_daemon_cmdline] for what counts. Windows has no `ps`; the
+    pid file is the only handle there.
+    """
+    if os.name == "nt":
+        return []
+    try:
+        r = subprocess.run(
+            ["ps", "-eo", "pid=,args="],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError:
+        return []
+    out: list[int] = []
+    for line in r.stdout.splitlines():
+        parts = line.strip().split(None, 1)
+        if len(parts) != 2:
+            continue
+        pid_s, args = parts
+        if not is_adsm_daemon_cmdline(args):
+            continue
+        try:
+            out.append(int(pid_s))
+        except ValueError:
+            continue
+    return out
+
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def reap_stray_daemons(
+    keep_pid: int,
+    *,
+    pids: Optional[list[int]] = None,
+    kill=os.kill,
+    sleep=time.sleep,
+    alive=_pid_alive,
+    grace: float = 2.0,
+) -> list[int]:
+    """Stop every ADSM daemon except [keep_pid]; returns the pids signalled.
+
+    Two daemons over one `~/.agentdock` is not redundancy, it is a split
+    brain: each adopts every session directory, each runs the idle reaper,
+    and the one no device is subscribed to kills workers after 15 minutes
+    while the other still has a phone watching them. SIGTERM first so the
+    loser can skip its own cleanup (it does not own the pid file), SIGKILL
+    whatever is still there after [grace] seconds.
+    """
+    if os.name == "nt":
+        return []
+    me = os.getpid()
+    targets = [
+        p
+        for p in (pids if pids is not None else list_adsm_daemon_pids())
+        if p not in (keep_pid, me)
+    ]
+    if not targets:
+        return []
+    for p in targets:
+        try:
+            kill(p, signal.SIGTERM)
+        except ProcessLookupError:
+            continue
+        except PermissionError:
+            continue
+    deadline = time.monotonic() + grace
+    pending = list(targets)
+    while pending and time.monotonic() < deadline:
+        sleep(0.1)
+        pending = [p for p in pending if alive(p)]
+    for p in pending:
+        try:
+            kill(p, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            continue
+    return targets
+

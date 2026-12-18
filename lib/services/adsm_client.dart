@@ -13,6 +13,7 @@ import '../data/models/agent_mode.dart';
 import '../data/models/agent_model.dart';
 import '../data/models/agent_provider.dart';
 import '../data/models/chat_message.dart';
+import '../data/models/host_notice_message.dart';
 import '../data/models/host.dart';
 import '../data/models/prompt_image.dart';
 import '../data/models/tool_call_state.dart';
@@ -168,6 +169,25 @@ ChatMessage? adsmUserMessage(Map<String, dynamic> params) {
     chatId: chatId,
     role: MessageRole.user,
     content: text,
+    createdAt: created,
+  );
+}
+
+/// A `notice` event: the host telling the user something about the agent
+/// (idle for a long time, still running). Lands as a marked system row.
+ChatMessage? adsmNoticeMessage(Map<String, dynamic> params) {
+  final id = params['messageId']?.toString() ?? '';
+  final chatId = params['chatId']?.toString() ?? '';
+  final text = params['text']?.toString().trim() ?? '';
+  if (id.isEmpty || chatId.isEmpty || text.isEmpty) return null;
+  final created =
+      DateTime.tryParse(params['createdAt']?.toString() ?? '')?.toLocal() ??
+      DateTime.now();
+  return ChatMessage(
+    id: id,
+    chatId: chatId,
+    role: MessageRole.system,
+    content: HostNoticeMessage.encode(text),
     createdAt: created,
   );
 }
@@ -1124,6 +1144,9 @@ class AdsmSession implements AgentSession {
       case 'user_message':
         final m = adsmUserMessage(params);
         if (m != null) _updates.add(AcpUpdate.userMessage(m));
+      case 'notice':
+        final m = adsmNoticeMessage(params);
+        if (m != null) _updates.add(AcpUpdate.notice(m));
       case 'tool_start':
       case 'tool_update':
         final tool = _toolFrom(params['tool']);
