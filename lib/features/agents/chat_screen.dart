@@ -1,14 +1,10 @@
 import 'dart:async';
-import 'dart:io';
 
-import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
-import '../../app/app_theme.dart';
 import '../../app/platform_layout.dart';
 import '../../app/providers.dart';
 import '../../data/models/agent_mode.dart';
@@ -24,77 +20,34 @@ import '../../data/models/tool_call_state.dart';
 import '../../data/secure/safe_log.dart';
 import '../../services/adsm_client.dart';
 import '../../services/agent_session.dart';
-import '../../services/archon_voice.dart';
 import '../../services/chat_connect_coordinator.dart';
 import '../../services/chat_session_runtime.dart';
 import '../../services/cursor_acp_service.dart';
-import '../../services/gcp_speech_service.dart';
 import '../../services/ssh_service.dart';
+import 'agent_activity_label.dart';
 import 'agent_activity_strip.dart';
-import '../archon/archon_activity_panel.dart';
 import '../archon/archon_voice_bar.dart';
-import '../archon/archon_managed_panel.dart';
-import '../archon/archon_settings.dart';
 import 'agent_setup_guide.dart';
 import 'agent_status_indicators.dart';
+import 'chat_composer.dart';
+import 'chat_connection_banner.dart';
+import 'chat_connection_sheet.dart';
+import 'chat_title_bar.dart';
+import 'chat_toolbar_row.dart';
 import 'composer_model_footer.dart';
 import 'file_mention.dart';
 import 'image_paste.dart';
 import '../connect/claude_login_sheet.dart';
 import '../connect/codex_login_sheet.dart';
 import 'model_picker_sheet.dart';
+import 'outbound_queue_bar.dart';
+import 'permission_prompt_bar.dart';
 import 'project_files_screen.dart';
-import 'transcript_blocks.dart';
-import 'transcript_snapshot.dart';
+import 'transcript_publisher.dart';
 import 'transcript_view.dart';
+import 'voice_dictation_controller.dart';
 import '../../services/transcript_budget.dart';
 import '../../services/transcript_parse.dart';
-
-/// What a mic-button release should do, given where the recorder is.
-///
-/// Separated from the widget because the bug it fixes is invisible in the
-/// widget: the release handler used to be wired only while `_recordingVoice`,
-/// so a tap released *during* startup had no handler to run at all and the
-/// recorder came up latched on, with no Stop button anywhere.
-@visibleForTesting
-enum VoiceRelease {
-  /// Nothing is running — the press never opened the mic.
-  ignore,
-
-  /// The recorder is still starting: remember the release and apply it when
-  /// it comes up.
-  deferRelease,
-
-  /// As [deferRelease], but the finger had already slid into the cancel zone.
-  deferCancel,
-
-  /// Throw the recording away.
-  cancel,
-
-  /// Hands-free: keep recording until Stop.
-  lock,
-
-  /// Stop and transcribe.
-  finish,
-}
-
-/// Decide what a mic release means. Pure — see [VoiceRelease].
-@visibleForTesting
-VoiceRelease voiceReleaseAction({
-  required bool starting,
-  required bool recording,
-  required bool cancelArmed,
-  required bool lockArmed,
-  required bool locked,
-}) {
-  if (starting && !recording) {
-    return cancelArmed ? VoiceRelease.deferCancel : VoiceRelease.deferRelease;
-  }
-  if (!recording) return VoiceRelease.ignore;
-  if (cancelArmed) return VoiceRelease.cancel;
-  if (lockArmed || locked) return VoiceRelease.lock;
-  return VoiceRelease.finish;
-}
 
 class ChatScreen extends ConsumerStatefulWidget {
   const ChatScreen({super.key, required this.chatId});
@@ -108,7 +61,9 @@ class ChatScreen extends ConsumerStatefulWidget {
 class _ChatScreenState extends ConsumerState<ChatScreen>
     with SingleTickerProviderStateMixin
     implements ConnectUiDelegate {
-  final _composer = TextEditingController();
+  /// What the user has typed and attached. Owned here so a failed send and
+  /// the queued-message banner can put it back.
+  late final ChatComposerController _composerCtl;
 
   /// Offline / pre-connect transcript from DB.
   final List<TranscriptEntry> _dbEntries = [];
@@ -162,16 +117,12 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
   /// Streaming invalidates the small status labels ([_chromeUiEpoch]) far
   /// more often than the Scaffold chrome around the transcript
   /// ([_transcriptUiEpoch]: queue bar, permission prompt, error banners).
-  /// The list itself listens to [_transcriptN] only.
+  /// The list itself listens to [TranscriptPublisher.snapshot] only.
   final ValueNotifier<int> _chromeUiEpoch = ValueNotifier(0);
   final ValueNotifier<int> _transcriptUiEpoch = ValueNotifier(0);
-  final ValueNotifier<int> _composerUiEpoch = ValueNotifier(0);
 
-  /// What the transcript list paints. Only [TranscriptView] listens, so a
-  /// stream flush never rebuilds the chrome around it.
-  final ValueNotifier<TranscriptSnapshot> _transcriptN = ValueNotifier(
-    TranscriptSnapshot.empty,
-  );
+  /// Fingerprint, memoized blocks and the snapshot the list paints.
+  final TranscriptPublisher _publisher = TranscriptPublisher();
   final TranscriptController _transcriptCtl = TranscriptController();
   final ValueNotifier<({bool streaming, bool connected, int queuedCount})>
   _composerRuntimeN = ValueNotifier((
@@ -182,48 +133,13 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
   bool _wasWorking = false;
   int _lastOutboundQueueLen = 0;
   int _messageCount = 0;
-  final List<ChatImageRef> _pendingImages = [];
-  bool _pickingImages = false;
-  bool _composerHasText = false;
-  bool _recordingVoice = false;
-  bool _transcribingVoice = false;
-
-  /// Bumped when a new transcription starts or is abandoned so late results drop.
-  int _transcribeEpoch = 0;
-  bool _showSlashMenu = false;
   bool _compressing = false;
-
-  /// Memoized [buildTranscriptBlocks] result (keyed on the cheap fingerprint).
-  List<ChatBlock>? _cachedBlocks;
-  String? _blocksCacheKey;
-
-  /// Fingerprint of transcript content; activity-only changes skip list rebuild.
-  String _lastTranscriptFp = '';
-
-  /// Telegram-style: recording continues after finger-up until stop.
-  bool _voiceLocked = false;
-  bool _voiceCancelArmed = false;
-  bool _voiceLockArmed = false;
-  double _voiceDragDx = 0;
-  double _voiceDragDy = 0;
-  DateTime? _voiceStartedAt;
-  Timer? _voiceTick;
-  int _voiceElapsedSec = 0;
-  late final AnimationController _voicePulse;
-  bool _voiceStarting = false;
-  bool _voiceReleasePending = false;
-  bool _voiceCancelPending = false;
-
-  static const _slashCommands = [
-    (cmd: 'compress', hint: 'Summarize this conversation for later schedules'),
-    (cmd: 'schedule', hint: 'Schedule a prompt on the host'),
-  ];
-
-  static const _voiceCancelThreshold = -72.0;
-  static const _voiceLockThreshold = -56.0;
+  /// Press-to-talk dictation: every `_voice*` field and the start/release
+  /// race it arbitrates now live here.
+  late final VoiceDictationController _voice;
 
   void _syncComposerDraft([String? text]) {
-    _composerDrafts.setDraft(widget.chatId, text ?? _composer.text);
+    _composerDrafts.setDraft(widget.chatId, text ?? _composerCtl.text.text);
   }
 
   // Riverpod refuses `ref` once the element is unmounted, and on current
@@ -231,59 +147,38 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
   // everything dispose() touches through a provider is captured here.
   late final ChatComposerDrafts _composerDrafts;
   late final StateController<String?> _focusedChatId;
-  late final GcpSpeechService _speech;
+  late final ChatConnectCoordinator _connectCoordinator;
 
   @override
   void initState() {
     super.initState();
     _composerDrafts = ref.read(chatComposerDraftsProvider.notifier);
     _focusedChatId = ref.read(focusedChatIdProvider.notifier);
-    _speech = ref.read(gcpSpeechServiceProvider);
-    _voicePulse = AnimationController(
-      vsync: this,
-      duration: const Duration(milliseconds: 700),
+    _connectCoordinator = ref.read(chatConnectCoordinatorProvider.notifier);
+    _composerCtl = ChatComposerController(
+      chatId: widget.chatId,
+      onNotice: _showNotice,
+      initialText: ref.read(chatComposerDraftsProvider)[widget.chatId],
     );
-    _composer.addListener(_onComposerChanged);
-    final saved = ref.read(chatComposerDraftsProvider)[widget.chatId];
-    if (saved != null && saved.isNotEmpty) {
-      _composer.text = saved;
-      _composerHasText = saved.trim().isNotEmpty;
-      _showSlashMenu =
-          saved.startsWith('/') &&
-          !saved.contains('\n') &&
-          !saved.contains(' ');
-    }
+    _voice = VoiceDictationController(
+      recorder: GcpVoiceRecorder(ref.read(gcpSpeechServiceProvider)),
+      vsync: this,
+      composer: _composerCtl.text,
+      canRecord: () => !_sending && (_chat?.provider.isAvailable ?? false),
+      onNotice: _showNotice,
+    );
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) _focusedChatId.state = widget.chatId;
     });
     // The coordinator owns bring-up; this screen only reflects it and lends
     // it a `context` for the sign-in sheets while mounted.
-    ref
-        .read(chatConnectCoordinatorProvider.notifier)
-        .attachUi(widget.chatId, this);
+    _connectCoordinator.attachUi(widget.chatId, this);
     ref.listenManual(
       chatConnectCoordinatorProvider.select((m) => m[widget.chatId]),
       (_, next) => _applyConnectProgress(next),
       fireImmediately: true,
     );
     _bootstrap();
-  }
-
-  void _onComposerChanged() {
-    final raw = _composer.text;
-    // The controller already owns the live text. Publishing a copied Riverpod
-    // map on every keystroke needlessly woke the whole provider graph; the
-    // draft is captured when this screen is disposed (and when Send clears it).
-    final has = raw.trim().isNotEmpty;
-    final slash =
-        raw.startsWith('/') && !raw.contains('\n') && !raw.contains(' ');
-    if (has != _composerHasText || slash != _showSlashMenu) {
-      _composerHasText = has;
-      _showSlashMenu = slash;
-      if (mounted) _composerUiEpoch.value++;
-    } else if (mounted && slash) {
-      _composerUiEpoch.value++; // refresh slash-command filtering only
-    }
   }
 
   /// When true, SQLite still has messages older than [_dbEntries] (offline).
@@ -420,26 +315,6 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
     // frames. Connect happens on send or an explicit Connect tap.
   }
 
-  List<ChatBlock> _blocksForMemoized(
-    List<TranscriptEntry> entries, {
-    bool openTurnActive = false,
-  }) {
-    final key = transcriptBlocksCacheKey(
-      entries,
-      openTurnActive: openTurnActive,
-    );
-    if (_cachedBlocks != null && _blocksCacheKey == key) {
-      return _cachedBlocks!;
-    }
-    final blocks = buildTranscriptBlocks(
-      entries,
-      openTurnActive: openTurnActive,
-    );
-    _cachedBlocks = blocks;
-    _blocksCacheKey = key;
-    return blocks;
-  }
-
   /// While the transcript is on screen the user is by definition seeing it, so
   /// keep the read watermark moving. Debounced: a streaming turn notifies far
   /// too often to write on every tick.
@@ -544,7 +419,10 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
     runtime.addListener(_runtimeListener!);
     _lastOutboundQueueLen = runtime.outboundQueue.length;
     _syncComposerRuntime(runtime);
-    _lastTranscriptFp = _transcriptContentFingerprint(runtime);
+    _publisher.lastFingerprint = _publisher.fingerprintOf(
+      RuntimeTranscriptSource(runtime),
+      dbEntryCount: _dbEntries.length,
+    );
     _publishTranscript();
     _chromeUiEpoch.value++;
     _transcriptUiEpoch.value++;
@@ -612,38 +490,15 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
       _ => '',
     };
   }
-
-  String _transcriptContentFingerprint(ChatSessionRuntime? runtime) {
-    if (runtime == null) {
-      return 'db:${_dbEntries.length}';
-    }
-    final tools = <String>[];
-    for (final e in runtime.entries) {
-      final t = e.tool;
-      if (t == null || !t.isActive) continue;
-      // Bucket output length so stdout growth does not thrash the list.
-      final outBucket = (t.rawOutput?.length ?? 0) >> 12; // 4 KiB buckets
-      tools.add('${t.toolCallId}:${t.status}:$outBucket');
-      if (tools.length >= 8) break;
-    }
-    return [
-      runtime.entries.length,
-      runtime.outboundQueue.length,
-      runtime.liveAssistantMessageId ?? '',
-      runtime.assistantBuffer.length >> 5, // 32-char buckets
-      runtime.thoughtBuffer.length >> 5,
-      runtime.isWorking ? 1 : 0,
-      runtime.pendingPermission?.requestId ?? '',
-      tools.join(','),
-    ].join('|');
-  }
-
   void _flushRuntimeUi() {
     if (!mounted || !_runtimeUiDirty) return;
     _runtimeUiDirty = false;
-    final fp = _transcriptContentFingerprint(_runtime);
-    if (fp != _lastTranscriptFp) {
-      _lastTranscriptFp = fp;
+    final fp = _publisher.fingerprintOf(
+      _transcriptSource,
+      dbEntryCount: _dbEntries.length,
+    );
+    if (fp != _publisher.lastFingerprint) {
+      _publisher.lastFingerprint = fp;
       _publishTranscript();
       // Chrome that mirrors transcript state (queue bar, permission prompt,
       // error banners) — cheap Scaffold rebuild, never the list itself.
@@ -660,42 +515,27 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
   /// Session closed — paint the SQLite transcript instead.
   void _dropRuntime() {
     _runtime = null;
-    _lastTranscriptFp = '';
+    _publisher.lastFingerprint = '';
     _publishTranscript();
+  }
+
+  /// The live session as the publisher sees it, or null when offline.
+  TranscriptSource? get _transcriptSource {
+    final runtime = _runtime;
+    return runtime == null ? null : RuntimeTranscriptSource(runtime);
   }
 
   /// Build the immutable picture the list paints and hand it to the view.
   void _publishTranscript() {
     if (!mounted) return;
-    final runtime = _runtime;
-    final queue = runtime?.outboundQueue ?? const <ChatMessage>[];
-    final queuedIds = {for (final m in queue) m.id};
-    // Queued messages live in the DB but stay out of [entries] until promoted,
-    // so filter defensively in case a stale row is still present.
-    final rawEntries = runtime?.entries ?? _dbEntries;
-    final liveAssistantId = runtime?.liveAssistantMessageId;
-    final filtered = [
-      for (final e in rawEntries)
-        if (e.messageId == null ||
-            (!queuedIds.contains(e.messageId) &&
-                e.messageId != liveAssistantId))
-          e,
-    ];
-    final entries = entriesByTime(filtered);
-    final streaming = runtime?.isWorking ?? false;
-    final blocks = _blocksForMemoized(entries, openTurnActive: streaming);
-    final next = TranscriptSnapshot(
-      blocks: blocks,
-      liveThinking: runtime?.thoughtBuffer ?? '',
-      liveAssistant: runtime?.assistantBuffer ?? '',
-      liveAssistantId: liveAssistantId,
-      streaming: streaming,
-      queued: queue.isEmpty ? const [] : List<ChatMessage>.from(queue),
+    _publisher.publish(
+      source: _transcriptSource,
+      dbEntries: _dbEntries,
       hasMoreOlder: _hasMoreOlderArchive,
       loadingOlder: _loadingOlderHistory,
     );
-    _transcriptN.value = next;
   }
+
 
   Future<void> _prefetchModelCatalogIfNeeded(
     ChatSessionRuntime runtime, {
@@ -842,12 +682,6 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
     }
     return 'Could not switch model: $compact';
   }
-
-  /// One-line connect failure for the compact banner (full text on tap).
-  static String _compactConnectError(
-    Object error, {
-    required AgentProvider provider,
-  }) => compactConnectError(error, provider: provider);
 
   Future<void> _showFullConnectError(String full) async {
     if (!mounted) return;
@@ -1045,87 +879,23 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
     final chat = _chat;
     if (host == null || chat == null || !mounted) return;
 
-    final action = await showModalBottomSheet<String>(
-      context: context,
-      showDragHandle: true,
-      builder: (ctx) {
-        final status = _connectStatus;
-        return SafeArea(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              ListTile(
-                title: Text(
-                  connecting
-                      ? (status ?? 'Connecting…')
-                      : connected
-                      ? 'Agent connected'
-                      : 'Agent disconnected',
-                ),
-                subtitle: Text(host.displayLabel),
-              ),
-              if (connecting)
-                ListTile(
-                  leading: Icon(
-                    Icons.stop_circle_outlined,
-                    color: Theme.of(ctx).colorScheme.error,
-                  ),
-                  title: const Text('Cancel connecting'),
-                  onTap: () => Navigator.pop(ctx, 'cancel'),
-                ),
-              if (!connected && !connecting)
-                ListTile(
-                  leading: const Icon(Icons.link),
-                  title: const Text('Connect'),
-                  onTap: () => Navigator.pop(ctx, 'connect'),
-                ),
-              if (connected)
-                ListTile(
-                  leading: const Icon(Icons.link_off),
-                  title: const Text('Disconnect this chat'),
-                  onTap: () => Navigator.pop(ctx, 'disconnect'),
-                ),
-              ListTile(
-                leading: const Icon(Icons.restart_alt),
-                title: const Text('Force reconnect'),
-                subtitle: const Text(
-                  'Drops the SSH bridge and attaches again — the agent '
-                  'keeps running on the host',
-                ),
-                onTap: () => Navigator.pop(ctx, 'force_reconnect'),
-              ),
-              ListTile(
-                leading: const Icon(Icons.refresh),
-                title: const Text('Start a new session'),
-                subtitle: const Text(
-                  'Fresh ACP session so newly added MCP tools attach',
-                ),
-                onTap: () => Navigator.pop(ctx, 'new_session'),
-              ),
-              ListTile(
-                leading: Icon(
-                  Icons.power_settings_new,
-                  color: Theme.of(ctx).colorScheme.error,
-                ),
-                title: const Text('Turn off ADSM'),
-                subtitle: const Text('Stops the daemon on this host'),
-                onTap: () => Navigator.pop(ctx, 'stop_adsm'),
-              ),
-            ],
-          ),
-        );
-      },
+    final action = await showChatConnectionSheet(
+      context,
+      connecting: connecting,
+      connected: connected,
+      hostLabel: host.displayLabel,
+      status: _connectStatus,
     );
     if (!mounted || action == null) return;
 
     switch (action) {
-      case 'cancel':
+      case ChatConnectionAction.cancel:
         _cancelConnect();
-      case 'connect':
+      case ChatConnectionAction.connect:
         unawaited(_ensureAcp());
-      case 'force_reconnect':
+      case ChatConnectionAction.forceReconnect:
         unawaited(_forceReconnect());
-      case 'disconnect':
+      case ChatConnectionAction.disconnect:
         _cancelConnect();
         await ref.read(activeAcpSessionsProvider.notifier).close(chat.id);
         if (mounted) {
@@ -1135,30 +905,12 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
             _error = null;
           });
         }
-      case 'new_session':
+      case ChatConnectionAction.newSession:
         unawaited(_startFreshSession());
-      case 'stop_adsm':
-        final ok = await showDialog<bool>(
-          context: context,
-          builder: (ctx) => AlertDialog(
-            title: const Text('Turn off ADSM?'),
-            content: Text(
-              'Stops the ADSM daemon on ${host.displayLabel}. '
-              'Open chats disconnect until you reconnect.',
-            ),
-            actions: [
-              TextButton(
-                onPressed: () => Navigator.pop(ctx, false),
-                child: const Text('Cancel'),
-              ),
-              FilledButton(
-                onPressed: () => Navigator.pop(ctx, true),
-                child: const Text('Turn off'),
-              ),
-            ],
-          ),
-        );
-        if (ok != true || !mounted) return;
+      case ChatConnectionAction.stopAdsm:
+        if (!await confirmStopAdsm(context, host.displayLabel) || !mounted) {
+          return;
+        }
         _cancelConnect();
         try {
           await ref.read(activeAcpSessionsProvider.notifier).close(chat.id);
@@ -1356,13 +1108,10 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
     if (runtime == null || runtime.closed) {
       // Connect failed — put the draft back.
       if (!mounted) return;
-      _composer.text = text;
+      _composerCtl.restore(text: text, images: images);
       setState(() {
         _deferredSendText = null;
         _deferredSendImages = const [];
-        _pendingImages
-          ..clear()
-          ..addAll(images);
       });
       return;
     }
@@ -1375,12 +1124,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
     } catch (e) {
       SafeLog.d('deferred send failed', e);
       if (!mounted) return;
-      _composer.text = text;
-      setState(() {
-        _pendingImages
-          ..clear()
-          ..addAll(images);
-      });
+      _composerCtl.restore(text: text, images: images);
     }
   }
 
@@ -1528,161 +1272,6 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
     }
   }
 
-  Future<void> _pickImages() async {
-    if (_chat == null || _pickingImages) return;
-    final room = ChatImageCodec.maxImagesPerPrompt - _pendingImages.length;
-    if (room <= 0) {
-      _showImageLimitSnack();
-      return;
-    }
-    setState(() => _pickingImages = true);
-    try {
-      final result = await FilePicker.pickFiles(
-        type: FileType.image,
-        allowMultiple: true,
-        withData: false,
-      );
-      if (result == null || result.files.isEmpty || !mounted) return;
-      final added = <ChatImageRef>[];
-      for (final f in result.files.take(room)) {
-        final path = f.path;
-        if (path == null) continue;
-        try {
-          added.add(
-            await ChatImageCodec.storePickedFile(
-              chatId: _chat!.id,
-              sourcePath: path,
-              fileName: f.name,
-            ),
-          );
-        } catch (e) {
-          SafeLog.d('store image failed', e);
-          if (mounted) {
-            ScaffoldMessenger.of(
-              context,
-            ).showSnackBar(SnackBar(content: Text('$e')));
-          }
-        }
-      }
-      if (!mounted || added.isEmpty) return;
-      setState(() => _pendingImages.addAll(added));
-    } catch (e) {
-      SafeLog.d('pick images failed', e);
-      if (mounted) {
-        ScaffoldMessenger.of(
-          context,
-        ).showSnackBar(SnackBar(content: Text('Could not pick images: $e')));
-      }
-    } finally {
-      if (mounted) setState(() => _pickingImages = false);
-    }
-  }
-
-  void _showImageLimitSnack() {
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text(
-          'You can attach up to ${ChatImageCodec.maxImagesPerPrompt} images.',
-        ),
-      ),
-    );
-  }
-
-  /// Attach pasted / keyboard-inserted images as pending composer images.
-  Future<void> _attachPastedImages(List<PastedImage> images) async {
-    if (_chat == null || images.isEmpty) return;
-    final room = ChatImageCodec.maxImagesPerPrompt - _pendingImages.length;
-    if (room <= 0) {
-      _showImageLimitSnack();
-      return;
-    }
-    final added = <ChatImageRef>[];
-    for (final img in images.take(room)) {
-      try {
-        added.add(
-          await ChatImageCodec.storeBytes(
-            chatId: _chat!.id,
-            bytes: img.bytes,
-            fileName: img.name,
-          ),
-        );
-      } catch (e) {
-        SafeLog.d('store pasted image failed', e);
-        if (mounted) {
-          ScaffoldMessenger.of(
-            context,
-          ).showSnackBar(SnackBar(content: Text('$e')));
-        }
-      }
-    }
-    if (!mounted || added.isEmpty) return;
-    setState(() => _pendingImages.addAll(added));
-    if (images.length > room) _showImageLimitSnack();
-  }
-
-  /// Cmd/Ctrl+V and "Paste image": attach clipboard images when there are
-  /// any, otherwise paste text as usual (unless [imagesOnly]).
-  Future<void> _pasteIntoComposer({bool imagesOnly = false}) async {
-    final images = await readClipboardImages(
-      max: ChatImageCodec.maxImagesPerPrompt,
-    );
-    if (!mounted) return;
-    if (images.isNotEmpty) {
-      await _attachPastedImages(images);
-      return;
-    }
-    if (imagesOnly) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('No image on the clipboard')),
-      );
-      return;
-    }
-    final text = (await Clipboard.getData(Clipboard.kTextPlain))?.text;
-    if (!mounted || text == null || text.isEmpty) return;
-    final value = _composer.value;
-    final sel = value.selection.isValid
-        ? value.selection
-        : TextSelection.collapsed(offset: value.text.length);
-    _composer.value = TextEditingValue(
-      text: value.text.replaceRange(sel.start, sel.end, text),
-      selection: TextSelection.collapsed(offset: sel.start + text.length),
-    );
-  }
-
-  void _onKeyboardInsertedContent(KeyboardInsertedContent content) {
-    final bytes = content.data;
-    if (bytes == null || bytes.isEmpty) return;
-    unawaited(
-      _attachPastedImages([
-        (bytes: bytes, name: 'inserted.${extForImageMime(content.mimeType)}'),
-      ]),
-    );
-  }
-
-  Widget _composerContextMenu(
-    BuildContext context,
-    EditableTextState editableTextState,
-  ) {
-    return AdaptiveTextSelectionToolbar.buttonItems(
-      anchors: editableTextState.contextMenuAnchors,
-      buttonItems: [
-        ...editableTextState.contextMenuButtonItems,
-        ContextMenuButtonItem(
-          label: 'Paste image',
-          onPressed: () {
-            ContextMenuController.removeAny();
-            unawaited(_pasteIntoComposer(imagesOnly: true));
-          },
-        ),
-      ],
-    );
-  }
-
-  void _removePendingImage(int index) {
-    if (index < 0 || index >= _pendingImages.length) return;
-    setState(() => _pendingImages.removeAt(index));
-  }
-
   /// Expand a tools group: pull full payloads, then drop them again on collapse.
   Future<List<ToolCallState>> _resolveToolGroupDetails(
     List<ToolCallState> summaries,
@@ -1725,26 +1314,14 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
     ];
   }
 
-  Future<void> _send() async {
-    final text = _composer.text.trim();
-    if (text.startsWith('/')) {
-      await _handleSlashCommand(text);
-      return;
-    }
-    final images = List<ChatImageRef>.from(_pendingImages);
-    if ((text.isEmpty && images.isEmpty) || _chat == null) return;
-    if (!_chat!.provider.isAvailable) return;
-
-    // Composer stays usable while a turn runs — messages go on the outbound
-    // queue. Never hold the send button across SSH/ADSM bring-up.
-    _composer.clear();
+  /// Deliver what the composer handed over: straight to a live runtime, or
+  /// parked until SSH/ADSM finishes coming up.
+  Future<void> _deliver(String text, List<ChatImageRef> images) async {
+    final chat = _chat;
+    if (chat == null) return;
     _syncComposerDraft('');
-    setState(() {
-      _pendingImages.clear();
-      _showSlashMenu = false;
-    });
 
-    final live = ref.read(activeAcpSessionsProvider.notifier).get(_chat!.id);
+    final live = ref.read(activeAcpSessionsProvider.notifier).get(chat.id);
     if (live != null && !live.closed) {
       setState(() => _sending = true);
       try {
@@ -1754,11 +1331,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
       } catch (e) {
         SafeLog.d('send failed', e);
         if (mounted) {
-          _composer.text = text;
+          _composerCtl.restore(text: text, images: images);
           setState(() {
-            _pendingImages
-              ..clear()
-              ..addAll(images);
             _showSdkInstallGuide = false;
             if (!isTransientBridgeError(e)) {
               _error = 'Send failed: $e';
@@ -1805,8 +1379,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
         .replaceFirst('/', '');
     final arg = space < 0 ? '' : trimmed.substring(space + 1).trim();
 
-    _composer.clear();
-    setState(() => _showSlashMenu = false);
+    _composerCtl.clearText();
 
     if (cmd == 'compress' || cmd.startsWith('comp')) {
       await _runCompress();
@@ -1894,57 +1467,6 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
     }
   }
 
-  void _pickSlashCommand(String cmd) {
-    if (cmd == 'compress') {
-      _composer.text = '/compress';
-      unawaited(_handleSlashCommand('/compress'));
-      return;
-    }
-    if (cmd == 'schedule') {
-      _composer.text = '/schedule ';
-      _composer.selection = const TextSelection.collapsed(offset: 10);
-      setState(() {
-        _composerHasText = true;
-        _showSlashMenu = false;
-      });
-    }
-  }
-
-  Widget _buildSlashMenu(ThemeData theme) {
-    final filter = _composer.text
-        .trimLeft()
-        .replaceFirst('/', '')
-        .toLowerCase();
-    final matches = _slashCommands
-        .where((c) => filter.isEmpty || c.cmd.startsWith(filter))
-        .toList();
-    if (matches.isEmpty) return const SizedBox.shrink();
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 6),
-      child: Material(
-        elevation: 2,
-        borderRadius: BorderRadius.circular(8),
-        color: theme.colorScheme.surfaceContainerHighest,
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            for (final c in matches)
-              ListTile(
-                dense: true,
-                leading: Icon(
-                  c.cmd == 'compress' ? Icons.compress : Icons.schedule,
-                  size: 20,
-                ),
-                title: Text('/${c.cmd}'),
-                subtitle: Text(c.hint),
-                onTap: () => _pickSlashCommand(c.cmd),
-              ),
-          ],
-        ),
-      ),
-    );
-  }
-
   Future<void> _forceRun({String? messageId}) async {
     final runtime =
         _runtime ??
@@ -2012,9 +1534,13 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
     }
     // Hand back the login-sheet delegate without disturbing an in-flight
     // connect; the coordinator keeps going without a screen.
-    ref
-        .read(chatConnectCoordinatorProvider.notifier)
-        .detachUi(widget.chatId, this);
+    //
+    // Through the captured notifier, never `ref`: Riverpod refuses `ref` once
+    // the element is unmounted, and `ConsumerStatefulElement.unmount` runs
+    // before `State.dispose`. Reading it here threw on every single close of
+    // a chat, and the throw took the whole rest of this method with it — the
+    // timers, the notifiers, the open recording and the unsaved draft.
+    _connectCoordinator.detachUi(widget.chatId, this);
     // Providers must not change mid-frame (unmount runs inside finalizeTree),
     // so clear focus once this frame is done; the guard keeps a chat that
     // took focus in the meantime untouched.
@@ -2027,740 +1553,155 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
     _runtimeUiCoalesce?.cancel();
     _chromeUiEpoch.dispose();
     _transcriptUiEpoch.dispose();
-    _composerUiEpoch.dispose();
-    _transcriptN.dispose();
+    _publisher.dispose();
     _transcriptCtl.dispose();
     _composerRuntimeN.dispose();
     _connectingN.dispose();
     _connectStatusN.dispose();
-    _voiceTick?.cancel();
-    _voicePulse.dispose();
-    _composer.removeListener(_onComposerChanged);
-    _syncComposerDraft();
-    if (_recordingVoice) {
-      unawaited(_speech.cancel());
-    }
-    _composer.dispose();
+    // Cancels an open recording and the elapsed ticker on its way out.
+    _voice.dispose();
+    // Saving the draft is a provider write, so it waits for the frame to end
+    // for the same reason the focus clear does. (Nothing ever reached this
+    // line before: the `ref` read above threw first, and the draft the user
+    // had half-typed was dropped on every close.)
+    final draft = _composerCtl.text.text;
+    Future<void>(() => _composerDrafts.setDraft(chatId, draft));
+    _composerCtl.dispose();
     super.dispose();
   }
 
-  Future<void> _startVoiceHold() async {
-    if (_sending ||
-        _recordingVoice ||
-        _voiceStarting ||
-        !_chat!.provider.isAvailable) {
+  /// The composer's own user-facing messages: mic unavailable, late
+  /// transcript, image limit, clipboard with no image on it.
+  void _showNotice(String message, {Duration? duration}) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(message),
+        // SnackBar's own default, spelled out because the controller may ask
+        // for a shorter one.
+        duration: duration ?? const Duration(milliseconds: 4000),
+      ),
+    );
+  }
+
+
+  /// Hand a message parked for a connect that has not landed back to the
+  /// composer — the only way out of a bring-up that is not going to finish.
+  void _editQueuedSend() {
+    final text = _deferredSendText;
+    final images = List<ChatImageRef>.from(_deferredSendImages);
+    _composerCtl.restore(text: text, images: images);
+    setState(() {
+      _deferredSendText = null;
+      _deferredSendImages = const [];
+    });
+  }
+
+  void _openProjectTerminal() {
+    final host = _host;
+    final repo = _repo;
+    if (host == null || repo == null) return;
+    final loc = Uri(
+      path: '/hosts/terminal/${host.id}',
+      queryParameters: {'cwd': repo.remotePath},
+    ).toString();
+    if (useDesktopShell(context)) {
+      context.go(loc);
+    } else {
+      context.push(loc);
+    }
+  }
+
+  /// Clear the error and try the handshake again from the top.
+  void _retryConnect(ChatSessionRuntime? runtime) {
+    setState(() {
+      _error = null;
+      _showSdkInstallGuide = false;
+    });
+    runtime?.lastError = null;
+    runtime?.deliveryError = null;
+    unawaited(() async {
+      await runtime?.resyncBusyFromHost();
+      await _ensureAcp();
+    }());
+  }
+
+  /// Dismiss the error banner.
+  ///
+  /// [runtime] is null for the setup-guide variant, which only ever cleared
+  /// the screen's own copy: a host that is still missing tmux should say so
+  /// again on the next attempt.
+  void _dismissError({ChatSessionRuntime? runtime}) {
+    setState(() {
+      _error = null;
+      _showSdkInstallGuide = false;
+    });
+    runtime?.lastError = null;
+    runtime?.deliveryError = null;
+  }
+
+  /// Close this device's session but leave the worker running on the host.
+  void _stopSessionFromSheet() {
+    unawaited(() async {
+      _cancelConnect();
+      final chat = _chat;
+      if (chat == null) return;
+      await ref.read(activeAcpSessionsProvider.notifier).close(chat.id);
+      if (mounted) {
+        _syncComposerRuntime(null);
+        setState(() {
+          _dropRuntime();
+          _error = null;
+        });
+      }
+    }());
+  }
+
+  /// The power icon, from the title bar or from the error banner.
+  ///
+  /// An ADSM bridge can report host-side health, so it gets the health sheet;
+  /// anything else gets the plain connect/disconnect sheet.
+  void _openConnectionControls({
+    required AdsmSession? adsmSession,
+    required bool connected,
+    required bool reconnecting,
+    bool fromTitleBar = false,
+  }) {
+    if (adsmSession != null) {
+      unawaited(
+        AdsmHealthSheet.show(
+          context,
+          session: adsmSession,
+          bridgeOpen: connected,
+          provider: _chat?.provider,
+          onReconnect: connected || _connecting ? null : _ensureAcp,
+          // Only ever offered from the title bar; the banner's icon sits next
+          // to its own Retry.
+          onForceReconnect: fromTitleBar
+              ? () {
+                  unawaited(_forceReconnect());
+                }
+              : null,
+          onNewSession: () {
+            unawaited(_startFreshSession());
+          },
+          onReauthed: () {
+            unawaited(_reconnectAfterReauth());
+          },
+          onStopped: _stopSessionFromSheet,
+        ),
+      );
       return;
     }
-    // New recording abandons any in-flight transcription.
-    if (_transcribingVoice) {
-      _transcribeEpoch++;
-      setState(() => _transcribingVoice = false);
+    // Nothing connected and nothing in flight: the icon means "connect".
+    if (fromTitleBar && !connected && !_connecting) {
+      unawaited(_ensureAcp());
+      return;
     }
-    // Armed before the first await, not after `speech.start()`: a quick tap
-    // released during the permission probe used to leave no record of the
-    // release at all, so the recorder came up to a finger that was already
-    // gone and latched on with no Stop button anywhere.
-    _voiceStarting = true;
-    _voiceReleasePending = false;
-    _voiceCancelPending = false;
-    try {
-      final speech = ref.read(gcpSpeechServiceProvider);
-      final available = await speech.isAvailable();
-      if (!mounted) return;
-      if (!available) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text(
-              'Speech recognition unavailable — enable mic + speech permissions.',
-            ),
-          ),
-        );
-        return;
-      }
-      // Released (or dragged to cancel) while we were asking — don't open the
-      // mic at all.
-      if (_voiceCancelPending || _voiceReleasePending) {
-        _voiceCancelPending = false;
-        _voiceReleasePending = false;
-        return;
-      }
-      await speech.start();
-      if (!mounted) {
-        await speech.cancel();
-        return;
-      }
-      if (_voiceCancelPending) {
-        await speech.cancel();
-        _voiceCancelPending = false;
-        _voiceReleasePending = false;
-        return;
-      }
-      HapticFeedback.mediumImpact();
-      _voiceTick?.cancel();
-      setState(() {
-        _recordingVoice = true;
-        _voiceLocked = false;
-        _voiceCancelArmed = false;
-        _voiceLockArmed = false;
-        _voiceDragDx = 0;
-        _voiceDragDy = 0;
-        _voiceStartedAt = DateTime.now();
-        _voiceElapsedSec = 0;
-      });
-      unawaited(_voicePulse.repeat(reverse: true));
-      _voiceTick = Timer.periodic(const Duration(seconds: 1), (_) {
-        if (!mounted || _voiceStartedAt == null) return;
-        setState(() {
-          _voiceElapsedSec = DateTime.now()
-              .difference(_voiceStartedAt!)
-              .inSeconds;
-        });
-      });
-      if (_voiceReleasePending) {
-        _voiceReleasePending = false;
-        await _onVoicePointerUp();
-      }
-    } catch (e) {
-      SafeLog.d('voice start failed', e);
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(
-              'Mic failed: ${GcpSpeechService.userFacingMessage(e)}',
-            ),
-          ),
-        );
-      }
-    } finally {
-      _voiceStarting = false;
-    }
-  }
-
-  void _onVoiceDragUpdate(Offset delta) {
-    if (!_recordingVoice || _voiceLocked) return;
-    setState(() {
-      _voiceDragDx = (_voiceDragDx + delta.dx).clamp(-160.0, 24.0);
-      _voiceDragDy = (_voiceDragDy + delta.dy).clamp(-120.0, 24.0);
-      final cancel = _voiceDragDx <= _voiceCancelThreshold;
-      final lock = !cancel && _voiceDragDy <= _voiceLockThreshold;
-      if (cancel != _voiceCancelArmed) {
-        HapticFeedback.selectionClick();
-      } else if (lock != _voiceLockArmed) {
-        HapticFeedback.selectionClick();
-      }
-      _voiceCancelArmed = cancel;
-      _voiceLockArmed = lock;
-    });
-  }
-
-  Future<void> _onVoicePointerUp() async {
-    final action = voiceReleaseAction(
-      starting: _voiceStarting,
-      recording: _recordingVoice,
-      cancelArmed: _voiceCancelArmed,
-      lockArmed: _voiceLockArmed,
-      locked: _voiceLocked,
-    );
-    switch (action) {
-      case VoiceRelease.ignore:
-        return;
-      case VoiceRelease.deferCancel:
-        _voiceReleasePending = true;
-        _voiceCancelPending = true;
-        return;
-      case VoiceRelease.deferRelease:
-        _voiceReleasePending = true;
-        return;
-      case VoiceRelease.cancel:
-        await _cancelVoiceRecord();
-        return;
-      case VoiceRelease.lock:
-        if (!_voiceLocked) {
-          HapticFeedback.lightImpact();
-          setState(() {
-            _voiceLocked = true;
-            _voiceLockArmed = false;
-            _voiceCancelArmed = false;
-            _voiceDragDx = 0;
-            _voiceDragDy = 0;
-          });
-        }
-        return;
-      case VoiceRelease.finish:
-        await _finishVoiceRecord();
-        return;
-    }
-  }
-
-  Future<void> _cancelVoiceRecord() async {
-    if (!_recordingVoice) return;
-    final speech = ref.read(gcpSpeechServiceProvider);
-    _voiceTick?.cancel();
-    _voicePulse.stop();
-    _voicePulse.value = 0;
-    setState(() {
-      _recordingVoice = false;
-      _voiceLocked = false;
-      _voiceCancelArmed = false;
-      _voiceLockArmed = false;
-      _voiceDragDx = 0;
-      _voiceDragDy = 0;
-      _voiceStartedAt = null;
-      _voiceElapsedSec = 0;
-    });
-    HapticFeedback.heavyImpact();
-    try {
-      await speech.cancel();
-    } catch (e) {
-      SafeLog.d('voice cancel failed', e);
-    }
-  }
-
-  Future<void> _finishVoiceRecord() async {
-    if (!_recordingVoice || _transcribingVoice) return;
-    final speech = ref.read(gcpSpeechServiceProvider);
-    _voiceTick?.cancel();
-    _voicePulse.stop();
-    _voicePulse.value = 0;
-    final epoch = ++_transcribeEpoch;
-    final baseline = _composer.text;
-    setState(() {
-      _recordingVoice = false;
-      _voiceLocked = false;
-      _voiceCancelArmed = false;
-      _voiceLockArmed = false;
-      _voiceDragDx = 0;
-      _voiceDragDy = 0;
-      _voiceStartedAt = null;
-      _transcribingVoice = true;
-    });
-    HapticFeedback.lightImpact();
-    try {
-      final text = await speech.stopAndTranscribe().timeout(
-        const Duration(seconds: 2),
-        onTimeout: () => throw TimeoutException('Speech-to-text timed out'),
-      );
-      if (!mounted || epoch != _transcribeEpoch) return;
-      // User typed while we waited — their text wins; drop the transcript.
-      if (_composer.text != baseline) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text('Kept your typed text (skipped late transcript).'),
-            duration: Duration(seconds: 2),
-          ),
-        );
-        return;
-      }
-      if (text.isEmpty) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('No speech detected — try again.')),
-        );
-      } else {
-        _composer.text = baseline.trim().isEmpty
-            ? text
-            : '${baseline.trim()} $text';
-        _composer.selection = TextSelection.collapsed(
-          offset: _composer.text.length,
-        );
-      }
-    } on TimeoutException {
-      SafeLog.d('voice transcribe timed out (>3s)');
-      if (mounted && epoch == _transcribeEpoch) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text(
-              'Transcription took too long — type your message instead.',
-            ),
-          ),
-        );
-      }
-    } catch (e) {
-      SafeLog.d('voice transcribe failed', e);
-      if (mounted && epoch == _transcribeEpoch) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text(GcpSpeechService.userFacingMessage(e))),
-        );
-      }
-    } finally {
-      if (mounted && epoch == _transcribeEpoch) {
-        setState(() {
-          _transcribingVoice = false;
-          _voiceElapsedSec = 0;
-        });
-      }
-    }
-  }
-
-  String _fmtVoiceElapsed(int sec) {
-    final m = sec ~/ 60;
-    final s = sec % 60;
-    return '${m.toString().padLeft(1, '0')}:${s.toString().padLeft(2, '0')}';
-  }
-
-  Widget _buildVoiceHintBar(ThemeData theme) {
-    if (_transcribingVoice) {
-      return Padding(
-        padding: const EdgeInsets.only(bottom: 8),
-        child: Row(
-          children: [
-            SizedBox(
-              width: 14,
-              height: 14,
-              child: CircularProgressIndicator(
-                strokeWidth: 2,
-                color: theme.colorScheme.primary,
-              ),
-            ),
-            const SizedBox(width: 8),
-            Text(
-              'Finishing speech…',
-              style: theme.textTheme.labelMedium?.copyWith(
-                fontWeight: FontWeight.w600,
-              ),
-            ),
-          ],
-        ),
-      );
-    }
-    if (!_recordingVoice) return const SizedBox.shrink();
-
-    final cancel = _voiceCancelArmed;
-    final locked = _voiceLocked;
-    final lockHint = _voiceLockArmed && !locked;
-    final label = cancel
-        ? 'Release to cancel'
-        : locked
-        ? 'Locked — tap stop when done'
-        : lockHint
-        ? 'Release to lock'
-        : 'Slide left to cancel · up to lock';
-
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 8),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Row(
-            children: [
-              AnimatedBuilder(
-                animation: _voicePulse,
-                builder: (context, child) {
-                  final t = _voicePulse.value;
-                  return Container(
-                    width: 10,
-                    height: 10,
-                    decoration: BoxDecoration(
-                      shape: BoxShape.circle,
-                      color: (cancel ? theme.colorScheme.error : Colors.red)
-                          .withValues(alpha: 0.45 + 0.55 * t),
-                      boxShadow: [
-                        BoxShadow(
-                          color: Colors.red.withValues(alpha: 0.25 + 0.35 * t),
-                          blurRadius: 6 + 8 * t,
-                          spreadRadius: 1 + 2 * t,
-                        ),
-                      ],
-                    ),
-                  );
-                },
-              ),
-              const SizedBox(width: 8),
-              Text(
-                _fmtVoiceElapsed(_voiceElapsedSec),
-                style: theme.textTheme.labelLarge?.copyWith(
-                  fontFeatures: const [FontFeature.tabularFigures()],
-                  fontWeight: FontWeight.w700,
-                ),
-              ),
-              const SizedBox(width: 12),
-              Expanded(
-                child: Text(
-                  label,
-                  style: theme.textTheme.labelMedium?.copyWith(
-                    color: cancel
-                        ? theme.colorScheme.error
-                        : theme.colorScheme.onSurfaceVariant,
-                    fontWeight: FontWeight.w600,
-                  ),
-                ),
-              ),
-              if (!locked && !cancel)
-                Opacity(
-                  opacity: (_voiceDragDx / _voiceCancelThreshold).clamp(
-                    0.0,
-                    1.0,
-                  ),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Icon(
-                        Icons.chevron_left,
-                        size: 18,
-                        color: theme.colorScheme.error,
-                      ),
-                      Text(
-                        'Cancel',
-                        style: theme.textTheme.labelSmall?.copyWith(
-                          color: theme.colorScheme.error,
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              if (lockHint || locked)
-                Padding(
-                  padding: const EdgeInsets.only(left: 8),
-                  child: Icon(
-                    Icons.lock,
-                    size: 16,
-                    color: theme.colorScheme.primary,
-                  ),
-                ),
-            ],
-          ),
-          _liveWordsPreview(theme),
-        ],
-      ),
-    );
-  }
-
-  /// The words recognised so far, under the recording row while the mic is
-  /// held. Without this nothing showed until release, so a long dictation
-  /// was a leap of faith — and a misheard opening went unnoticed until the
-  /// whole thing landed in the composer.
-  Widget _liveWordsPreview(ThemeData theme) {
-    return ValueListenableBuilder<String>(
-      valueListenable: _speech.liveWords,
-      builder: (context, words, _) {
-        final tail = GcpSpeechService.tailForPreview(words);
-        if (tail.isEmpty) return const SizedBox.shrink();
-        return Padding(
-          padding: const EdgeInsets.only(top: 6, left: 18),
-          child: Text(
-            tail,
-            maxLines: 3,
-            overflow: TextOverflow.ellipsis,
-            style: theme.textTheme.bodyMedium?.copyWith(
-              color: theme.colorScheme.onSurfaceVariant,
-            ),
-          ),
-        );
-      },
-    );
-  }
-
-  /// Desktop: Enter sends, Shift+Enter inserts a newline.
-  /// Cmd/Ctrl+V on any hardware keyboard; Enter-to-send on desktop only.
-  KeyEventResult _composerKey(FocusNode node, KeyEvent event) {
-    if (event is! KeyDownEvent) return KeyEventResult.ignored;
-    if (event.logicalKey == LogicalKeyboardKey.keyV) {
-      final keyboard = HardwareKeyboard.instance;
-      final apple = Platform.isMacOS || Platform.isIOS;
-      final primary = apple
-          ? keyboard.isMetaPressed
-          : keyboard.isControlPressed;
-      final other = apple ? keyboard.isControlPressed : keyboard.isMetaPressed;
-      if (primary &&
-          !other &&
-          !keyboard.isShiftPressed &&
-          !keyboard.isAltPressed) {
-        unawaited(_pasteIntoComposer());
-        return KeyEventResult.handled;
-      }
-      return KeyEventResult.ignored;
-    }
-    if (!useDesktopShell()) return KeyEventResult.ignored;
-    if (event.logicalKey != LogicalKeyboardKey.enter &&
-        event.logicalKey != LogicalKeyboardKey.numpadEnter) {
-      return KeyEventResult.ignored;
-    }
-    // Let IME finish composition.
-    if (_composer.value.isComposingRangeValid) {
-      return KeyEventResult.ignored;
-    }
-    final pressed = HardwareKeyboard.instance.logicalKeysPressed;
-    final shift =
-        pressed.contains(LogicalKeyboardKey.shiftLeft) ||
-        pressed.contains(LogicalKeyboardKey.shiftRight);
-    if (shift) return KeyEventResult.ignored;
-    if (!_sending && !_compressing) {
-      unawaited(_send());
-    }
-    return KeyEventResult.handled;
-  }
-
-  Widget _buildComposerField({
-    required ThemeData theme,
-    required bool streaming,
-    required bool connected,
-    int queuedCount = 0,
-  }) {
-    const fieldRadius = 26.0;
-    final fill = theme.colorScheme.surfaceContainerHighest.withValues(
-      alpha: 0.55,
-    );
-    final outline = theme.colorScheme.outlineVariant;
-
-    final hint = () {
-      if (_connecting) return 'Connecting agent…';
-      if (queuedCount > 0) {
-        return queuedCount == 1
-            ? '1 follow-up waiting — Force run is above…'
-            : '$queuedCount follow-ups waiting — Force run is above…';
-      }
-      if (streaming) {
-        return 'Agent is busy — send to queue a follow-up…';
-      }
-      if (connected) return 'Message ${_chat!.provider.label} agent…';
-      return 'Message agent…';
-    }();
-
-    // Row-inside-pill (not a Stack overlay) so mic/send stay inside the
-    // rounded chrome on desktop density — the old bottomRight Stack let the
-    // send circle hang past the curve.
-    return DecoratedBox(
-      decoration: BoxDecoration(
-        color: fill,
-        borderRadius: BorderRadius.circular(fieldRadius),
-        border: Border.all(color: outline),
-      ),
-      child: Padding(
-        padding: const EdgeInsets.fromLTRB(4, 4, 4, 4),
-        child: Row(
-          crossAxisAlignment: CrossAxisAlignment.end,
-          children: [
-            Expanded(
-              child: Focus(
-                onKeyEvent: _composerKey,
-                child: TextField(
-                  controller: _composer,
-                  contextMenuBuilder: _composerContextMenu,
-                  contentInsertionConfiguration: ContentInsertionConfiguration(
-                    allowedMimeTypes: kInsertableImageMimeTypes,
-                    onContentInserted: _onKeyboardInsertedContent,
-                  ),
-                  minLines: 1,
-                  maxLines: 5,
-                  textInputAction: useDesktopShell()
-                      ? TextInputAction.newline
-                      : TextInputAction.send,
-                  enabled: _chat!.provider.isAvailable,
-                  decoration: InputDecoration(
-                    hintText: hint,
-                    filled: false,
-                    isDense: true,
-                    contentPadding: const EdgeInsets.fromLTRB(12, 10, 8, 10),
-                    border: InputBorder.none,
-                    enabledBorder: InputBorder.none,
-                    focusedBorder: InputBorder.none,
-                    disabledBorder: InputBorder.none,
-                  ),
-                  onSubmitted: useDesktopShell()
-                      ? null
-                      : (_) {
-                          if (!_sending && !_compressing) {
-                            unawaited(_send());
-                          }
-                        },
-                ),
-              ),
-            ),
-            _buildInlineMicButton(theme: theme),
-            const SizedBox(width: 2),
-            _buildInlinePrimaryButton(theme: theme, streaming: streaming),
-          ],
-        ),
-      ),
-    );
-  }
-
-  /// Diameter of the composer's circular buttons (send / mic).
-  ///
-  /// 36 px is below every platform's minimum touch target, and these two sit
-  /// side by side at the very bottom of a phone screen where the thumb is
-  /// least accurate — a mis-hit sends instead of recording. Desktop keeps the
-  /// compact circle: the pointer is exact and the composer row is short.
-  double get _composerButtonSize => useDesktopShell(context) ? 36 : 44;
-
-  /// Filled circle inside the composer: Send, Queue, or Stop.
-  Widget _buildInlinePrimaryButton({
-    required ThemeData theme,
-    required bool streaming,
-  }) {
-    // Only block on an in-flight send/compress. [_connecting] used to freeze
-    // the button as a spinner for the whole SSH/ADSM bring-up (often stuck on
-    // a misleading "Claude ACP ready"), so users could type but never send.
-    // [_send] still awaits [_ensureAcp] before delivering.
-    final busy = _sending || _compressing;
-    final hasPayload = _composerHasText || _pendingImages.isNotEmpty;
-    final isStop = streaming && !hasPayload;
-    final isQueue = streaming && hasPayload;
-    final enabled =
-        !busy && _chat!.provider.isAvailable && (streaming || hasPayload);
-
-    final tooltip = isStop
-        ? 'Stop'
-        : isQueue
-        ? 'Queue message'
-        : 'Send';
-
-    return Tooltip(
-      message: tooltip,
-      child: Material(
-        color: enabled
-            ? theme.colorScheme.onSurface
-            : theme.colorScheme.onSurface.withValues(alpha: 0.35),
-        shape: const CircleBorder(),
-        clipBehavior: Clip.antiAlias,
-        child: InkWell(
-          onTap: !enabled
-              ? null
-              : () async {
-                  if (isStop) {
-                    final rt =
-                        _runtime ??
-                        ref
-                            .read(activeAcpSessionsProvider.notifier)
-                            .get(widget.chatId);
-                    if (rt == null) return;
-                    try {
-                      await rt.unstick();
-                    } catch (e) {
-                      SafeLog.d('stop turn failed', e);
-                    }
-                    if (mounted) setState(() {});
-                    return;
-                  }
-                  unawaited(_send());
-                },
-          child: SizedBox(
-            width: _composerButtonSize,
-            height: _composerButtonSize,
-            child: Center(
-              child: busy
-                  ? SizedBox(
-                      width: 16,
-                      height: 16,
-                      child: CircularProgressIndicator(
-                        strokeWidth: 2,
-                        color: theme.colorScheme.surface,
-                      ),
-                    )
-                  : Icon(
-                      isStop
-                          ? Icons.stop_rounded
-                          : isQueue
-                          ? Icons.playlist_add
-                          : Icons.arrow_upward_rounded,
-                      size: isStop ? 20 : 22,
-                      color: theme.colorScheme.surface,
-                    ),
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-
-  Widget _buildInlineMicButton({required ThemeData theme}) {
-    final busy = _sending || _compressing;
-
-    if (_voiceLocked && _recordingVoice) {
-      return Tooltip(
-        message: 'Stop & transcribe',
-        child: Material(
-          color: theme.colorScheme.primary,
-          shape: const CircleBorder(),
-          clipBehavior: Clip.antiAlias,
-          child: InkWell(
-            onTap: busy ? null : () => unawaited(_finishVoiceRecord()),
-            child: SizedBox(
-              width: _composerButtonSize,
-              height: _composerButtonSize,
-              child: Icon(
-                Icons.stop_rounded,
-                size: 20,
-                color: theme.colorScheme.onPrimary,
-              ),
-            ),
-          ),
-        ),
-      );
-    }
-
-    return Listener(
-      behavior: HitTestBehavior.opaque,
-      onPointerDown: busy || !_chat!.provider.isAvailable
-          ? null
-          : (_) => unawaited(_startVoiceHold()),
-      // Release is always wired, never gated on [_recordingVoice]. Gating it
-      // here meant a quick tap — up before the recorder finished starting —
-      // had no handler to run, so recording latched on with no Stop button;
-      // [_onVoicePointerUp] does the gating (and defers a release that lands
-      // mid-startup).
-      onPointerMove: (e) => _onVoiceDragUpdate(e.delta),
-      onPointerUp: (_) => unawaited(_onVoicePointerUp()),
-      onPointerCancel: (_) => unawaited(_onVoicePointerUp()),
-      child: AnimatedBuilder(
-        animation: _voicePulse,
-        builder: (context, _) {
-          final pulse = _recordingVoice ? _voicePulse.value : 0.0;
-          final cancel = _voiceCancelArmed;
-          final recording = _recordingVoice;
-
-          return Transform.translate(
-            offset: recording
-                ? Offset(_voiceDragDx * 0.25, _voiceDragDy * 0.2)
-                : Offset.zero,
-            child: SizedBox(
-              width: _composerButtonSize,
-              height: _composerButtonSize,
-              child: Stack(
-                alignment: Alignment.center,
-                clipBehavior: Clip.none,
-                children: [
-                  if (recording && !cancel)
-                    Positioned(
-                      top: -22,
-                      child: Opacity(
-                        opacity: (-_voiceDragDy / 56).clamp(0.0, 1.0),
-                        child: Icon(
-                          Icons.lock_outline,
-                          size: 16,
-                          color: theme.colorScheme.primary,
-                        ),
-                      ),
-                    ),
-                  Material(
-                    color: cancel
-                        ? theme.colorScheme.error
-                        : recording
-                        ? Color.lerp(
-                            theme.colorScheme.error,
-                            const Color(0xFFE53935),
-                            pulse,
-                          )!
-                        : Colors.transparent,
-                    shape: const CircleBorder(),
-                    clipBehavior: Clip.antiAlias,
-                    child: SizedBox(
-                      width: _composerButtonSize,
-                      height: _composerButtonSize,
-                      child: Icon(
-                        cancel ? Icons.delete_outline : Icons.mic_none_outlined,
-                        size: 22,
-                        color: cancel || recording
-                            ? theme.colorScheme.onError
-                            : theme.colorScheme.onSurfaceVariant,
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          );
-        },
+    unawaited(
+      _showConnectionControls(
+        connecting: _connecting || reconnecting,
+        connected: connected,
       ),
     );
   }
@@ -2790,10 +1731,10 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
 
     // Scaffold chrome rebuilds on [_transcriptUiEpoch] (content changes,
     // ≤3 Hz); status labels on [_chromeUiEpoch]. The transcript list is a
-    // [TranscriptView] fed by [_transcriptN] and never rebuilt from here.
+    // [TranscriptView] fed by [TranscriptPublisher] and never rebuilt here.
     final Widget shell = ListenableBuilder(
       listenable: _transcriptUiEpoch,
-      child: _buildIsolatedComposer(),
+      child: _buildComposer(),
       builder: (context, composerChild) {
         final theme = Theme.of(context);
 
@@ -2827,497 +1768,106 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
         }();
         final connected = runtime != null && !runtime.closed;
         final reconnecting = runtime?.reconnecting ?? false;
+        final showGuide =
+            displayError != null &&
+            (_showSdkInstallGuide ||
+                ChatConnectionBanner.looksLikeSetupFailure(displayError));
 
         return Scaffold(
-          appBar: AppBar(
-            automaticallyImplyLeading: !useDesktopShell(context),
-            title: InkWell(
-              onTap: _renameChat,
-              borderRadius: BorderRadius.circular(8),
-              child: Padding(
-                padding: const EdgeInsets.symmetric(vertical: 2),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Flexible(
-                          child: Text(
-                            _chat!.title,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                          ),
-                        ),
-                        const SizedBox(width: 4),
-                        Icon(
-                          Icons.edit_outlined,
-                          size: 14,
-                          color: theme.colorScheme.onSurfaceVariant,
-                        ),
-                      ],
-                    ),
-                    ListenableBuilder(
-                      listenable: _chromeUiEpoch,
-                      builder: (context, _) {
-                        final statusLabel = _chromeStatusLabel(_runtime);
-                        return Text(
-                          '${_repo?.name ?? ''} · ${_chat!.provider.label}$statusLabel',
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: theme.textTheme.bodySmall,
-                        );
-                      },
-                    ),
-                  ],
-                ),
-              ),
+          appBar: ChatTitleBar(
+            title: _chat!.title,
+            subtitle: () =>
+                '${_repo?.name ?? ''} · ${_chat!.provider.label}'
+                '${_chromeStatusLabel(_runtime)}',
+            chromeEpoch: _chromeUiEpoch,
+            onRename: _renameChat,
+            connectState: Listenable.merge([_connectingN, _connectStatusN]),
+            connecting: () => _connecting,
+            connectStatus: () => _connectStatus,
+            reconnecting: reconnecting,
+            reconnectAttempts: runtime?.reconnectAttempts ?? 0,
+            connected: connected,
+            hasHostStatus: adsmSession != null,
+            onConnectTap: () => _openConnectionControls(
+              adsmSession: adsmSession,
+              connected: connected,
+              reconnecting: reconnecting,
+              fromTitleBar: true,
             ),
-            actions: [
-              if (_repo != null && _host != null)
-                IconButton(
-                  tooltip: 'Project files',
-                  onPressed: () {
-                    ProjectFilesScreen.open(
-                      context,
-                      host: _host!,
-                      rootPath: _repo!.remotePath,
-                      title: _repo!.name,
-                    );
-                  },
-                  icon: const Icon(Icons.folder_open_outlined),
-                ),
-              if (_repo != null && _host != null)
-                IconButton(
-                  tooltip: 'Terminal in project',
-                  onPressed: () {
-                    final loc = Uri(
-                      path: '/hosts/terminal/${_host!.id}',
-                      queryParameters: {'cwd': _repo!.remotePath},
-                    ).toString();
-                    if (useDesktopShell(context)) {
-                      context.go(loc);
-                    } else {
-                      context.push(loc);
-                    }
-                  },
-                  icon: const Icon(Icons.terminal),
-                ),
-              // Archon's own controls: who it looks after, and how it speaks.
-              if (_chat?.isArchon ?? false) ...[
-                IconButton(
-                  tooltip: 'What Archon did',
-                  icon: const Icon(Icons.history),
-                  onPressed: () => unawaited(ArchonActivityPanel.show(context)),
-                ),
-                IconButton(
-                  tooltip: 'Auto-managed agents',
-                  icon: const Icon(Icons.checklist_outlined),
-                  onPressed: () => unawaited(ArchonManagedPanel.show(context)),
-                ),
-                IconButton(
-                  tooltip: 'Archon settings',
-                  icon: const Icon(Icons.settings_outlined),
-                  onPressed: () => unawaited(ArchonSettingsSheet.show(context)),
-                ),
-              ],
-              // Forking Archon would make a second manager; there is one.
-              if (_repo != null &&
-                  _host != null &&
-                  _chat != null &&
-                  !_chat!.isArchon)
-                IconButton(
-                  tooltip: 'Fork agent — new agent, same context',
-                  onPressed: _forking ? null : () => unawaited(_forkChat()),
-                  icon: _forking
-                      ? const SizedBox(
-                          width: 18,
-                          height: 18,
-                          child: CircularProgressIndicator(strokeWidth: 2),
-                        )
-                      : const Icon(Icons.call_split),
-                ),
-              ListenableBuilder(
-                listenable: Listenable.merge([_connectingN, _connectStatusN]),
-                builder: (context, _) {
-                  final connecting = _connecting;
-                  final connectStatus = _connectStatus;
-                  return Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      if (connecting || reconnecting)
-                        Padding(
-                          padding: const EdgeInsets.only(right: 4),
-                          child: Tooltip(
-                            message:
-                                connectStatus ??
-                                'Reconnecting (${runtime?.reconnectAttempts ?? 0})…',
-                            child: const SizedBox(
-                              width: 18,
-                              height: 18,
-                              child: CircularProgressIndicator(strokeWidth: 2),
-                            ),
-                          ),
-                        ),
-                      IconButton(
-                        tooltip: connecting
-                            ? (connectStatus ?? 'Connecting — tap for controls')
-                            : reconnecting
-                            ? 'Reconnecting — tap for controls'
-                            : adsmSession != null
-                            ? 'ADSM host status'
-                            : connected
-                            ? 'Agent live — keeps running on the host if you disconnect'
-                            : 'Connect agent',
-                        onPressed: () {
-                          if (adsmSession != null) {
-                            unawaited(
-                              AdsmHealthSheet.show(
-                                context,
-                                session: adsmSession,
-                                bridgeOpen: connected,
-                                provider: _chat?.provider,
-                                onReconnect: connected || connecting
-                                    ? null
-                                    : _ensureAcp,
-                                onForceReconnect: () {
-                                  unawaited(_forceReconnect());
-                                },
-                                onNewSession: () {
-                                  unawaited(_startFreshSession());
-                                },
-                                onReauthed: () {
-                                  unawaited(_reconnectAfterReauth());
-                                },
-                                onStopped: () {
-                                  unawaited(() async {
-                                    _cancelConnect();
-                                    final chat = _chat;
-                                    if (chat == null) return;
-                                    await ref
-                                        .read(
-                                          activeAcpSessionsProvider.notifier,
-                                        )
-                                        .close(chat.id);
-                                    if (mounted) {
-                                      _syncComposerRuntime(null);
-                                      setState(() {
-                                        _dropRuntime();
-                                        _error = null;
-                                      });
-                                    }
-                                  }());
-                                },
-                              ),
-                            );
-                            return;
-                          }
-                          if (!connected && !connecting) {
-                            unawaited(_ensureAcp());
-                            return;
-                          }
-                          unawaited(
-                            _showConnectionControls(
-                              connecting: connecting || reconnecting,
-                              connected: connected,
-                            ),
-                          );
-                        },
-                        icon: Icon(
-                          connecting || reconnecting
-                              ? Icons.power_settings_new
-                              : connected
-                              ? Icons.sensors
-                              : Icons.link,
-                        ),
-                      ),
-                    ],
-                  );
-                },
-              ),
-            ],
+            onProjectFiles: _repo != null && _host != null
+                ? () => ProjectFilesScreen.open(
+                    context,
+                    host: _host!,
+                    rootPath: _repo!.remotePath,
+                    title: _repo!.name,
+                  )
+                : null,
+            onTerminal: _repo != null && _host != null
+                ? _openProjectTerminal
+                : null,
+            archon: _chat?.isArchon ?? false,
+            // Forking Archon would make a second manager; there is one.
+            onFork: _repo != null && _host != null && !_chat!.isArchon
+                ? () => unawaited(_forkChat())
+                : null,
+            forking: _forking,
           ),
           body: Column(
             children: [
-              Material(
-                color: theme.colorScheme.surfaceContainerHighest.withValues(
-                  alpha: 0.4,
-                ),
-                child: SingleChildScrollView(
-                  scrollDirection: Axis.horizontal,
-                  padding: const EdgeInsets.fromLTRB(12, 8, 12, 8),
-                  child: Row(
-                    children: [
-                      _ToolbarChip(
-                        icon: Icons.tune,
-                        label: _mode.label,
-                        opensMenu: true,
-                        onTap: _pickMode,
-                      ),
-                      const SizedBox(width: 8),
-                      _ToolbarChip(
-                        icon: Icons.auto_awesome_outlined,
-                        label: _selectedModel?.name ?? 'Model',
-                        detail: () {
-                          final usage = TurnMetricsLabel.formatContextUsage(
-                            runtime?.usageTokensUsed,
-                            runtime?.usageContextSize,
-                          );
-                          if (usage != null) return usage;
-                          final badges = _selectedModel?.badges.join(' · ');
-                          return (badges != null && badges.isNotEmpty)
-                              ? badges
-                              : null;
-                        }(),
-                        opensMenu: true,
-                        onTap: _pickModel,
-                      ),
-                      const SizedBox(width: 8),
-                      _ToolbarChip(
-                        icon: _permission == PermissionPolicy.allowAll
-                            ? Icons.verified_user_outlined
-                            : Icons.privacy_tip_outlined,
-                        label: _permission.label,
-                        selected: _permission == PermissionPolicy.allowAll,
-                        onTap: () => _setPermission(
-                          _permission == PermissionPolicy.allowAll
-                              ? PermissionPolicy.ask
-                              : PermissionPolicy.allowAll,
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-              ListenableBuilder(
-                listenable: Listenable.merge([_connectingN, _connectStatusN]),
-                builder: (context, _) {
-                  if (_deferredSendText == null) return const SizedBox.shrink();
-                  return Material(
-                    color: theme.colorScheme.surfaceContainerHighest.withValues(
-                      alpha: 0.7,
-                    ),
-                    child: Padding(
-                      padding: const EdgeInsets.fromLTRB(12, 6, 8, 6),
-                      child: Row(
-                        children: [
-                          Icon(
-                            Icons.schedule,
-                            size: 16,
-                            color: theme.colorScheme.onSurfaceVariant,
-                          ),
-                          const SizedBox(width: 8),
-                          Expanded(
-                            child: Text(
-                              _connecting
-                                  ? 'Message queued — ${_connectStatus ?? 'connecting…'}'
-                                  : 'Message queued — waiting for host',
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: theme.textTheme.bodySmall,
-                            ),
-                          ),
-                          TextButton(
-                            style: TextButton.styleFrom(
-                              visualDensity: VisualDensity.compact,
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 8,
-                              ),
-                            ),
-                            onPressed: () {
-                              final text = _deferredSendText;
-                              final images = List<ChatImageRef>.from(
-                                _deferredSendImages,
-                              );
-                              setState(() {
-                                _deferredSendText = null;
-                                _deferredSendImages = const [];
-                                if (text != null) _composer.text = text;
-                                _pendingImages
-                                  ..clear()
-                                  ..addAll(images);
-                              });
-                            },
-                            child: const Text('Edit'),
-                          ),
-                        ],
-                      ),
-                    ),
+              ChatToolbarRow(
+                mode: _mode,
+                modelLabel: _selectedModel?.name ?? 'Model',
+                modelDetail: () {
+                  final usage = TurnMetricsLabel.formatContextUsage(
+                    runtime?.usageTokensUsed,
+                    runtime?.usageContextSize,
                   );
-                },
+                  if (usage != null) return usage;
+                  final badges = _selectedModel?.badges.join(' · ');
+                  return (badges != null && badges.isNotEmpty) ? badges : null;
+                }(),
+                permission: _permission,
+                onPickMode: _pickMode,
+                onPickModel: _pickModel,
+                onTogglePermission: () => _setPermission(
+                  _permission == PermissionPolicy.allowAll
+                      ? PermissionPolicy.ask
+                      : PermissionPolicy.allowAll,
+                ),
               ),
-              if (displayError != null &&
-                  (_showSdkInstallGuide ||
-                      displayError.toLowerCase().contains('tmux') ||
-                      displayError.toLowerCase().contains('not installed')))
-                ConstrainedBox(
-                  constraints: BoxConstraints(
-                    maxHeight: MediaQuery.sizeOf(context).height * 0.38,
+              QueuedSendBanner(
+                connectState: Listenable.merge([
+                  _connectingN,
+                  _connectStatusN,
+                ]),
+                connecting: () => _connecting,
+                connectStatus: () => _connectStatus,
+                queued: () => _deferredSendText != null,
+                onEdit: _editQueuedSend,
+              ),
+              if (displayError != null)
+                ChatConnectionBanner(
+                  message: displayError,
+                  provider: _chat?.provider ?? AgentProvider.cursor,
+                  setupGuide: guide,
+                  showSetupGuide: showGuide,
+                  connected: connected,
+                  connecting: _connecting,
+                  reauthInFlight: _authReauthInFlight,
+                  onShowFull: (full) => unawaited(_showFullConnectError(full)),
+                  onRetry: () => _retryConnect(runtime),
+                  onConnectionControls: () => _openConnectionControls(
+                    adsmSession: adsmSession,
+                    connected: connected,
+                    reconnecting: reconnecting,
                   ),
-                  child: SingleChildScrollView(
-                    child: AgentSetupErrorBanner(
-                      message: displayError,
-                      setupGuide: guide,
-                      onDismiss: () => setState(() {
-                        _error = null;
-                        _showSdkInstallGuide = false;
-                      }),
-                    ),
-                  ),
-                )
-              else if (displayError != null)
-                Material(
-                  color: theme.colorScheme.errorContainer.withValues(
-                    alpha: 0.9,
-                  ),
-                  child: Padding(
-                    padding: const EdgeInsets.fromLTRB(8, 2, 0, 2),
-                    child: Row(
-                      children: [
-                        Icon(
-                          Icons.error_outline,
-                          size: 18,
-                          color: theme.colorScheme.onErrorContainer,
-                        ),
-                        const SizedBox(width: 8),
-                        Expanded(
-                          child: InkWell(
-                            onTap: () =>
-                                unawaited(_showFullConnectError(displayError)),
-                            child: Text(
-                              _compactConnectError(
-                                displayError,
-                                provider:
-                                    _chat?.provider ?? AgentProvider.cursor,
-                              ),
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: theme.textTheme.bodySmall?.copyWith(
-                                color: theme.colorScheme.onErrorContainer,
-                                fontWeight: FontWeight.w500,
-                              ),
-                            ),
-                          ),
-                        ),
-                        if (!connected)
-                          TextButton(
-                            style: TextButton.styleFrom(
-                              visualDensity: VisualDensity.compact,
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 8,
-                              ),
-                            ),
-                            onPressed: _connecting
-                                ? null
-                                : () {
-                                    setState(() {
-                                      _error = null;
-                                      _showSdkInstallGuide = false;
-                                    });
-                                    runtime?.lastError = null;
-                                    runtime?.deliveryError = null;
-                                    unawaited(() async {
-                                      await runtime?.resyncBusyFromHost();
-                                      await _ensureAcp();
-                                    }());
-                                  },
-                            child: const Text('Retry'),
-                          ),
-                        IconButton(
-                          tooltip: 'Connection controls',
-                          visualDensity: VisualDensity.compact,
-                          icon: Icon(
-                            Icons.power_settings_new,
-                            size: 20,
-                            color: theme.colorScheme.onErrorContainer,
-                          ),
-                          onPressed: () {
-                            if (adsmSession != null) {
-                              unawaited(
-                                AdsmHealthSheet.show(
-                                  context,
-                                  session: adsmSession,
-                                  bridgeOpen: connected,
-                                  provider: _chat?.provider,
-                                  onReconnect: connected || _connecting
-                                      ? null
-                                      : _ensureAcp,
-                                  onNewSession: () {
-                                    unawaited(_startFreshSession());
-                                  },
-                                  onReauthed: () {
-                                    unawaited(_reconnectAfterReauth());
-                                  },
-                                  onStopped: () {
-                                    unawaited(() async {
-                                      _cancelConnect();
-                                      final chat = _chat;
-                                      if (chat == null) return;
-                                      await ref
-                                          .read(
-                                            activeAcpSessionsProvider.notifier,
-                                          )
-                                          .close(chat.id);
-                                      if (mounted) {
-                                        _syncComposerRuntime(null);
-                                        setState(() {
-                                          _dropRuntime();
-                                          _error = null;
-                                        });
-                                      }
-                                    }());
-                                  },
-                                ),
-                              );
-                            } else {
-                              unawaited(
-                                _showConnectionControls(
-                                  connecting: _connecting || reconnecting,
-                                  connected: connected,
-                                ),
-                              );
-                            }
-                          },
-                        ),
-                        if (isAgentAuthFailureText(displayError))
-                          TextButton(
-                            style: TextButton.styleFrom(
-                              visualDensity: VisualDensity.compact,
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 8,
-                              ),
-                            ),
-                            onPressed: (_connecting || _authReauthInFlight)
-                                ? null
-                                : () => unawaited(
-                                    _promptAuthReauth(fromUser: true),
-                                  ),
-                            child: const Text('Reauth'),
-                          ),
-                        IconButton(
-                          tooltip: 'Dismiss',
-                          visualDensity: VisualDensity.compact,
-                          icon: Icon(
-                            Icons.close,
-                            size: 18,
-                            color: theme.colorScheme.onErrorContainer,
-                          ),
-                          onPressed: () {
-                            setState(() {
-                              _error = null;
-                              _showSdkInstallGuide = false;
-                            });
-                            runtime?.lastError = null;
-                            runtime?.deliveryError = null;
-                          },
-                        ),
-                      ],
-                    ),
-                  ),
+                  onReauth: () => unawaited(_promptAuthReauth(fromUser: true)),
+                  onDismiss: () =>
+                      _dismissError(runtime: showGuide ? null : runtime),
                 ),
               Expanded(
                 child: TranscriptView(
-                  snapshot: _transcriptN,
+                  snapshot: _publisher.snapshot,
                   controller: _transcriptCtl,
                   resolveToolDetails: _resolveToolGroupDetails,
                   onLoadOlder: _loadOlderHistoryChunk,
@@ -3334,7 +1884,13 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
                         return const SizedBox.shrink();
                       }
                       return AgentActivityStrip(
-                        label: _buildStreamingActivityLabel(theme, rt),
+                        label: streamingActivityLabel(
+                          theme: theme,
+                          explore: rt.turnExploreStats,
+                          active: rt.activeToolSummaries,
+                          activityLabel: rt.activityLabel,
+                          sendingToHost: rt.sendingToHost,
+                        ),
                       );
                     },
                   ),
@@ -3373,7 +1929,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
     final mentionRoot = _repo?.remotePath;
     final droppable = ImageDropRegion(
       max: ChatImageCodec.maxImagesPerPrompt,
-      onImages: _attachPastedImages,
+      onImages: _composerCtl.attachPastedImages,
       child: shell,
     );
     if (mentionHost == null || mentionRoot == null) return droppable;
@@ -3384,218 +1940,57 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
     );
   }
 
-  Widget _buildStreamingActivityLabel(ThemeData theme, ChatSessionRuntime rt) {
-    final explore = rt.turnExploreStats;
-    final style = theme.textTheme.bodyMedium?.copyWith(
-      color: theme.colorScheme.onSurfaceVariant,
-      fontWeight: FontWeight.w500,
-      fontFeatures: const [FontFeature.tabularFigures()],
-    );
-    final active = rt.activeToolSummaries;
-    final polling = [
-      for (final t in active)
-        if (t.isPollingWait) t,
-    ];
-    final act = rt.activityLabel;
-    if (polling.isNotEmpty) {
-      final label = '${polling.first.displayTitle} · Polling';
-      final text = label.endsWith('…') || label.endsWith('...')
-          ? label
-          : '$label…';
-      return Text(
-        text,
-        maxLines: 1,
-        overflow: TextOverflow.ellipsis,
-        style: style,
-      );
-    }
-    if (explore.isNotEmpty) {
-      return ExploreStatsLabel(
-        files: explore.fileCount,
-        searches: explore.searchCount,
-        style: style,
-        showEllipsis: true,
-      );
-    }
-    final String label;
-    if (rt.sendingToHost) {
-      label = act?.isNotEmpty == true ? act! : 'Sending to host…';
-    } else if (act != null && act.isNotEmpty) {
-      label = act;
-    } else if (active.length == 1) {
-      label = active.first.displayTitle;
-    } else if (active.length > 1) {
-      final agents = active.where((t) => t.isSubagent).length;
-      label = agents == active.length
-          ? '$agents subagents working'
-          : 'Working · ${active.length} tools';
-    } else {
-      label = 'Thinking';
-    }
-    final text = label.endsWith('…') || label.endsWith('...')
-        ? label
-        : '$label…';
-    return Text(
-      text,
-      maxLines: 1,
-      overflow: TextOverflow.ellipsis,
-      style: style,
+  /// The bottom bar: attachments, slash menu, field, mic and send.
+  Widget _buildComposer() {
+    final chat = _chat!;
+    return ChatComposer(
+      controller: _composerCtl,
+      voice: _voice,
+      runtimeState: _composerRuntimeN,
+      enabled: chat.provider.isAvailable,
+      busy: _sending || _compressing,
+      providerLabel: chat.provider.label,
+      connecting: () => _connecting,
+      onSubmit: _deliver,
+      onSlashCommand: _handleSlashCommand,
+      onStop: _stopTurn,
+      // Archon is the one chat you can hold a conversation with out loud.
+      header: chat.isArchon
+          ? (theme) => ArchonVoiceBar(
+              voice: ref.read(archonVoiceProvider),
+              onTranscribed: (text) {
+                _composerCtl.text.text = text;
+                unawaited(_submitComposer());
+              },
+              onModeChanged: (mode) => _archonVoiceMode = mode,
+              readMic: ref.read(secureStoreProvider).readArchonMicDevice,
+              saveMic: ref.read(secureStoreProvider).saveArchonMicDevice,
+            )
+          : null,
+      footer: _buildComposerModelHint,
     );
   }
 
-  Widget _buildIsolatedComposer() {
-    return ValueListenableBuilder<
-      ({bool streaming, bool connected, int queuedCount})
-    >(
-      valueListenable: _composerRuntimeN,
-      builder: (context, runtimeState, _) {
-        return ValueListenableBuilder<int>(
-          valueListenable: _composerUiEpoch,
-          builder: (context, _, __) {
-            final theme = Theme.of(context);
-            return RepaintBoundary(
-              child: SafeArea(
-                top: false,
-                child: Padding(
-                  padding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: [
-                      if (_recordingVoice || _transcribingVoice)
-                        _buildVoiceHintBar(theme),
-                      if (_pendingImages.isNotEmpty)
-                        Padding(
-                          padding: const EdgeInsets.only(bottom: 8),
-                          child: SizedBox(
-                            height: 72,
-                            child: ListView.separated(
-                              scrollDirection: Axis.horizontal,
-                              itemCount: _pendingImages.length,
-                              separatorBuilder: (_, _) =>
-                                  const SizedBox(width: 8),
-                              itemBuilder: (context, i) {
-                                final img = _pendingImages[i];
-                                final path = img.absolutePath;
-                                return Stack(
-                                  clipBehavior: Clip.none,
-                                  children: [
-                                    ClipRRect(
-                                      borderRadius: BorderRadius.circular(10),
-                                      child: path == null
-                                          ? Container(
-                                              width: 72,
-                                              height: 72,
-                                              color: theme
-                                                  .colorScheme
-                                                  .surfaceContainerHighest,
-                                              child: const Icon(Icons.image),
-                                            )
-                                          : Image(
-                                              image: thumbnailImage(
-                                                File(path),
-                                                logicalSize: 72,
-                                                devicePixelRatio:
-                                                    MediaQuery.devicePixelRatioOf(
-                                                      context,
-                                                    ),
-                                              ),
-                                              width: 72,
-                                              height: 72,
-                                              fit: BoxFit.cover,
-                                            ),
-                                    ),
-                                    Positioned(
-                                      top: -6,
-                                      right: -6,
-                                      child: IconButton.filledTonal(
-                                        visualDensity: VisualDensity.compact,
-                                        padding: EdgeInsets.zero,
-                                        constraints: const BoxConstraints(
-                                          minWidth: 28,
-                                          minHeight: 28,
-                                        ),
-                                        onPressed: () => _removePendingImage(i),
-                                        icon: const Icon(Icons.close, size: 14),
-                                      ),
-                                    ),
-                                  ],
-                                );
-                              },
-                            ),
-                          ),
-                        ),
-                      Row(
-                        crossAxisAlignment: CrossAxisAlignment.center,
-                        children: [
-                          IconButton(
-                            tooltip: 'Attach image',
-                            visualDensity: VisualDensity.compact,
-                            padding: EdgeInsets.zero,
-                            constraints: const BoxConstraints(
-                              minWidth: 40,
-                              minHeight: 36,
-                            ),
-                            onPressed:
-                                _pickingImages || !_chat!.provider.isAvailable
-                                ? null
-                                : () => unawaited(_pickImages()),
-                            icon: _pickingImages
-                                ? const SizedBox(
-                                    width: 18,
-                                    height: 18,
-                                    child: CircularProgressIndicator(
-                                      strokeWidth: 2,
-                                    ),
-                                  )
-                                : const Icon(
-                                    Icons.add_photo_alternate_outlined,
-                                  ),
-                          ),
-                          Expanded(
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.stretch,
-                              children: [
-                                if (_showSlashMenu) _buildSlashMenu(theme),
-                                // Archon is the one chat you can hold a
-                                // conversation with out loud.
-                                if (_chat?.isArchon ?? false)
-                                  ArchonVoiceBar(
-                                    voice: ref.read(archonVoiceProvider),
-                                    onTranscribed: (text) {
-                                      _composer.text = text;
-                                      unawaited(_send());
-                                    },
-                                    onModeChanged: (mode) =>
-                                        _archonVoiceMode = mode,
-                                    readMic: ref
-                                        .read(secureStoreProvider)
-                                        .readArchonMicDevice,
-                                    saveMic: ref
-                                        .read(secureStoreProvider)
-                                        .saveArchonMicDevice,
-                                  ),
-                                _buildComposerField(
-                                  theme: theme,
-                                  streaming: runtimeState.streaming,
-                                  connected: runtimeState.connected,
-                                  queuedCount: runtimeState.queuedCount,
-                                ),
-                              ],
-                            ),
-                          ),
-                        ],
-                      ),
-                      _buildComposerModelHint(theme),
-                    ],
-                  ),
-                ),
-              ),
-            );
-          },
-        );
-      },
-    );
+  /// Send whatever is staged in the composer (Archon's voice bar fills it in
+  /// and submits for the user).
+  Future<void> _submitComposer() => _composerCtl.submit(
+    onSubmit: _deliver,
+    onSlashCommand: _handleSlashCommand,
+    enabled: _chat?.provider.isAvailable ?? false,
+  );
+
+  /// Stop a turn the agent is still running.
+  Future<void> _stopTurn() async {
+    final rt =
+        _runtime ??
+        ref.read(activeAcpSessionsProvider.notifier).get(widget.chatId);
+    if (rt == null) return;
+    try {
+      await rt.unstick();
+    } catch (e) {
+      SafeLog.d('stop turn failed', e);
+    }
+    if (mounted) setState(() {});
   }
 
   /// Model + context footer under the composer.
@@ -3622,633 +2017,3 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
   }
 }
 
-/// Pending outbound prompts while the agent is still on a turn.
-///
-/// Only the first [_inlineLimit] are listed. This bar sat in the body
-/// `Column` with no height bound, so ~8 queued follow-ups plus the keyboard
-/// squeezed the transcript to 0 px and overflowed the column — the user lost
-/// the conversation to the list of things they had asked about it.
-@visibleForTesting
-class OutboundQueueBar extends StatelessWidget {
-  const OutboundQueueBar({
-    super.key,
-    required this.queue,
-    required this.busy,
-    required this.onForceRun,
-    required this.onForceRunNext,
-    required this.onRemove,
-  });
-
-  final List<ChatMessage> queue;
-  final bool busy;
-  final void Function(String id) onForceRun;
-  final VoidCallback onForceRunNext;
-  final void Function(String id) onRemove;
-
-  /// Rows shown in the bar itself; the rest live behind "+N more".
-  static const int _inlineLimit = 2;
-
-  Future<void> _showAll(BuildContext context) async {
-    await showModalBottomSheet<void>(
-      context: context,
-      showDragHandle: true,
-      isScrollControlled: true,
-      builder: (ctx) {
-        final theme = Theme.of(ctx);
-        return SafeArea(
-          child: ConstrainedBox(
-            constraints: BoxConstraints(
-              maxHeight: MediaQuery.sizeOf(ctx).height * 0.7,
-            ),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(20, 0, 20, 8),
-                  child: Text(
-                    '${queue.length} queued ${queue.length == 1 ? 'message' : 'messages'}',
-                    style: theme.textTheme.titleSmall?.copyWith(
-                      fontWeight: FontWeight.w700,
-                    ),
-                  ),
-                ),
-                Flexible(
-                  child: ListView.builder(
-                    shrinkWrap: true,
-                    itemCount: queue.length,
-                    itemBuilder: (context, i) {
-                      final m = queue[i];
-                      return ListTile(
-                        title: Text(
-                          m.content,
-                          maxLines: 4,
-                          overflow: TextOverflow.ellipsis,
-                          style: theme.textTheme.bodySmall,
-                        ),
-                        trailing: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            TextButton(
-                              onPressed: () {
-                                Navigator.pop(ctx);
-                                onForceRun(m.id);
-                              },
-                              child: const Text('Run'),
-                            ),
-                            IconButton(
-                              tooltip: 'Remove from queue',
-                              onPressed: () {
-                                Navigator.pop(ctx);
-                                onRemove(m.id);
-                              },
-                              icon: const Icon(Icons.close, size: 18),
-                            ),
-                          ],
-                        ),
-                      );
-                    },
-                  ),
-                ),
-              ],
-            ),
-          ),
-        );
-      },
-    );
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final shown = queue.length <= _inlineLimit
-        ? queue
-        : queue.sublist(0, _inlineLimit);
-    final hidden = queue.length - shown.length;
-    return Material(
-      color: theme.colorScheme.surfaceContainerHighest.withValues(alpha: 0.55),
-      child: Padding(
-        padding: const EdgeInsets.fromLTRB(12, 8, 12, 8),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Row(
-              children: [
-                Icon(
-                  Icons.schedule,
-                  size: 14,
-                  color: theme.colorScheme.primary,
-                ),
-                const SizedBox(width: 6),
-                Flexible(
-                  child: Text(
-                    busy
-                        ? 'Queued · agent is working'
-                        : 'Queued${queue.length > 1 ? ' · ${queue.length}' : ''}',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: theme.textTheme.labelMedium?.copyWith(
-                      fontWeight: FontWeight.w600,
-                    ),
-                  ),
-                ),
-                const Spacer(),
-                TextButton(
-                  onPressed: onForceRunNext,
-                  child: const Text('Force run'),
-                ),
-              ],
-            ),
-            const SizedBox(height: 4),
-            for (final m in shown)
-              Padding(
-                padding: const EdgeInsets.only(bottom: 4),
-                child: Row(
-                  children: [
-                    Expanded(
-                      child: Text(
-                        m.content,
-                        maxLines: 2,
-                        overflow: TextOverflow.ellipsis,
-                        style: theme.textTheme.bodySmall,
-                      ),
-                    ),
-                    TextButton(
-                      onPressed: () => onForceRun(m.id),
-                      child: const Text('Run'),
-                    ),
-                    IconButton(
-                      tooltip: 'Remove from queue',
-                      visualDensity: VisualDensity.compact,
-                      onPressed: () => onRemove(m.id),
-                      icon: const Icon(Icons.close, size: 16),
-                    ),
-                  ],
-                ),
-              ),
-            if (hidden > 0)
-              Align(
-                alignment: Alignment.centerLeft,
-                child: TextButton(
-                  style: TextButton.styleFrom(
-                    visualDensity: VisualDensity.compact,
-                    padding: const EdgeInsets.symmetric(horizontal: 8),
-                  ),
-                  onPressed: () => unawaited(_showAll(context)),
-                  child: Text('+$hidden more'),
-                ),
-              ),
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-/// Ask-mode approval strip — compact card above the composer.
-///
-/// "Always" is the most consequential button in the app: it widens this
-/// agent's permissions for the rest of the session. This bar used to elide the
-/// title *and* the command to one line each with nothing tappable but the
-/// buttons, so the only way to find out what was being approved was to approve
-/// it. Tapping the text expands it in place; long-press opens the whole
-/// request (and the same buttons) in a sheet.
-@visibleForTesting
-class PermissionPromptBar extends StatefulWidget {
-  const PermissionPromptBar({
-    super.key,
-    required this.request,
-    required this.onSelect,
-  });
-
-  final PendingPermissionRequest request;
-  final void Function(String optionId) onSelect;
-
-  @override
-  State<PermissionPromptBar> createState() => _PermissionPromptBarState();
-}
-
-class _PermissionPromptBarState extends State<PermissionPromptBar> {
-  bool _expanded = false;
-
-  @override
-  void didUpdateWidget(covariant PermissionPromptBar oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    // A different request is a different decision — never let the previous
-    // one's expanded state make this one look already-read.
-    if (oldWidget.request.requestId != widget.request.requestId) {
-      _expanded = false;
-    }
-  }
-
-  static String _shortLabel(PermissionOption o) {
-    if (o.isAllowAlways) return 'Always';
-    if (o.isReject) return 'Deny';
-    if (o.isAllowOnce) return 'Allow';
-    final n = o.name.trim();
-    final lower = n.toLowerCase();
-    if (lower.startsWith('allow once')) return 'Allow';
-    if (lower.startsWith('allow always')) return 'Always';
-    if (lower.startsWith('reject') || lower.startsWith('deny')) return 'Deny';
-    return n.length > 14 ? '${n.substring(0, 13)}…' : n;
-  }
-
-  /// Allow → Always → Deny, so the primary action sits first.
-  static List<PermissionOption> _sortedOptions(
-    PendingPermissionRequest request,
-  ) {
-    final options = request.options.isNotEmpty
-        ? request.options
-        : const [
-            PermissionOption(
-              optionId: 'allow-once',
-              name: 'Allow once',
-              kind: 'allow_once',
-            ),
-            PermissionOption(
-              optionId: 'reject-once',
-              name: 'Reject',
-              kind: 'reject_once',
-            ),
-          ];
-    return [...options]..sort((a, b) {
-      int rank(PermissionOption o) {
-        if (o.isAllowOnce) return 0;
-        if (o.isAllowAlways) return 1;
-        if (o.isReject) return 2;
-        return 3;
-      }
-
-      return rank(a).compareTo(rank(b));
-    });
-  }
-
-  /// The whole request, unelided, with the same choices.
-  Future<void> _showDetails() async {
-    final request = widget.request;
-    final chosen = await showModalBottomSheet<String>(
-      context: context,
-      showDragHandle: true,
-      isScrollControlled: true,
-      builder: (ctx) {
-        final theme = Theme.of(ctx);
-        final desc = request.description?.trim();
-        return SafeArea(
-          child: Padding(
-            padding: const EdgeInsets.fromLTRB(20, 0, 20, 16),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Row(
-                  children: [
-                    Icon(
-                      Icons.shield_outlined,
-                      size: 18,
-                      color: AppColors.accent,
-                    ),
-                    const SizedBox(width: 8),
-                    Text(
-                      'Permission request',
-                      style: theme.textTheme.titleSmall?.copyWith(
-                        fontWeight: FontWeight.w700,
-                      ),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 12),
-                Flexible(
-                  child: SingleChildScrollView(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        SelectableText(
-                          request.title.trim().isEmpty
-                              ? 'Allow this action?'
-                              : request.title.trim(),
-                          style: theme.textTheme.bodyMedium?.copyWith(
-                            fontWeight: FontWeight.w600,
-                          ),
-                        ),
-                        if (desc != null && desc.isNotEmpty) ...[
-                          const SizedBox(height: 10),
-                          SelectableText(
-                            desc,
-                            style: theme.textTheme.bodySmall?.copyWith(
-                              fontFamily: 'monospace',
-                              color: theme.colorScheme.onSurfaceVariant,
-                            ),
-                          ),
-                        ],
-                      ],
-                    ),
-                  ),
-                ),
-                const SizedBox(height: 16),
-                for (final o in _sortedOptions(request))
-                  Padding(
-                    padding: const EdgeInsets.only(bottom: 8),
-                    child: SizedBox(
-                      width: double.infinity,
-                      child: FilledButton(
-                        style: FilledButton.styleFrom(
-                          minimumSize: const Size(0, 48),
-                          backgroundColor: o.isReject
-                              ? theme.colorScheme.surfaceContainerHighest
-                              : o.isAllowAlways
-                              ? AppColors.accent.withValues(alpha: 0.2)
-                              : AppColors.accent,
-                          foregroundColor: o.isReject
-                              ? theme.colorScheme.onSurfaceVariant
-                              : o.isAllowAlways
-                              ? AppColors.accent
-                              : AppColors.deep,
-                        ),
-                        onPressed: () => Navigator.pop(ctx, o.optionId),
-                        child: Text(o.name.trim().isEmpty
-                            ? _shortLabel(o)
-                            : o.name.trim()),
-                      ),
-                    ),
-                  ),
-              ],
-            ),
-          ),
-        );
-      },
-    );
-    if (chosen != null) widget.onSelect(chosen);
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final scheme = theme.colorScheme;
-    final desktop = useDesktopShell(context);
-    final sorted = _sortedOptions(widget.request);
-
-    final title = widget.request.title.trim();
-    final desc = widget.request.description?.trim();
-    final hasDesc = desc != null && desc.isNotEmpty;
-
-    // 28 px with `shrinkWrap` put the most consequential button in the app
-    // under every platform's minimum touch target. Phone gets 44; desktop,
-    // where the pointer is precise, keeps the compact strip.
-    final double minHeight = desktop ? 30 : 44;
-    ButtonStyle filled(Color background, Color foreground, double hPad) =>
-        FilledButton.styleFrom(
-          visualDensity: desktop ? VisualDensity.compact : null,
-          padding: EdgeInsets.symmetric(horizontal: hPad, vertical: 5),
-          minimumSize: Size(0, minHeight),
-          backgroundColor: background,
-          foregroundColor: foreground,
-          textStyle: theme.textTheme.labelMedium?.copyWith(
-            fontWeight: FontWeight.w700,
-          ),
-        );
-    final allowStyle = filled(AppColors.accent, AppColors.deep, 14);
-    final alwaysStyle = filled(
-      AppColors.accent.withValues(alpha: 0.2),
-      AppColors.accent,
-      12,
-    );
-    final denyStyle = TextButton.styleFrom(
-      visualDensity: desktop ? VisualDensity.compact : null,
-      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-      minimumSize: Size(0, minHeight),
-      foregroundColor: scheme.onSurfaceVariant,
-      textStyle: theme.textTheme.labelMedium?.copyWith(
-        fontWeight: FontWeight.w600,
-      ),
-    );
-
-    Widget optionButton(PermissionOption o) {
-      final label = _shortLabel(o);
-      if (o.isAllowOnce) {
-        return FilledButton(
-          style: allowStyle,
-          onPressed: () => widget.onSelect(o.optionId),
-          child: Text(label),
-        );
-      }
-      if (o.isAllowAlways) {
-        return FilledButton(
-          style: alwaysStyle,
-          onPressed: () => widget.onSelect(o.optionId),
-          child: Text(label),
-        );
-      }
-      return TextButton(
-        style: denyStyle,
-        onPressed: () => widget.onSelect(o.optionId),
-        child: Text(label),
-      );
-    }
-
-    final text = InkWell(
-      onTap: () => setState(() => _expanded = !_expanded),
-      onLongPress: () => unawaited(_showDetails()),
-      child: Padding(
-        padding: const EdgeInsets.symmetric(vertical: 4),
-        child: Row(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Text(
-                    title.isEmpty ? 'Allow this action?' : title,
-                    maxLines: _expanded ? null : 1,
-                    overflow: _expanded
-                        ? TextOverflow.clip
-                        : TextOverflow.ellipsis,
-                    style: theme.textTheme.labelLarge?.copyWith(
-                      color: scheme.onSurface,
-                      fontWeight: FontWeight.w600,
-                      height: 1.25,
-                    ),
-                  ),
-                  // The command preview is the whole point of the prompt, so
-                  // it stays on screen under the title rather than being the
-                  // first thing dropped.
-                  if (hasDesc)
-                    Text(
-                      desc,
-                      maxLines: _expanded ? null : 2,
-                      overflow: _expanded
-                          ? TextOverflow.clip
-                          : TextOverflow.ellipsis,
-                      style: theme.textTheme.labelSmall?.copyWith(
-                        color: scheme.onSurfaceVariant,
-                        fontFamily: 'monospace',
-                        height: 1.3,
-                      ),
-                    ),
-                  if (!_expanded)
-                    Text(
-                      'Tap to read it all · long-press for details',
-                      style: theme.textTheme.labelSmall?.copyWith(
-                        color: scheme.onSurfaceVariant.withValues(alpha: 0.7),
-                        fontSize: 10,
-                      ),
-                    ),
-                ],
-              ),
-            ),
-            Icon(
-              _expanded
-                  ? Icons.expand_less_rounded
-                  : Icons.expand_more_rounded,
-              size: 18,
-              color: scheme.onSurfaceVariant,
-            ),
-          ],
-        ),
-      ),
-    );
-
-    return Material(
-      color: scheme.surfaceContainerHigh,
-      child: DecoratedBox(
-        decoration: BoxDecoration(
-          border: Border(
-            top: BorderSide(color: AppColors.accent.withValues(alpha: 0.35)),
-          ),
-        ),
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(10, 6, 10, 6),
-          child: LayoutBuilder(
-            builder: (context, constraints) {
-              final header = Row(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Padding(
-                    padding: const EdgeInsets.only(top: 6),
-                    child: Icon(
-                      Icons.shield_outlined,
-                      size: 14,
-                      color: AppColors.accent.withValues(alpha: 0.95),
-                    ),
-                  ),
-                  const SizedBox(width: 8),
-                  Expanded(child: text),
-                ],
-              );
-              final buttons = [
-                for (var i = 0; i < sorted.length; i++) ...[
-                  if (i > 0) const SizedBox(width: 6),
-                  optionButton(sorted[i]),
-                ],
-              ];
-              // Wide shells keep the one-line strip; a phone gets the buttons
-              // on their own row so neither the text nor the targets shrink.
-              if (constraints.maxWidth >= 520) {
-                return Row(
-                  crossAxisAlignment: CrossAxisAlignment.center,
-                  children: [
-                    Expanded(child: header),
-                    const SizedBox(width: 8),
-                    ...buttons,
-                  ],
-                );
-              }
-              return Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  header,
-                  const SizedBox(height: 6),
-                  Row(mainAxisAlignment: MainAxisAlignment.end, children: buttons),
-                ],
-              );
-            },
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-/// Compact toolbar control. Sized for a phone: icon, short label, and an
-/// optional detail line that is dropped when there is no room.
-class _ToolbarChip extends StatelessWidget {
-  const _ToolbarChip({
-    required this.icon,
-    required this.label,
-    required this.onTap,
-    this.detail,
-    this.selected = false,
-    this.opensMenu = false,
-  });
-
-  final IconData icon;
-  final String label;
-  final String? detail;
-  final bool selected;
-  final bool opensMenu;
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final scheme = theme.colorScheme;
-    final foreground = selected
-        ? scheme.onSecondaryContainer
-        : scheme.onSurface;
-
-    return Material(
-      color: selected ? scheme.secondaryContainer : scheme.surface,
-      shape: StadiumBorder(side: BorderSide(color: scheme.outlineVariant)),
-      clipBehavior: Clip.antiAlias,
-      child: InkWell(
-        onTap: onTap,
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(12, 7, 10, 7),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Icon(icon, size: 16, color: foreground),
-              const SizedBox(width: 7),
-              ConstrainedBox(
-                constraints: const BoxConstraints(maxWidth: 220),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Text(
-                      label,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: theme.textTheme.labelLarge?.copyWith(
-                        color: foreground,
-                      ),
-                    ),
-                    if (detail != null && detail!.isNotEmpty)
-                      Text(
-                        detail!,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: theme.textTheme.labelSmall?.copyWith(
-                          color: scheme.onSurfaceVariant,
-                        ),
-                      ),
-                  ],
-                ),
-              ),
-              if (opensMenu)
-                Icon(
-                  Icons.expand_more,
-                  size: 16,
-                  color: scheme.onSurfaceVariant,
-                ),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-}

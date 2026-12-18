@@ -6,7 +6,7 @@
 // `_startVoiceHold` then finished, saw no pending release, and opened the mic
 // against a finger that was long gone. The decision below is what the handler
 // runs, and the `starting && !recording` row is the one that was unreachable.
-import 'package:agenthorde/features/agents/chat_screen.dart';
+import 'package:agenthorde/features/agents/voice_dictation_controller.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 VoiceRelease _release({

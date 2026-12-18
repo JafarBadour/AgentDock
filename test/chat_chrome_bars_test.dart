@@ -8,8 +8,10 @@
 // Queue bar: it lived in the body Column with no height bound, so ~8 queued
 // follow-ups plus the keyboard squeezed the transcript to 0 px and overflowed.
 import 'package:agenthorde/app/app_theme.dart';
+import 'package:agenthorde/app/platform_layout.dart';
 import 'package:agenthorde/data/models/chat_message.dart';
-import 'package:agenthorde/features/agents/chat_screen.dart';
+import 'package:agenthorde/features/agents/outbound_queue_bar.dart';
+import 'package:agenthorde/features/agents/permission_prompt_bar.dart';
 import 'package:agenthorde/services/cursor_acp_service.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -172,6 +174,62 @@ void main() {
       );
       expect(find.text('Allow'), findsOneWidget);
       expect(find.text('Deny'), findsOneWidget);
+    });
+
+    test('a phone gets 44 px option buttons, desktop the compact strip', () {
+      // 28 px with `shrinkWrap` put the most consequential button in the app
+      // under every platform's minimum touch target.
+      expect(PermissionPromptBar.buttonMinHeight(desktop: false), 44);
+      expect(PermissionPromptBar.buttonMinHeight(desktop: true), 30);
+    });
+
+    testWidgets('the buttons are painted at that height', (tester) async {
+      await tester.pumpWidget(
+        _host(PermissionPromptBar(request: _request(), onSelect: (_) {})),
+      );
+      await tester.pump();
+      // `useDesktopShell` reads the real platform, so assert the rule rather
+      // than the test host's answer.
+      final expected = PermissionPromptBar.buttonMinHeight(
+        desktop: useDesktopShell(),
+      );
+      for (final label in ['Allow', 'Always', 'Deny']) {
+        final button = find
+            .ancestor(
+              of: find.text(label),
+              matching: find.byWidgetPredicate((w) => w is ButtonStyleButton),
+            )
+            .first;
+        expect(
+          tester.getSize(button).height,
+          greaterThanOrEqualTo(expected),
+          reason: '$label is under the minimum target',
+        );
+      }
+    });
+
+    testWidgets('a request with no options at all still offers both answers',
+        (tester) async {
+      // A peer that sends none would otherwise leave an approval prompt with
+      // nothing to approve it with, and the turn waits forever.
+      final picked = <String>[];
+      await tester.pumpWidget(
+        _host(
+          PermissionPromptBar(
+            request: PendingPermissionRequest(
+              requestId: 'req-bare',
+              title: 'Allow this action?',
+              options: const [],
+            ),
+            onSelect: picked.add,
+          ),
+        ),
+      );
+      await tester.pump();
+      expect(find.text('Allow'), findsOneWidget);
+      expect(find.text('Deny'), findsOneWidget);
+      await tester.tap(find.text('Allow'));
+      expect(picked, ['allow-once']);
     });
 
     testWidgets('every option still reports its own id', (tester) async {

@@ -1,11 +1,13 @@
-13
+11
 # The number of issues `flutter analyze` is allowed to report (first line
 # above; everything else here is ignored). Errors fail CI regardless of this
 # number — see the "Analyze" steps in .github/workflows/ci.yml.
 #
 # 2026-12-18: 36 → 15, as the review branches landed. 36 was 6 warnings + 30
 # infos + 0 errors when CI was first wired up; 15 is 5 warnings + 10 infos +
-# 0 errors; 13 once the shell-UI branch (#44) landed.
+# 0 errors. Then lower as the shell-UI branch (#44) and the chat_screen split
+# (#49) each removed two lints — unused imports that left with the code
+# that used them.
 #
 # Only ever move this down. If a PR needs it raised, the issue it is covering
 # for is the thing to fix.
