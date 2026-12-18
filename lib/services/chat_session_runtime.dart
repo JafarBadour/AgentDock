@@ -134,6 +134,14 @@ class ChatSessionRuntime extends ChangeNotifier {
   /// reconcile can be driven without a host on the other end.
   Future<Set<String>> Function()? hostMessageIdsProbe;
 
+  /// The host transcript's id index, for [backfillMissingFromHost]. Normally
+  /// `transcript.index` on the ADSM session; injectable so the gap-fill can be
+  /// driven without a host on the other end.
+  Future<List<String>> Function(int limit)? hostIndexProbe;
+
+  /// Full bodies for ids [backfillMissingFromHost] found to be missing.
+  Future<List<ChatMessage>> Function(List<String> ids)? hostFetchProbe;
+
   /// Fired after a successful [replaceSession] so owners can bump UI state.
   final void Function(String chatId)? onTransportReady;
 
@@ -872,6 +880,78 @@ class ChatSessionRuntime extends ChangeNotifier {
     hasMoreOlder = page.hasMore || hasMoreOlder;
   }
 
+  /// How many host ids a single reconnect compares against SQLite.
+  static const int backfillIndexLimit = 1000;
+
+  bool _backfillInFlight = false;
+
+  /// Pull every turn the host recorded while this device was not listening.
+  ///
+  /// A bridge that dies mid-turn takes the event stream with it, but the host
+  /// keeps writing the agent's output to `messages/<chatId>.jsonl`. Reconnect
+  /// used to rebuild the transport and nothing else, so whatever the agent
+  /// said during the gap stayed on the host and the chat simply resumed one
+  /// or more answers short — the work looked lost when it was only unsent.
+  ///
+  /// The byte-budgeted [AdsmSession.pullTranscript] is not an answer on its
+  /// own: it returns a tail, so a gap wider than the budget is still missed,
+  /// and a gap narrower than it re-ships megabytes of tool payloads this
+  /// device already has. Diffing ids first makes the question exact and the
+  /// transfer proportional to what is actually absent.
+  ///
+  /// Returns how many messages were recovered.
+  Future<int> backfillMissingFromHost() async {
+    final session = _session;
+    final indexProbe = hostIndexProbe;
+    final fetchProbe = hostFetchProbe;
+    final viaProbe = indexProbe != null && fetchProbe != null;
+    if (!viaProbe && session is! AdsmSession) return 0;
+    if (closed || _disposed) return 0;
+    if (_backfillInFlight) return 0;
+    _backfillInFlight = true;
+    try {
+      final hostIds = viaProbe
+          ? await indexProbe(backfillIndexLimit)
+          : [
+              for (final ref
+                  in await (session as AdsmSession).pullTranscriptIndex(
+                    limit: backfillIndexLimit,
+                  ))
+                ref.id,
+            ];
+      if (hostIds.isEmpty || _disposed) return 0;
+      final known = await _db.existingMessageIds(chatId, hostIds);
+      // A queued message is one this device is still trying to send; the
+      // host's copy of it is the landing record [reconcileOutboundQueue]
+      // reads, not a turn to render.
+      final queuedIds = {for (final m in outboundQueue) m.id};
+      final missing = [
+        for (final id in hostIds)
+          if (!known.contains(id) && !queuedIds.contains(id)) id,
+      ];
+      if (missing.isEmpty || _disposed) return 0;
+      SafeLog.d(
+        'backfilling ${missing.length} message(s) from host for $chatId',
+      );
+      final rows = viaProbe
+          ? await fetchProbe(missing)
+          : await (session as AdsmSession).fetchMessagesByIds(missing);
+      if (rows.isEmpty || _disposed || closed) return 0;
+      await _db.mergeMessages(chatId, rows);
+      // Render them: absorbParsed inserts by id and _trimResidentTranscript
+      // re-sorts on createdAt, so a recovered turn lands in its real place
+      // rather than at the bottom.
+      await absorbMessagesAsync(rows);
+      onLocalChange?.call(chatId);
+      return rows.length;
+    } catch (e) {
+      SafeLog.d('host backfill failed for $chatId', e);
+      return 0;
+    } finally {
+      _backfillInFlight = false;
+    }
+  }
+
   /// Push local SQLite messages into the host ADSM store.
   Future<void> pushTranscriptToHost() async {
     final session = _session;
@@ -1129,6 +1209,9 @@ class ChatSessionRuntime extends ChangeNotifier {
     }
     // Prefer host snapshot (async refresh) so a live turn re-lights busy chrome.
     if (session is AdsmSession) {
+      // The bridge was down and the host kept recording. Recover whatever it
+      // wrote in the gap before the chat settles on its local copy.
+      unawaited(backfillMissingFromHost());
       unawaited(
         session.refreshDaemonStatus(forceEmit: true).then((hostStatus) {
           if (_disposed) return;

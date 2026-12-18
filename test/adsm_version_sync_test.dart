@@ -83,6 +83,41 @@ void main() {
   /// then reported "no route", which reads as "no app is connected" rather
   /// than "this host is stale".
   const methodsByVersion = <String, List<String>>{
+    // 0.7.18 adds `transcript.index` / `transcript.fetch` so a device that
+    // reconnects can diff message ids against the host and pull back only the
+    // turns it missed while the bridge was down. `transcript.pull` could not
+    // do it: it returns a byte-budgeted tail, so a longer gap stayed lost and
+    // a shorter one re-shipped tool payloads the device already had.
+    '0.7.18': [
+      'agents.delete',
+      'agents.ensure',
+      'agents.list',
+      'agents.stop',
+      'archon.log',
+      'archon.relay',
+      'archon.reply',
+      'archon.routes',
+      'chats.fork',
+      'chats.notify',
+      'daemon.shutdown',
+      'daemon.status',
+      'ping',
+      'schedules.delete',
+      'schedules.list',
+      'schedules.run_now',
+      'schedules.upsert',
+      'session.cancel',
+      'session.prompt',
+      'session.refresh_models',
+      'session.respond_permission',
+      'session.set_mode',
+      'session.set_model',
+      'session.subscribe',
+      'transcript.fetch',
+      'transcript.index',
+      'transcript.pull',
+      'transcript.sync',
+    ],
     // 0.7.17 stops the idle reaper from stopping anything: it posts a notice
     // into the chat and leaves the agent running, because "idle" also
     // describes an agent waiting on a long job or driving subagents that

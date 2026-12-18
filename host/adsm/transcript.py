@@ -122,6 +122,79 @@ def _message_bytes(row: dict[str, Any]) -> int:
     return len(content.encode("utf-8")) + 64
 
 
+message_bytes = _message_bytes
+
+
+def message_index(chat_id: str, *, limit: int = 1000) -> dict[str, Any]:
+    """Return the ids this store holds, newest [limit], without bodies.
+
+    A reconnecting device needs to know *which* turns it is missing before it
+    can ask for them. Answering that with `pull_messages` means shipping whole
+    tool payloads — hundreds of KB — just to compare keys, so the device used
+    to settle for whatever fit in the byte budget and silently dropped
+    anything older. This carries id, role and timestamp only, so the diff is
+    cheap enough to run on every connect.
+
+    Streamed rather than built on `list_messages`: this chat's own transcript
+    is 40 MB over 37k lines, and materialising every body to return a list of
+    keys peaked the daemon at ~570 MB. Each line's content is measured and
+    dropped in the same step, so the footprint is one row at a time plus the
+    key table.
+    """
+    path = messages_path(chat_id)
+    limit = max(1, min(int(limit), 20000))
+    if not path.exists():
+        return {"ids": [], "total": 0, "hasMore": False}
+    by_id: dict[str, dict[str, Any]] = {}
+    try:
+        with path.open(encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    raw = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(raw, dict):
+                    continue
+                row = _normalize(raw, chat_id)
+                if row is None:
+                    continue
+                size = _message_bytes(row)
+                prev = by_id.get(row["id"])
+                # `list_messages` keeps the longest body per id, so the size
+                # reported here has to come from that same winner.
+                if prev is not None and prev["bytes"] > size:
+                    continue
+                by_id[row["id"]] = {
+                    "id": row["id"],
+                    "role": row["role"],
+                    "createdAt": row["created_at"],
+                    "bytes": size,
+                }
+    except OSError:
+        return {"ids": [], "total": 0, "hasMore": False}
+    ordered = sorted(
+        by_id.values(),
+        key=lambda r: (sort_instant(r["createdAt"]), r["id"]),
+    )
+    window = ordered[-limit:]
+    return {
+        "ids": window,
+        "total": len(ordered),
+        "hasMore": len(ordered) > len(window),
+    }
+
+
+def get_messages(chat_id: str, ids: list[str]) -> list[dict[str, Any]]:
+    """Return full rows for [ids], chronological. Unknown ids are skipped."""
+    wanted = {str(i).strip() for i in ids if str(i).strip()}
+    if not wanted:
+        return []
+    return [row for row in list_messages(chat_id) if row["id"] in wanted]
+
+
 def pull_messages(
     chat_id: str,
     *,
