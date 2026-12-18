@@ -81,7 +81,11 @@ void main() {
       // 0.7.18 answers transcript.index / transcript.fetch, which the
       // reconnect gap-fill needs. 0.7.17 cannot, so it must read as stale.
       expect(adsmVersionMeets('0.7.17', kRequiredAdsmVersion), isFalse);
-      expect(adsmVersionMeets('0.7.18', kRequiredAdsmVersion), isTrue);
+      // 0.7.19 keeps the ACP session id across a cancel so the next prompt
+      // resumes instead of opening a blank session. 0.7.18 was already on
+      // hosts, so it must read as stale.
+      expect(adsmVersionMeets('0.7.18', kRequiredAdsmVersion), isFalse);
+      expect(adsmVersionMeets('0.7.19', kRequiredAdsmVersion), isTrue);
     });
 
     test('wire chunks gate at 0.4.2', () {
@@ -92,7 +96,7 @@ void main() {
     });
 
     test('required version matches protocol bump', () {
-      expect(kRequiredAdsmVersion, '0.7.18');
+      expect(kRequiredAdsmVersion, '0.7.19');
     });
   });
 }

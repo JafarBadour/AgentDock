@@ -83,6 +83,46 @@ void main() {
   /// then reported "no route", which reads as "no app is connected" rather
   /// than "this host is stale".
   const methodsByVersion = <String, List<String>>{
+    // 0.7.19 stops a cancel from costing the conversation. Claude ACP drops
+    // its session after `session/cancel`, and the host used to delete the
+    // stored id too, so the next prompt opened `session/new` with
+    // `resume=none` — one chat minted 72 blank sessions that way. The id now
+    // survives the cancel and the re-open resumes it. Same bump carries the
+    // child reaper onto macOS (it read /proc, which Darwin does not have, so
+    // it silently kept every orphan), a reason on every `kill_agent` line,
+    // and a stop to re-issuing a model switch the agent has already refused.
+    // No new method — all behaviour, which is exactly why the version has to
+    // move: hosts already on 0.7.18 would otherwise read as up to date.
+    '0.7.19': [
+      'agents.delete',
+      'agents.ensure',
+      'agents.list',
+      'agents.stop',
+      'archon.log',
+      'archon.relay',
+      'archon.reply',
+      'archon.routes',
+      'chats.fork',
+      'chats.notify',
+      'daemon.shutdown',
+      'daemon.status',
+      'ping',
+      'schedules.delete',
+      'schedules.list',
+      'schedules.run_now',
+      'schedules.upsert',
+      'session.cancel',
+      'session.prompt',
+      'session.refresh_models',
+      'session.respond_permission',
+      'session.set_mode',
+      'session.set_model',
+      'session.subscribe',
+      'transcript.fetch',
+      'transcript.index',
+      'transcript.pull',
+      'transcript.sync',
+    ],
     // 0.7.18 adds `transcript.index` / `transcript.fetch` so a device that
     // reconnects can diff message ids against the host and pull back only the
     // turns it missed while the bridge was down. `transcript.pull` could not

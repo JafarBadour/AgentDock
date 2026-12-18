@@ -40,6 +40,65 @@ def tmux_pane_pid(tmux_session: str) -> Optional[int]:
     return None
 
 
+def _procfs_available() -> bool:
+    return Path("/proc/self/stat").exists()
+
+
+def _parse_etime(text: str) -> float:
+    """`ps` elapsed time (`[[dd-]hh:]mm:ss`) in seconds."""
+    rest = text.strip()
+    days = 0.0
+    if "-" in rest:
+        head, _, rest = rest.partition("-")
+        try:
+            days = float(head)
+        except ValueError:
+            days = 0.0
+    try:
+        parts = [float(p) for p in rest.split(":")]
+    except ValueError:
+        return 0.0
+    seconds = 0.0
+    for part in parts:
+        seconds = seconds * 60 + part
+    return days * 86400 + seconds
+
+
+def _ps_snapshot() -> dict[int, tuple[int, float, str]]:
+    """`{pid: (ppid, start_key, cmdline)}` for every process, read from `ps`.
+
+    macOS and the BSDs have no procfs, so the /proc readers below each
+    returned nothing and the reaper concluded there was never more than one
+    child. That is how one laptop accumulated five ~250 MB `claude` orphans
+    under a single live adapter. `ps` is the portable handle.
+    """
+    try:
+        r = subprocess.run(
+            ["ps", "-Ao", "pid=,ppid=,etime=,args="],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return {}
+    if r.returncode != 0:
+        return {}
+    table: dict[int, tuple[int, float, str]] = {}
+    for line in r.stdout.splitlines():
+        parts = line.split(None, 3)
+        if len(parts) < 4:
+            continue
+        try:
+            pid = int(parts[0])
+            ppid = int(parts[1])
+        except ValueError:
+            continue
+        # `ps` reports elapsed time, not start time: the longer a process has
+        # run the earlier it began, so negate to keep "larger key = newer".
+        table[pid] = (ppid, -_parse_etime(parts[2]), parts[3])
+    return table
+
+
 def _cmdline(pid: int) -> str:
     try:
         raw = Path(f"/proc/{pid}/cmdline").read_bytes()
@@ -85,12 +144,16 @@ def _children(pid: int) -> list[int]:
 
 
 def _descendants(root: int) -> list[int]:
+    return _walk(root, _children)
+
+
+def _walk(root: int, children_of) -> list[int]:
     found: list[int] = []
     stack = [root]
     seen = {root}
     while stack:
         pid = stack.pop()
-        for child in _children(pid):
+        for child in children_of(pid):
             if child in seen:
                 continue
             seen.add(child)
@@ -109,10 +172,19 @@ def _is_claude_sdk(cmdline: str) -> bool:
 def list_claude_sdk_pids(acp_pid: int) -> list[tuple[int, float]]:
     """Return (pid, start_time) for Claude SDK processes under [acp_pid]."""
     rows: list[tuple[int, float]] = []
-    for pid in _descendants(acp_pid):
-        cmd = _cmdline(pid)
-        if _is_claude_sdk(cmd):
-            rows.append((pid, _start_time(pid)))
+    if _procfs_available():
+        for pid in _descendants(acp_pid):
+            if _is_claude_sdk(_cmdline(pid)):
+                rows.append((pid, _start_time(pid)))
+    else:
+        table = _ps_snapshot()
+        kids: dict[int, list[int]] = {}
+        for pid, (ppid, _start, _cmd) in table.items():
+            kids.setdefault(ppid, []).append(pid)
+        for pid in _walk(acp_pid, lambda p: kids.get(p, [])):
+            _ppid, start, cmd = table[pid]
+            if _is_claude_sdk(cmd):
+                rows.append((pid, start))
     rows.sort(key=lambda r: r[1])
     return rows
 
