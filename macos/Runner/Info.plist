@@ -33,8 +33,8 @@
 	<key>NSPhotoLibraryUsageDescription</key>
 	<string>Attach screenshots and photos to agent prompts.</string>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>Dictate chat messages using on-device speech recognition.</string>
+	<string>Dictate chat messages. Audio may be sent to the cloud transcription provider you configure (for example Deepgram or Google Speech), or transcribed on this device when you pick the built-in recognizer.</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
-	<string>Dictate chat messages. Speech is converted to text on this device.</string>
+	<string>Dictate chat messages. Speech is transcribed by the provider you configure — on this device with the built-in recognizer, otherwise by that cloud service.</string>
 </dict>
 </plist>
