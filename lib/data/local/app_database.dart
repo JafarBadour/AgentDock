@@ -59,7 +59,11 @@ class AppDatabase {
         );
     return openDatabase(
       path,
-      version: 23,
+      version: 24,
+      // Tests open ':memory:' per AppDatabase and expect their own database.
+      // Shared, they could only pass while upserting a chat wiped its
+      // messages — see [_upsertInPlace].
+      singleInstance: path != inMemoryDatabasePath,
       onConfigure: (db) async {
         await db.execute('PRAGMA foreign_keys = ON');
       },
@@ -299,7 +303,11 @@ AND (
         if (oldVersion < 22) {
           await _createArchonTables(db);
         }
-        if (oldVersion < 23) {
+        if (oldVersion < 24) {
+          // v23 shipped this as a single `delivered_user_id`, which only ever
+          // remembered the last accepted prompt. A chat can have more than one
+          // in flight, so it is a list now; the old column is left where it is
+          // and read by nothing.
           await _addColumnIfMissing(
             db,
             table: 'chats',
@@ -497,7 +505,8 @@ CREATE TABLE IF NOT EXISTS archon_managed (
             );
           }
           if (winner.name != winner.name.trim()) {
-            await db.insert(
+            await _upsertInPlace(
+              db,
               'mcp_servers',
               McpServer(
                 id: winner.id,
@@ -509,7 +518,6 @@ CREATE TABLE IF NOT EXISTS archon_managed (
                 env: winner.env,
                 createdAt: winner.createdAt,
               ).toMap(),
-              conflictAlgorithm: ConflictAlgorithm.replace,
             );
           }
         }
@@ -716,8 +724,7 @@ CREATE TABLE IF NOT EXISTS skill_host_links (
       for (final row in rows)
         // A desktop's "This Mac/PC" row arrives on phones via .ag import;
         // 127.0.0.1 there is the phone itself.
-        if (isDesktopLocalHostPlatform ||
-            row['id'] != kLocalThisComputerHostId)
+        if (isDesktopLocalHostPlatform || row['id'] != kLocalThisComputerHostId)
           Host.fromMap(row),
     ];
   }
@@ -751,13 +758,41 @@ CREATE TABLE IF NOT EXISTS skill_host_links (
     return Host.fromMap(rows.first);
   }
 
+  /// Insert [row], or update the row with the same [key] in place.
+  ///
+  /// Never `INSERT OR REPLACE` into a table something references. SQLite
+  /// runs REPLACE as a delete followed by an insert, and with foreign keys on
+  /// the delete cascades: upserting a chat on every status change silently
+  /// emptied that chat's messages. That is why local history never outlived
+  /// a reconnect, and why a second device opened an empty transcript even
+  /// though the host had just handed it the whole thing.
+  Future<void> _upsertInPlace(
+    DatabaseExecutor db,
+    String table,
+    Map<String, Object?> row, {
+    String key = 'id',
+  }) async {
+    final updated = await db.update(
+      table,
+      row,
+      where: '$key = ?',
+      whereArgs: [row[key]],
+    );
+    if (updated > 0) return;
+    final inserted = await db.insert(
+      table,
+      row,
+      conflictAlgorithm: ConflictAlgorithm.ignore,
+    );
+    // Ignored means another writer got there first; the row exists now.
+    if (inserted == 0) {
+      await db.update(table, row, where: '$key = ?', whereArgs: [row[key]]);
+    }
+  }
+
   Future<void> upsertHost(Host host) async {
     final db = await database;
-    await db.insert(
-      'hosts',
-      host.toMap(),
-      conflictAlgorithm: ConflictAlgorithm.replace,
-    );
+    await _upsertInPlace(db, 'hosts', host.toMap());
   }
 
   Future<void> deleteHost(String id) async {
@@ -846,11 +881,7 @@ CREATE TABLE IF NOT EXISTS skill_host_links (
 
   Future<void> upsertRepo(Repo repo) async {
     final db = await database;
-    await db.insert(
-      'repos',
-      repo.toMap(),
-      conflictAlgorithm: ConflictAlgorithm.replace,
-    );
+    await _upsertInPlace(db, 'repos', repo.toMap());
   }
 
   Future<void> deleteRepo(String id) async {
@@ -909,7 +940,8 @@ CREATE TABLE IF NOT EXISTS skill_host_links (
     final db = await database;
     final row = chat.toMap();
     // A full-row replace would otherwise let any caller carrying an older Chat
-    // snapshot rewind the read watermark or wipe the outbound queue.
+    // snapshot rewind the read watermark, or wipe the outbound queue and the
+    // delivery marker — neither of which [Chat] carries.
     final existing = await db.query(
       'chats',
       columns: [
@@ -935,7 +967,7 @@ CREATE TABLE IF NOT EXISTS skill_host_links (
         row['last_auto_number'] = existing.first['last_auto_number'];
       }
     }
-    await db.insert('chats', row, conflictAlgorithm: ConflictAlgorithm.replace);
+    await _upsertInPlace(db, 'chats', row);
   }
 
   /// Persist the in-memory outbound prompt queue for [chatId].
@@ -978,9 +1010,14 @@ CREATE TABLE IF NOT EXISTS skill_host_links (
 
   /// Ids of user messages this device has handed to the host for [chatId].
   ///
-  /// Durable on purpose: an in-memory record is empty on every launch, so the
-  /// reconnect recovery re-sent the last message and the agent answered it
-  /// again. Newest last; the caller bounds the list.
+  /// The transcript alone cannot tell a send that never left the phone from a
+  /// turn the user stopped — both end on a user bubble with no reply. Without
+  /// this record the recovery in [ChatSessionRuntime] re-sent the second kind
+  /// on every reconnect, which looks like an old message being sent again out
+  /// of nowhere.
+  ///
+  /// Durable on purpose: an in-memory record is empty on every launch, which is
+  /// exactly when the recovery runs. Newest last; the caller bounds the list.
   Future<void> setDeliveredUserIds(String chatId, List<String> ids) async {
     final db = await database;
     await db.update(
@@ -989,6 +1026,17 @@ CREATE TABLE IF NOT EXISTS skill_host_links (
       where: 'id = ?',
       whereArgs: [chatId],
     );
+  }
+
+  /// Add one id to [setDeliveredUserIds]'s list, for a delivery made outside a
+  /// [ChatSessionRuntime] — an Archon relay has no in-memory list to mirror.
+  Future<void> appendDeliveredUserId(String chatId, String id) async {
+    if (id.isEmpty) return;
+    final ids = List<String>.from(await getDeliveredUserIds(chatId));
+    if (ids.contains(id)) return;
+    ids.add(id);
+    if (ids.length > 200) ids.removeRange(0, ids.length - 200);
+    await setDeliveredUserIds(chatId, ids);
   }
 
   Future<List<String>> getDeliveredUserIds(String chatId) async {
@@ -1107,8 +1155,7 @@ CREATE TABLE IF NOT EXISTS skill_host_links (
     var kept = 0;
     var used = 0;
     for (final row in sizes) {
-      final bytes =
-          ((row['n'] as int?) ?? 0) + kTranscriptRowOverheadBytes;
+      final bytes = ((row['n'] as int?) ?? 0) + kTranscriptRowOverheadBytes;
       if (kept > 0 && used + bytes > maxBytes) break;
       kept++;
       used += bytes;
@@ -1608,11 +1655,7 @@ GROUP BY m.chat_id
 
   Future<void> upsertMcpServer(McpServer server) async {
     final db = await database;
-    await db.insert(
-      'mcp_servers',
-      server.toMap(),
-      conflictAlgorithm: ConflictAlgorithm.replace,
-    );
+    await _upsertInPlace(db, 'mcp_servers', server.toMap());
   }
 
   Future<void> deleteMcpServer(String id) async {
@@ -1712,11 +1755,7 @@ GROUP BY m.chat_id
 
   Future<void> upsertSkill(AgentSkill skill) async {
     final db = await database;
-    await db.insert(
-      'skills',
-      skill.toMap(),
-      conflictAlgorithm: ConflictAlgorithm.replace,
-    );
+    await _upsertInPlace(db, 'skills', skill.toMap());
   }
 
   Future<void> deleteSkill(String id) async {

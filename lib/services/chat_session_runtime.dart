@@ -97,6 +97,24 @@ class ChatSessionRuntime extends ChangeNotifier {
   @visibleForTesting
   static Duration stableAfter = const Duration(seconds: 60);
 
+  /// A host that says `running` but has produced nothing for this long is
+  /// shown as idle. The flag outlives the work it describes — an agent
+  /// process that died, a turn that ended without the journal saying so —
+  /// and a spinner that never stops is worse than one that is late: it reads
+  /// as "still going", so nobody looks. Fresh output, or a newer snapshot
+  /// with a young age, brings the busy chrome straight back.
+  @visibleForTesting
+  static Duration staleRunningAfter = const Duration(minutes: 10);
+
+  /// How long a trailing user bubble stays eligible for automatic redelivery.
+  ///
+  /// The case it exists for is the app being killed between painting the
+  /// bubble and parking it on the durable queue — a gap of seconds, though the
+  /// chat may not be reopened until the next morning. Older than this and
+  /// re-sending is far more likely to be replaying a stopped turn.
+  @visibleForTesting
+  static Duration trailingRecoveryWindow = const Duration(hours: 24);
+
   /// Runtime/UI memory is a live tail, not the transcript archive. SQLite and
   /// the host remain authoritative for older history.
   ///
@@ -252,6 +270,10 @@ class ChatSessionRuntime extends ChangeNotifier {
   /// nothing about the agent. The host even sends a reason; it was dropped
   /// because the label only renders while streaming.
   bool hostStopped = false;
+
+  /// The host still says `running`, but nothing has come out of the agent
+  /// for [staleRunningAfter]. Shown as idle; see [_showStaleRunningAsIdle].
+  bool hostRunningStale = false;
 
   /// What the host said when it stopped the agent, for the status line.
   String? hostStoppedReason;
@@ -860,7 +882,19 @@ class ChatSessionRuntime extends ChangeNotifier {
         chatId,
         limit: transcriptPushTail,
       );
-      await session.syncTranscriptToHost(local);
+      // A queued message has a row on disk but has never been sent. Pushing it
+      // into the host transcript would make [reconcileOutboundQueue] read it
+      // back as already delivered and drop it — the message would vanish
+      // without the agent ever seeing it.
+      final queuedIds = {for (final m in outboundQueue) m.id};
+      await session.syncTranscriptToHost(
+        queuedIds.isEmpty
+            ? local
+            : [
+                for (final m in local)
+                  if (!queuedIds.contains(m.id)) m,
+              ],
+      );
     } catch (e) {
       SafeLog.d('push transcript to host failed', e);
     }
@@ -1156,18 +1190,36 @@ class ChatSessionRuntime extends ChangeNotifier {
     }
   }
 
+  /// Nothing to recover while a turn, a send or a queue is already in play.
+  bool get _trailingRecoveryBlocked =>
+      _disposed ||
+      closed ||
+      promptInFlight ||
+      remoteTurnActive ||
+      sendingToHost ||
+      outboundQueue.isNotEmpty ||
+      _session.isPromptActive;
+
+  /// Whether the host has already taken [messageId], re-reading the stored ids
+  /// first: Archon can relay a prompt into this chat from outside the runtime,
+  /// and that write must not be missed.
+  Future<bool> _hostAlreadyHas(String messageId) async {
+    await restoreDeliveredUserIds();
+    return _deliveredUserIds.contains(messageId);
+  }
+
   /// If the transcript ends on a user bubble, the host is idle, and nothing is
   /// queued — the last send likely failed after the bubble was painted. Re-queue
   /// it once so reconnect actually delivers instead of "error then silence".
+  ///
+  /// "Likely" is doing real work there: a turn the user stopped, and one that
+  /// ended before the agent said anything, also leave the transcript on a user
+  /// bubble. Those were delivered, and re-sending them on every reconnect is
+  /// how an old message turns up again days later and the agent starts working
+  /// on it unasked. So we only recover a bubble the host is not known to have
+  /// taken, and only while it is new enough to plausibly be a lost send.
   Future<void> recoverTrailingUserPromptIfStuck() async {
-    if (_disposed ||
-        closed ||
-        promptInFlight ||
-        remoteTurnActive ||
-        outboundQueue.isNotEmpty ||
-        _session.isPromptActive) {
-      return;
-    }
+    if (_trailingRecoveryBlocked) return;
     ChatMessage? lastUser;
     for (var i = entries.length - 1; i >= 0; i--) {
       final e = entries[i];
@@ -1185,18 +1237,39 @@ class ChatSessionRuntime extends ChangeNotifier {
     // Already confirmed on the host this run — the reply simply has not come
     // back yet. Re-sending it is what made every reconnect repeat a question.
     if (_deliveredUserIds.contains(lastUser.id)) return;
+    final target = lastUser;
+    final age = DateTime.now().difference(target.createdAt);
     // Avoid racing a send that just landed.
-    if (DateTime.now().difference(lastUser.createdAt) <
-        const Duration(seconds: 12)) {
+    if (age < const Duration(seconds: 12)) return;
+    // Past the window this is history, not an interrupted send: the queue is
+    // durable, so a delivery that failed in this app run was already parked
+    // there. Leave the bubble alone rather than surprise the user with it.
+    if (age > trailingRecoveryWindow) {
+      SafeLog.d(
+        'leaving trailing user message ${target.id} alone — '
+        '${age.inHours}h old, chat=$chatId',
+      );
+      return;
+    }
+    if (await _hostAlreadyHas(target.id)) {
+      SafeLog.d(
+        'trailing user message ${target.id} already reached the host '
+        '— not resending, chat=$chatId',
+      );
+      return;
+    }
+    // The DB read above is an async gap; a turn may have started under it.
+    if (_trailingRecoveryBlocked ||
+        !entries.any((e) => e.messageId == target.id)) {
       return;
     }
     SafeLog.d(
       'recovering undelivered trailing user message '
-      '${lastUser.id} chat=$chatId',
+      '${target.id} chat=$chatId',
     );
     _needsRedelivery = true;
     deliveryError = 'Last message may not have reached the host. Retrying…';
-    await _requeueUndeliveredUser(lastUser.id);
+    await _requeueUndeliveredUser(target.id);
     notifyListeners();
     resumeOutboundQueue();
   }
@@ -2003,6 +2076,13 @@ class ChatSessionRuntime extends ChangeNotifier {
       _clearHostStopped();
       _noteHostActivity();
       notifyListeners();
+      if (userMessageId != null) {
+        // Remember it reached the host even if this turn ends up stopped or
+        // silent, so reconnect does not mistake the bubble for a lost send.
+        // ADSM also says so through `promptAccepted`; a transport that sends
+        // no such event is covered here.
+        _rememberDelivered(userMessageId);
+      }
 
       // Legacy ADSM (<0.4.3): prompt() blocked until the full turn finished.
       if (!_session.isPromptActive) {
@@ -2126,8 +2206,33 @@ class ChatSessionRuntime extends ChangeNotifier {
 
   /// Live journal output means the host is still on a turn — even when we did
   /// not send this prompt from the phone (reconnect mid-run, cold attach).
+  bool _runningLooksStale(Duration? idleFor) =>
+      idleFor != null && idleFor >= staleRunningAfter;
+
+  /// Drop the busy chrome for a `running` the host cannot back with any
+  /// recent event. Not an idle: the queue is left alone and nothing is told
+  /// to the host; only what the user sees changes.
+  Future<void> _showStaleRunningAsIdle(Duration idleFor) async {
+    _clearHostBusyWatchdog();
+    sendingToHost = false;
+    remoteTurnActive = false;
+    promptInFlight = false;
+    activityLabel = null;
+    hostRunningStale = true;
+    SafeLog.d(
+      'host says running but silent for ${idleFor.inMinutes}m — '
+      'showing idle chat=$chatId',
+    );
+    if (hasActiveTools) {
+      await _finalizeStaleTools(reason: 'stale-running');
+    } else {
+      _notifyUi(immediate: true);
+    }
+  }
+
   void _noteHostActivity() {
     _lastHostActivityAt = DateTime.now();
+    hostRunningStale = false;
     if (!promptInFlight) {
       promptInFlight = true;
       remoteTurnActive = true;
@@ -2212,6 +2317,12 @@ class ChatSessionRuntime extends ChangeNotifier {
       if (host == 'running' ||
           host == 'waiting_permission' ||
           host == 'starting') {
+        final idleFor = adsm.hostIdleFor;
+        if (host != 'waiting_permission' && _runningLooksStale(idleFor)) {
+          await _showStaleRunningAsIdle(idleFor!);
+          return;
+        }
+        hostRunningStale = false;
         activityLabel = host == 'waiting_permission'
             ? 'Waiting for permission'
             : (activityLabel?.isNotEmpty == true
@@ -2629,6 +2740,12 @@ class ChatSessionRuntime extends ChangeNotifier {
           _notifyUi(immediate: true);
         } else if (st == 'running' || st == 'starting') {
           if (_suppressHostRunning) break;
+          final idleFor = update.hostIdleFor;
+          if (_runningLooksStale(idleFor)) {
+            unawaited(_showStaleRunningAsIdle(idleFor!));
+            break;
+          }
+          hostRunningStale = false;
           // Host still on a turn — keep busy chrome even when journal events
           // went quiet (HPC polls, long shell). Re-attach after a false idle.
           sendingToHost = false;

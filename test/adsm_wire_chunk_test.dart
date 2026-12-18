@@ -65,10 +65,13 @@ void main() {
       // 0.7.13 refuses a prompt whose message id it has already run, so a
       // reconnect stops re-asking the agent the last question.
       expect(adsmVersionMeets('0.7.12', kRequiredAdsmVersion), isFalse);
-      // 0.7.14 reopens the agent session when the adapter says it has
-      // forgotten the resume id, instead of failing every prompt in the chat.
+      // 0.7.14 reports how long an agent has been silent, so a `running`
+      // that outlived its work is shown idle instead of spinning forever.
       expect(adsmVersionMeets('0.7.13', kRequiredAdsmVersion), isFalse);
-      expect(adsmVersionMeets('0.7.14', kRequiredAdsmVersion), isTrue);
+      // 0.7.15 reopens the agent session when the adapter says it has
+      // forgotten the resume id, instead of failing every prompt in the chat.
+      expect(adsmVersionMeets('0.7.14', kRequiredAdsmVersion), isFalse);
+      expect(adsmVersionMeets('0.7.15', kRequiredAdsmVersion), isTrue);
     });
 
     test('wire chunks gate at 0.4.2', () {
@@ -79,7 +82,7 @@ void main() {
     });
 
     test('required version matches protocol bump', () {
-      expect(kRequiredAdsmVersion, '0.7.14');
+      expect(kRequiredAdsmVersion, '0.7.15');
     });
   });
 }

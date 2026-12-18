@@ -25,6 +25,11 @@ class GcpSpeechService {
 
   bool get isRecording => _recording;
 
+  /// What the recognizer has heard so far in this hold, updated as each
+  /// partial lands — so the words appear while you speak instead of all at
+  /// once on release. Reset when the next hold starts.
+  final ValueNotifier<String> liveWords = ValueNotifier('');
+
   /// Mic no longer needs a cloud key — native STT is enough.
   Future<bool> hasApiKey() => isAvailable();
 
@@ -71,6 +76,7 @@ class GcpSpeechService {
 
     final language = await _store.readGcpSpeechLanguage();
     _words = '';
+    liveWords.value = '';
     _recording = true;
 
     // Prefer the saved BCP-47 code when the OS exposes it.
@@ -92,6 +98,7 @@ class GcpSpeechService {
     await _speech.listen(
       onResult: (result) {
         _words = result.recognizedWords;
+        liveWords.value = _words;
       },
       listenOptions: SpeechListenOptions(
         localeId: localeId,
@@ -125,15 +132,27 @@ class GcpSpeechService {
   Future<void> cancel() async {
     if (!_recording && !_speech.isListening) {
       _words = '';
+      liveWords.value = '';
       return;
     }
     _recording = false;
     _words = '';
+    liveWords.value = '';
     try {
       await _speech.cancel();
     } catch (e) {
       SafeLog.d('speech cancel failed', e);
     }
+  }
+
+  /// The end of [words] that fits a preview: dictation grows at the tail,
+  /// so that is the part worth seeing. Cut on a word when one is near.
+  static String tailForPreview(String words, {int maxChars = 160}) {
+    final t = words.trim();
+    if (t.length <= maxChars) return t;
+    final cut = t.substring(t.length - maxChars);
+    final space = cut.indexOf(' ');
+    return '…${space > 0 && space < 40 ? cut.substring(space + 1) : cut}';
   }
 
   static String userFacingMessage(Object error) {

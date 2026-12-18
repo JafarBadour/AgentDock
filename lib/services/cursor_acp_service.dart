@@ -1469,6 +1469,7 @@ class AcpUpdate {
     this.contextSize,
     this.streamId,
     this.message,
+    this.hostIdleFor,
   });
 
   /// [streamId]: host-assigned identity of this chunk (ADSM turn id + event
@@ -1509,8 +1510,10 @@ class AcpUpdate {
     : this._(AcpUpdateKind.promptDuplicate, userMessageId);
 
   /// Host agent lifecycle (`idle` / `running` / …) from ADSM status events.
-  const AcpUpdate.daemonStatus(String status)
-    : this._(AcpUpdateKind.daemonStatus, status);
+  /// [idleFor]: how long the host says the agent has produced nothing, when
+  /// it knows. A `running` older than the runtime's patience is shown idle.
+  const AcpUpdate.daemonStatus(String status, {Duration? idleFor})
+    : this._(AcpUpdateKind.daemonStatus, status, hostIdleFor: idleFor);
 
   /// Context-window usage from ACP `usage_update`.
   const AcpUpdate.usage({required int used, required int size})
@@ -1745,6 +1748,7 @@ class AcpUpdate {
   final int? contextSize;
   final String? streamId;
   final ChatMessage? message;
+  final Duration? hostIdleFor;
 }
 
 enum AcpUpdateKind {
