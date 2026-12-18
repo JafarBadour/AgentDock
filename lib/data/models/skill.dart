@@ -1,5 +1,7 @@
 import 'dart:convert';
 
+import 'iso_time.dart';
+
 /// Local Agent Skill definition (Cursor / Claude `SKILL.md`).
 ///
 /// Deployed to hosts as `~/.cursor/skills/<name>/` (and Claude's compatible
@@ -191,7 +193,7 @@ class AgentSkill {
         'description': description,
         'body_markdown': bodyMarkdown,
         'disable_model_invocation': disableModelInvocation ? 1 : 0,
-        'created_at': createdAt.toIso8601String(),
+        'created_at': isoUtc(createdAt),
         'bundle_json': SkillBundleFile.encodeList(bundleFiles),
       };
 
@@ -202,7 +204,7 @@ class AgentSkill {
       description: (map['description'] as String?) ?? '',
       bodyMarkdown: (map['body_markdown'] as String?) ?? '',
       disableModelInvocation: (map['disable_model_invocation'] as int?) == 1,
-      createdAt: DateTime.parse(map['created_at']! as String),
+      createdAt: parseLocal(map['created_at']! as String),
       bundleFiles: SkillBundleFile.decodeList(map['bundle_json'] as String?),
     );
   }

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:math' show max, min;
 
@@ -13,21 +14,29 @@ import '../models/chat_message.dart';
 import '../models/code_change_stats.dart';
 import '../models/host.dart';
 import '../models/inline_images.dart';
+import '../models/iso_time.dart';
 import '../models/mcp_server.dart';
+import '../models/prompt_image.dart';
 import '../models/remote_path.dart';
 import '../models/repo.dart';
 import '../models/scheduled_job.dart';
 import '../models/skill.dart';
+import '../secure/safe_log.dart';
+import '../secure/secure_store.dart';
 import '../../services/local_host_bootstrap.dart';
 import '../../services/transcript_budget.dart';
 
 /// Local metadata only — never stores secrets.
 class AppDatabase {
-  AppDatabase({this.overridePath});
+  AppDatabase({this.overridePath, SecureStore? secureStore})
+    : _secrets = secureStore ?? SecureStore();
 
   /// Explicit database location. Used by tests; production resolves the app
   /// documents directory instead.
   final String? overridePath;
+
+  /// Where MCP `env` *values* live — see [_loadEnvValues].
+  final SecureStore _secrets;
 
   Database? _db;
   Future<Database>? _opening;
@@ -43,6 +52,7 @@ class AppDatabase {
     try {
       final db = await opening;
       _db = db;
+      unawaited(_runDeferredMaintenance(db));
       return db;
     } catch (_) {
       if (identical(_opening, opening)) _opening = null;
@@ -59,7 +69,7 @@ class AppDatabase {
         );
     return openDatabase(
       path,
-      version: 24,
+      version: 26,
       // Tests open ':memory:' per AppDatabase and expect their own database.
       // Shared, they could only pass while upserting a chat wiped its
       // messages — see [_upsertInPlace].
@@ -111,6 +121,7 @@ CREATE TABLE chats (
   status TEXT NOT NULL,
   sort_order INTEGER NOT NULL DEFAULT 0,
   title_updated_at TEXT,
+  model_updated_at TEXT,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
   FOREIGN KEY (repo_id) REFERENCES repos (id) ON DELETE CASCADE
@@ -148,9 +159,23 @@ CREATE TABLE messages (
           'ON skills(name COLLATE NOCASE)',
         );
       },
+      // sqflite re-stamps `user_version` down to [version] after this runs, so
+      // a `.prev` rollback followed by an update replays every step above
+      // against a schema that already has those columns. Keeping the file (and
+      // never deleting it, which is sqflite's default) is only safe because
+      // every step is idempotent — ADD COLUMN goes through
+      // [_addColumnIfMissing], CREATE through `IF NOT EXISTS`, and the data
+      // steps are re-runnable UPDATEs. Before that, re-upgrading threw
+      // "duplicate column name" on every launch and the app never opened.
+      onDowngrade: (db, oldVersion, newVersion) async {},
       onUpgrade: (db, oldVersion, newVersion) async {
         if (oldVersion < 2) {
-          await db.execute('ALTER TABLE hosts ADD COLUMN jump_host_id TEXT');
+          await _addColumnIfMissing(
+            db,
+            table: 'hosts',
+            column: 'jump_host_id',
+            sql: 'ALTER TABLE hosts ADD COLUMN jump_host_id TEXT',
+          );
         }
         if (oldVersion < 3) {
           await _createMcpTables(db);
@@ -159,28 +184,53 @@ CREATE TABLE messages (
           await _addSortOrderColumns(db);
         }
         if (oldVersion < 5) {
-          await db.execute(
-            'ALTER TABLE chats ADD COLUMN journal_offset INTEGER NOT NULL DEFAULT 0',
+          await _addColumnIfMissing(
+            db,
+            table: 'chats',
+            column: 'journal_offset',
+            sql:
+                'ALTER TABLE chats ADD COLUMN journal_offset INTEGER NOT NULL DEFAULT 0',
           );
         }
         if (oldVersion < 6) {
-          await db.execute('ALTER TABLE chats ADD COLUMN model_id TEXT');
+          await _addColumnIfMissing(
+            db,
+            table: 'chats',
+            column: 'model_id',
+            sql: 'ALTER TABLE chats ADD COLUMN model_id TEXT',
+          );
         }
         if (oldVersion < 7) {
-          await db.execute('ALTER TABLE chats ADD COLUMN last_read_at TEXT');
+          await _addColumnIfMissing(
+            db,
+            table: 'chats',
+            column: 'last_read_at',
+            sql: 'ALTER TABLE chats ADD COLUMN last_read_at TEXT',
+          );
           // Treat everything that already exists as seen, otherwise every old
           // chat would light up unread on first launch after the update.
-          await db.execute('UPDATE chats SET last_read_at = updated_at');
+          await db.execute(
+            'UPDATE chats SET last_read_at = updated_at '
+            'WHERE last_read_at IS NULL',
+          );
         }
         if (oldVersion < 8) {
-          await db.execute('ALTER TABLE chats ADD COLUMN outbound_queue TEXT');
+          await _addColumnIfMissing(
+            db,
+            table: 'chats',
+            column: 'outbound_queue',
+            sql: 'ALTER TABLE chats ADD COLUMN outbound_queue TEXT',
+          );
         }
         if (oldVersion < 9) {
           await _createScheduledJobsTable(db);
         }
         if (oldVersion < 10) {
-          await db.execute(
-            'ALTER TABLE chats ADD COLUMN last_auto_number INTEGER',
+          await _addColumnIfMissing(
+            db,
+            table: 'chats',
+            column: 'last_auto_number',
+            sql: 'ALTER TABLE chats ADD COLUMN last_auto_number INTEGER',
           );
           await _ensureScheduledJobNumbers(db);
         }
@@ -188,18 +238,27 @@ CREATE TABLE messages (
           await _addScheduledJobHostFields(db);
         }
         if (oldVersion < 12) {
-          await db.execute(
-            'ALTER TABLE chats ADD COLUMN lines_added INTEGER NOT NULL DEFAULT 0',
-          );
-          await db.execute(
-            'ALTER TABLE chats ADD COLUMN lines_removed INTEGER NOT NULL DEFAULT 0',
-          );
-          await db.execute(
-            'ALTER TABLE chats ADD COLUMN files_changed INTEGER NOT NULL DEFAULT 0',
-          );
+          for (final column in const [
+            'lines_added',
+            'lines_removed',
+            'files_changed',
+          ]) {
+            await _addColumnIfMissing(
+              db,
+              table: 'chats',
+              column: column,
+              sql:
+                  'ALTER TABLE chats ADD COLUMN $column INTEGER NOT NULL DEFAULT 0',
+            );
+          }
         }
         if (oldVersion < 13) {
-          await db.execute('ALTER TABLE chats ADD COLUMN code_delta_day TEXT');
+          await _addColumnIfMissing(
+            db,
+            table: 'chats',
+            column: 'code_delta_day',
+            sql: 'ALTER TABLE chats ADD COLUMN code_delta_day TEXT',
+          );
           final today = codeDeltaLocalDayKey();
           await db.update(
             'chats',
@@ -209,8 +268,11 @@ CREATE TABLE messages (
           );
         }
         if (oldVersion < 14) {
-          await db.execute(
-            'ALTER TABLE chats ADD COLUMN title_updated_at TEXT',
+          await _addColumnIfMissing(
+            db,
+            table: 'chats',
+            column: 'title_updated_at',
+            sql: 'ALTER TABLE chats ADD COLUMN title_updated_at TEXT',
           );
           // Seed a title clock from the row's existing updated_at so renames
           // after this migrate can win against ADSM status bumps.
@@ -298,7 +360,11 @@ AND (
           );
         }
         if (oldVersion < 21) {
-          await stripInlineToolImages(db);
+          // The scan this used to run here (four `LIKE '%…%'` over every tool
+          // row, inside the migration transaction) held a 40 MB chat's first
+          // launch on a blank screen. It is a one-shot cleanup, not schema, so
+          // it runs after open instead — see [_runDeferredMaintenance].
+          _pendingInlineImageSweep = true;
         }
         if (oldVersion < 22) {
           await _createArchonTables(db);
@@ -315,8 +381,133 @@ AND (
             sql: 'ALTER TABLE chats ADD COLUMN delivered_user_ids TEXT',
           );
         }
+        if (oldVersion < 25) {
+          await normalizeNaiveTimestamps(db);
+        }
+        if (oldVersion < 26) {
+          await _addColumnIfMissing(
+            db,
+            table: 'chats',
+            column: 'model_updated_at',
+            sql: 'ALTER TABLE chats ADD COLUMN model_updated_at TEXT',
+          );
+          // Seed from the title clock, which was already a deliberate "a human
+          // chose this" stamp, so a first sync after the update does not treat
+          // every model as un-clocked and hand it to the chattiest device.
+          await db.execute(
+            'UPDATE chats SET model_updated_at = title_updated_at '
+            'WHERE model_updated_at IS NULL AND model_id IS NOT NULL',
+          );
+        }
       },
     );
+  }
+
+  /// True when the v21 inline-image cleanup still has to run after open.
+  bool _pendingInlineImageSweep = false;
+  bool _maintenanceRan = false;
+
+  /// One-shot cleanups that must not sit inside the migration transaction.
+  ///
+  /// Fire-and-forget after the database is usable, so the first frame never
+  /// waits on a full-table scan or on the filesystem.
+  Future<void> _runDeferredMaintenance(Database db) async {
+    if (_maintenanceRan) return;
+    _maintenanceRan = true;
+    if (_pendingInlineImageSweep) {
+      _pendingInlineImageSweep = false;
+      try {
+        await stripInlineToolImages(db);
+      } catch (e) {
+        // Retry on the next launch rather than hold the app open.
+        _pendingInlineImageSweep = true;
+        SafeLog.d('inline image sweep failed', e);
+      }
+    }
+    try {
+      final rows = await db.query('chats', columns: ['id']);
+      await ChatImageCodec.sweepOrphanImageDirs({
+        for (final row in rows) row['id']! as String,
+      });
+    } catch (e) {
+      SafeLog.d('orphan chat image sweep failed', e);
+    }
+  }
+
+  /// Every timestamp column this app writes, by table.
+  ///
+  /// Kept here (not derived) so the v25 rewrite and its test name the same set.
+  @visibleForTesting
+  static const timestampColumns = <String, List<String>>{
+    'hosts': ['created_at'],
+    'repos': ['created_at'],
+    'chats': [
+      'created_at',
+      'updated_at',
+      'last_read_at',
+      'title_updated_at',
+      'model_updated_at',
+    ],
+    'messages': ['created_at'],
+    'mcp_servers': ['created_at'],
+    'skills': ['created_at'],
+    'scheduled_jobs': [
+      'created_at',
+      'updated_at',
+      'next_run_at',
+      'last_run_at',
+    ],
+    'archon_managed': ['updated_at', 'done_at'],
+  };
+
+  /// Rewrite naive (`…T10:00:00.000`) timestamps as UTC (`…T09:00:00.000Z`).
+  ///
+  /// Everything in SQLite is TEXT and every ordering and watermark compare is a
+  /// *string* compare. Rows written by `DateTime.now().toIso8601String()` were
+  /// device-local with no suffix while the host always wrote `Z`, so for a CET
+  /// user host-written rows sorted an hour behind local ones: the Agents list
+  /// stopped sorting by activity, unread badges counted the wrong rows, and
+  /// [touchChatActivity]'s forward-only guard silently refused writes.
+  ///
+  /// A naive stamp carries no zone, so the only reading available is "device
+  /// local at the time it was written" — approximated here by the device's
+  /// offset now. Rows that already carry `Z` or an explicit offset are left
+  /// exactly as they are, which makes this re-runnable.
+  @visibleForTesting
+  static Future<void> normalizeNaiveTimestamps(
+    DatabaseExecutor db, {
+    Duration? offset,
+  }) async {
+    final minutes = (offset ?? DateTime.now().timeZoneOffset).inMinutes;
+    // local = utc + offset, so utc = local - offset.
+    final shift = '${-minutes} minutes';
+    final tables = await db.rawQuery(
+      "SELECT name FROM sqlite_master WHERE type = 'table'",
+    );
+    final present = {for (final row in tables) '${row['name']}'};
+    for (final entry in timestampColumns.entries) {
+      if (!present.contains(entry.key)) continue;
+      final info = await db.rawQuery('PRAGMA table_info(${entry.key})');
+      final columns = {for (final row in info) '${row['name']}'};
+      for (final column in entry.value) {
+        if (!columns.contains(column)) continue;
+        await db.rawUpdate(
+          'UPDATE ${entry.key} '
+          "SET $column = strftime('%Y-%m-%dT%H:%M:%fZ', $column, ?) "
+          'WHERE $column IS NOT NULL '
+          // Date-shaped only; a value SQLite cannot read yields NULL from
+          // strftime and would otherwise erase the column.
+          "AND $column LIKE '____-__-__T%' "
+          "AND $column NOT LIKE '%Z' "
+          // Chars 11+ are the time part, so a '+' or '-' there is an offset
+          // (the date's own hyphens live in chars 1-10).
+          "AND substr($column, 11) NOT LIKE '%+%' "
+          "AND substr($column, 11) NOT LIKE '%-%' "
+          "AND strftime('%Y-%m-%dT%H:%M:%fZ', $column, ?) IS NOT NULL",
+          [shift, shift],
+        );
+      }
+    }
   }
 
   /// Which agents Archon looks after, and what "done" means for each.
@@ -340,7 +531,7 @@ CREATE TABLE IF NOT EXISTS archon_managed (
 
   /// SQLite has no IF NOT EXISTS for ADD COLUMN — check first.
   static Future<void> _addColumnIfMissing(
-    Database db, {
+    DatabaseExecutor db, {
     required String table,
     required String column,
     required String sql,
@@ -467,7 +658,7 @@ CREATE TABLE IF NOT EXISTS archon_managed (
     final rows = await db.query('mcp_servers', orderBy: 'name COLLATE NOCASE');
     for (final row in rows) {
       final mcp = McpServer.fromMap(row);
-      if (mcp.name.trim().toLowerCase() == key) return mcp;
+      if (mcp.name.trim().toLowerCase() == key) return _withEnvValues(mcp);
     }
     return null;
   }
@@ -606,15 +797,15 @@ CREATE TABLE IF NOT EXISTS scheduled_jobs (
   }
 
   static Future<void> _addSortOrderColumns(Database db) async {
-    await db.execute(
-      'ALTER TABLE hosts ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0',
-    );
-    await db.execute(
-      'ALTER TABLE repos ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0',
-    );
-    await db.execute(
-      'ALTER TABLE chats ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0',
-    );
+    for (final table in const ['hosts', 'repos', 'chats']) {
+      await _addColumnIfMissing(
+        db,
+        table: table,
+        column: 'sort_order',
+        sql:
+            'ALTER TABLE $table ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0',
+      );
+    }
 
     final hosts = await db.query('hosts', orderBy: 'alias COLLATE NOCASE');
     for (var i = 0; i < hosts.length; i++) {
@@ -795,6 +986,49 @@ CREATE TABLE IF NOT EXISTS skill_host_links (
     await _upsertInPlace(db, 'hosts', host.toMap());
   }
 
+  /// Run [action] as one SQLite transaction.
+  ///
+  /// Only for multi-table writes that must land together — `.ag` import wrote
+  /// row by row and a single foreign-key failure left the user with half a
+  /// config. Use the `…In` writers below inside it: the plain methods go
+  /// through [database] and would deadlock against the open transaction.
+  Future<T> withTransaction<T>(
+    Future<T> Function(DatabaseExecutor txn) action,
+  ) async {
+    final db = await database;
+    return db.transaction<T>(action);
+  }
+
+  Future<void> upsertHostIn(DatabaseExecutor txn, Host host) =>
+      _upsertInPlace(txn, 'hosts', host.toMap());
+
+  Future<void> upsertRepoIn(DatabaseExecutor txn, Repo repo) =>
+      _upsertInPlace(txn, 'repos', repo.toMap());
+
+  Future<void> upsertSkillIn(DatabaseExecutor txn, AgentSkill skill) =>
+      _upsertInPlace(txn, 'skills', skill.toMap());
+
+  Future<void> upsertMcpServerIn(
+    DatabaseExecutor txn,
+    McpServer server,
+  ) async => _upsertInPlace(txn, 'mcp_servers', await _mcpRow(txn, server));
+
+  Future<void> upsertMcpHostLinkIn(DatabaseExecutor txn, McpHostLink link) =>
+      txn.insert(
+        'mcp_host_links',
+        link.toMap(),
+        conflictAlgorithm: ConflictAlgorithm.replace,
+      );
+
+  Future<void> upsertSkillHostLinkIn(
+    DatabaseExecutor txn,
+    SkillHostLink link,
+  ) => txn.insert(
+    'skill_host_links',
+    link.toMap(),
+    conflictAlgorithm: ConflictAlgorithm.replace,
+  );
+
   Future<void> deleteHost(String id) async {
     final db = await database;
     await db.delete('hosts', where: 'id = ?', whereArgs: [id]);
@@ -889,13 +1123,19 @@ CREATE TABLE IF NOT EXISTS skill_host_links (
     await db.delete('repos', where: 'id = ?', whereArgs: [id]);
   }
 
+  /// Chats of one repo, newest activity first — the same order as
+  /// [listAllChats].
+  ///
+  /// This used to lead with `sort_order`, which nothing ever reorders (it is
+  /// assigned once by [nextChatSortOrder]), so the clause only ever meant
+  /// "creation order" and made the two list methods disagree.
   Future<List<Chat>> listChats(String repoId) async {
     final db = await database;
     final rows = await db.query(
       'chats',
       where: 'repo_id = ?',
       whereArgs: [repoId],
-      orderBy: 'sort_order ASC, updated_at DESC',
+      orderBy: 'updated_at DESC',
     );
     return rows.map(Chat.fromMap).toList();
   }
@@ -913,20 +1153,6 @@ CREATE TABLE IF NOT EXISTS skill_host_links (
       [repoId],
     );
     return (rows.first['n'] as int?) ?? 0;
-  }
-
-  Future<void> reorderChats(String repoId, List<String> orderedIds) async {
-    final db = await database;
-    await db.transaction((txn) async {
-      for (var i = 0; i < orderedIds.length; i++) {
-        await txn.update(
-          'chats',
-          {'sort_order': i},
-          where: 'id = ? AND repo_id = ?',
-          whereArgs: [orderedIds[i], repoId],
-        );
-      }
-    });
   }
 
   Future<Chat?> getChat(String id) async {
@@ -1063,6 +1289,9 @@ CREATE TABLE IF NOT EXISTS skill_host_links (
   Future<void> deleteChat(String id) async {
     final db = await database;
     await db.delete('chats', where: 'id = ?', whereArgs: [id]);
+    // The row cascades to messages; the picked images it referenced live on
+    // disk and used to stay there for the life of the install.
+    await ChatImageCodec.deleteChatImages(id);
   }
 
   Future<List<ChatMessage>> listMessages(String chatId) async {
@@ -1412,7 +1641,7 @@ CREATE TABLE IF NOT EXISTS skill_host_links (
   /// Returns true when [updated_at] actually moved forward.
   Future<bool> touchChatActivity(String chatId, {DateTime? at}) async {
     final db = await database;
-    final ts = (at ?? DateTime.now()).toUtc().toIso8601String();
+    final ts = isoUtc(at ?? DateTime.now());
     final n = await db.rawUpdate(
       'UPDATE chats SET updated_at = ? '
       'WHERE id = ? AND (updated_at IS NULL OR updated_at < ?)',
@@ -1514,8 +1743,15 @@ CREATE TABLE IF NOT EXISTS skill_host_links (
         limit: duplicateWindow,
       );
       // Fingerprint → local ids that share it (same-content candidates).
+      //
+      // Agent-side rows only, matching `host/adsm/transcript.py`. A user turn
+      // carries a stable id minted once, and "yes" / "go on" genuinely recur:
+      // folding those by body collapsed two real sends into one bubble on the
+      // device while the host kept both, so the two sides disagreed about the
+      // conversation.
       final candidates = <String, List<String>>{};
       for (final row in recent) {
+        if (row['role'] == 'user') continue;
         candidates
             .putIfAbsent(
               _contentFingerprint(
@@ -1555,11 +1791,14 @@ CREATE TABLE IF NOT EXISTS skill_host_links (
           _tail(runes),
         );
         final prevLen = lengthById[m.id];
+        final byBody = m.role != MessageRole.user;
         if (prevLen == null) {
-          final twins = candidates[fp];
-          if (twins != null && await sameBodyExists(m, twins)) {
-            // Same bubble already present under another id.
-            continue;
+          if (byBody) {
+            final twins = candidates[fp];
+            if (twins != null && await sameBodyExists(m, twins)) {
+              // Same bubble already present under another id.
+              continue;
+            }
           }
           await txn.insert(
             'messages',
@@ -1567,7 +1806,7 @@ CREATE TABLE IF NOT EXISTS skill_host_links (
             conflictAlgorithm: ConflictAlgorithm.ignore,
           );
           lengthById[m.id] = runes.length;
-          candidates.putIfAbsent(fp, () => []).add(m.id);
+          if (byBody) candidates.putIfAbsent(fp, () => []).add(m.id);
           changed++;
           continue;
         }
@@ -1579,7 +1818,7 @@ CREATE TABLE IF NOT EXISTS skill_host_links (
             whereArgs: [m.id],
           );
           lengthById[m.id] = runes.length;
-          candidates.putIfAbsent(fp, () => []).add(m.id);
+          if (byBody) candidates.putIfAbsent(fp, () => []).add(m.id);
           changed++;
         }
       }
@@ -1618,7 +1857,9 @@ CREATE TABLE IF NOT EXISTS skill_host_links (
   /// already-read replies unread again — nor may a lagging device undo a read
   /// that another device already synced.
   Future<void> markChatRead(String chatId, {DateTime? at}) async {
-    final stamp = (at ?? DateTime.now()).toIso8601String();
+    // UTC, like every other stored stamp: a naive local one compares as text
+    // against host-written `Z` rows and marked the wrong replies read.
+    final stamp = isoUtc(at ?? DateTime.now());
     final db = await database;
     await db.rawUpdate(
       'UPDATE chats SET last_read_at = ? '
@@ -1627,20 +1868,30 @@ CREATE TABLE IF NOT EXISTS skill_host_links (
     );
   }
 
+  /// How far back the unread badge looks. A reply older than this is not
+  /// something the user is still waiting to be called back to.
+  static const unreadWindow = Duration(days: 30);
+
   /// Unseen agent replies per chat, for the unread badge.
   ///
   /// Only assistant messages count: the user's own messages and tool noise are
   /// not something they need to be called back to.
+  ///
+  /// Bounded to [unreadWindow]: this runs on an ~8 s poll, and unbounded it
+  /// counted every assistant row ever stored on every tick — on a chat with a
+  /// null `last_read_at` that is the entire archive, each time.
   Future<Map<String, int>> unreadCounts() async {
     final db = await database;
+    final since = isoUtc(DateTime.now().subtract(unreadWindow));
     final rows = await db.rawQuery('''
 SELECT m.chat_id AS chat_id, COUNT(*) AS unread
 FROM messages m
 JOIN chats c ON c.id = m.chat_id
 WHERE m.role = 'assistant'
+  AND m.created_at > ?
   AND (c.last_read_at IS NULL OR m.created_at > c.last_read_at)
 GROUP BY m.chat_id
-''');
+''', [since]);
     return {
       for (final row in rows)
         row['chat_id'] as String: (row['unread'] as int?) ?? 0,
@@ -1665,7 +1916,9 @@ GROUP BY m.chat_id
     } catch (_) {}
     final db = await database;
     final rows = await db.query('mcp_servers', orderBy: 'name COLLATE NOCASE');
-    return rows.map(McpServer.fromMap).toList();
+    return [
+      for (final row in rows) await _withEnvValues(McpServer.fromMap(row)),
+    ];
   }
 
   Future<McpServer?> getMcpServer(String id) async {
@@ -1676,17 +1929,136 @@ GROUP BY m.chat_id
       whereArgs: [id],
     );
     if (rows.isEmpty) return null;
-    return McpServer.fromMap(rows.first);
+    return _withEnvValues(McpServer.fromMap(rows.first));
   }
 
   Future<void> upsertMcpServer(McpServer server) async {
     final db = await database;
-    await _upsertInPlace(db, 'mcp_servers', server.toMap());
+    await _upsertInPlace(db, 'mcp_servers', await _mcpRow(db, server));
   }
 
   Future<void> deleteMcpServer(String id) async {
     final db = await database;
+    for (final key in await _storedEnvKeys(db, id)) {
+      try {
+        await _secrets.deleteMcpEnvValue(id, key);
+      } catch (e) {
+        SafeLog.d('mcp env secret delete failed', e);
+      }
+    }
     await db.delete('mcp_servers', where: 'id = ?', whereArgs: [id]);
+  }
+
+  // --- MCP env values: keys in SQLite, values in [SecureStore] ---
+  //
+  // `mcp_servers.env_json` sits unencrypted in `~/Documents` and most MCP env
+  // entries are API tokens. The column keeps the *keys* (with `''` values) so
+  // every shape that reads it still works; the values move to [SecureStore]
+  // under `mcp_env_<id>_<key>`. [McpServer.env] is unchanged for callers — it
+  // is still the full map — because this store rejoins the two on read.
+
+  /// Env keys currently recorded for [mcpId].
+  Future<Set<String>> _storedEnvKeys(DatabaseExecutor db, String mcpId) async {
+    final rows = await db.query(
+      'mcp_servers',
+      columns: ['env_json'],
+      where: 'id = ?',
+      whereArgs: [mcpId],
+      limit: 1,
+    );
+    if (rows.isEmpty) return const {};
+    final raw = rows.first['env_json'] as String?;
+    if (raw == null || raw.isEmpty) return const {};
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is Map) return {for (final k in decoded.keys) '$k'};
+    } catch (_) {}
+    return const {};
+  }
+
+  /// Row for [server] with its env values moved into [SecureStore].
+  Future<Map<String, Object?>> _mcpRow(
+    DatabaseExecutor db,
+    McpServer server,
+  ) async {
+    final row = Map<String, Object?>.from(server.toMap());
+    final keys = <String, String>{};
+    for (final entry in server.env.entries) {
+      // An empty value never overwrites the stored secret: a `.ag` import and
+      // the host MCP probe both hand us key-only maps, and blanking here is
+      // exactly how re-importing your own backup used to wipe every token.
+      if (entry.value.isNotEmpty) {
+        try {
+          await _secrets.saveMcpEnvValue(server.id, entry.key, entry.value);
+        } catch (e) {
+          // No keystore (headless test, locked keychain): keep the value in
+          // the column rather than lose what the user just typed.
+          SafeLog.d('mcp env secret write failed', e);
+          keys[entry.key] = entry.value;
+          continue;
+        }
+      }
+      keys[entry.key] = '';
+    }
+    // Drop secrets for keys this write removed.
+    for (final gone in (await _storedEnvKeys(db, server.id))
+        .where((k) => !keys.containsKey(k))) {
+      try {
+        await _secrets.deleteMcpEnvValue(server.id, gone);
+      } catch (e) {
+        SafeLog.d('mcp env secret delete failed', e);
+      }
+    }
+    row['env_json'] = jsonEncode(keys);
+    return row;
+  }
+
+  /// Put the [SecureStore] values back onto a row read from SQLite.
+  Future<McpServer> _withEnvValues(McpServer server) async {
+    if (server.env.isEmpty) return server;
+    var legacy = false;
+    final env = <String, String>{};
+    for (final entry in server.env.entries) {
+      if (entry.value.isNotEmpty) {
+        // Written before the values moved out; migrated below.
+        legacy = true;
+        env[entry.key] = entry.value;
+        continue;
+      }
+      try {
+        env[entry.key] =
+            await _secrets.readMcpEnvValue(server.id, entry.key) ?? '';
+      } catch (e) {
+        SafeLog.d('mcp env secret read failed', e);
+        env[entry.key] = '';
+      }
+    }
+    final merged = McpServer(
+      id: server.id,
+      name: server.name,
+      transport: server.transport,
+      command: server.command,
+      args: server.args,
+      url: server.url,
+      env: env,
+      createdAt: server.createdAt,
+    );
+    if (legacy) unawaited(_migrateMcpEnvValues(merged));
+    return merged;
+  }
+
+  final Set<String> _envMigrating = {};
+
+  /// Move one legacy row's plaintext env values into [SecureStore].
+  Future<void> _migrateMcpEnvValues(McpServer server) async {
+    if (!_envMigrating.add(server.id)) return;
+    try {
+      await upsertMcpServer(server);
+    } catch (e) {
+      SafeLog.d('mcp env secret migration failed', e);
+    } finally {
+      _envMigrating.remove(server.id);
+    }
   }
 
   Future<List<McpHostLink>> listMcpHostLinks({
@@ -1845,17 +2217,6 @@ GROUP BY m.chat_id
     final rows = await db.query(
       'scheduled_jobs',
       orderBy: 'number ASC, created_at ASC',
-    );
-    return rows.map(ScheduledJob.fromMap).toList();
-  }
-
-  Future<List<ScheduledJob>> listDueScheduledJobs(DateTime now) async {
-    final db = await database;
-    final rows = await db.query(
-      'scheduled_jobs',
-      where: 'enabled = 1 AND next_run_at <= ?',
-      whereArgs: [now.toIso8601String()],
-      orderBy: 'next_run_at ASC',
     );
     return rows.map(ScheduledJob.fromMap).toList();
   }

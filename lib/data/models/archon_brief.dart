@@ -1,3 +1,5 @@
+import 'iso_time.dart';
+
 /// What Archon has been asked to do about one agent.
 ///
 /// The user switches an agent on and says what done looks like. Archon works
@@ -50,8 +52,8 @@ class ArchonBrief {
     'enabled': enabled ? 1 : 0,
     'goal': goal,
     'note': note,
-    'done_at': doneAt?.toIso8601String(),
-    'updated_at': updatedAt.toIso8601String(),
+    'done_at': isoUtcOrNull(doneAt),
+    'updated_at': isoUtc(updatedAt),
   };
 
   factory ArchonBrief.fromMap(Map<String, Object?> map) => ArchonBrief(
@@ -59,9 +61,9 @@ class ArchonBrief {
     enabled: ((map['enabled'] as int?) ?? 0) != 0,
     goal: map['goal'] as String?,
     note: map['note'] as String?,
-    doneAt: DateTime.tryParse((map['done_at'] as String?) ?? ''),
+    doneAt: tryParseLocal(map['done_at']),
     updatedAt:
-        DateTime.tryParse((map['updated_at'] as String?) ?? '') ??
+        tryParseLocal(map['updated_at']) ??
         DateTime.fromMillisecondsSinceEpoch(0),
   );
 

@@ -1,3 +1,5 @@
+import 'iso_time.dart';
+
 /// How often a scheduled agent prompt should fire.
 enum ScheduleKind {
   once,
@@ -120,14 +122,14 @@ class ScheduledJob {
         'hour': hour,
         'minute': minute,
         'weekdays': weekdays.isEmpty ? null : weekdays.join(','),
-        'next_run_at': nextRunAt.toIso8601String(),
-        'last_run_at': lastRunAt?.toIso8601String(),
+        'next_run_at': isoUtc(nextRunAt),
+        'last_run_at': isoUtcOrNull(lastRunAt),
         'last_error': lastError,
         'done_prompt': donePrompt,
         'context_summary': contextSummary,
         'repeat_until_done': repeatUntilDone ? 1 : 0,
-        'created_at': createdAt.toIso8601String(),
-        'updated_at': updatedAt.toIso8601String(),
+        'created_at': isoUtc(createdAt),
+        'updated_at': isoUtc(updatedAt),
       };
 
   /// Payload for ADSM `schedules.upsert` (camelCase + host ensure fields).
@@ -192,14 +194,14 @@ class ScheduledJob {
       hour: map['hour'] as int?,
       minute: map['minute'] as int?,
       weekdays: days,
-      nextRunAt: DateTime.parse(map['next_run_at']! as String),
-      lastRunAt: DateTime.tryParse((map['last_run_at'] as String?) ?? ''),
+      nextRunAt: parseLocal(map['next_run_at']! as String),
+      lastRunAt: tryParseLocal(map['last_run_at']),
       lastError: map['last_error'] as String?,
       donePrompt: map['done_prompt'] as String?,
       contextSummary: map['context_summary'] as String?,
       repeatUntilDone: (map['repeat_until_done'] as int? ?? 0) == 1,
-      createdAt: DateTime.parse(map['created_at']! as String),
-      updatedAt: DateTime.parse(map['updated_at']! as String),
+      createdAt: parseLocal(map['created_at']! as String),
+      updatedAt: parseLocal(map['updated_at']! as String),
     );
   }
 
@@ -212,19 +214,17 @@ class ScheduledJob {
         if (n != null && n >= 1 && n <= 7) days.add(n);
       }
     }
+    // Host clocks are UTC; everything in memory is device-local so the UI and
+    // the `next_run_at <= now` comparisons agree. See [isoUtc].
     DateTime parseRequired(String key, {DateTime? fallback}) {
       final raw = json[key];
       if (raw is String && raw.isNotEmpty) {
-        return DateTime.parse(raw);
+        return parseLocal(raw);
       }
-      return fallback ?? DateTime.now().toUtc();
+      return fallback ?? DateTime.now();
     }
 
-    DateTime? parseOpt(String key) {
-      final raw = json[key];
-      if (raw is String && raw.isNotEmpty) return DateTime.tryParse(raw);
-      return null;
-    }
+    DateTime? parseOpt(String key) => tryParseLocal(json[key]);
 
     return ScheduledJob(
       id: '${json['id']}',

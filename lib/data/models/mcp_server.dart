@@ -1,5 +1,7 @@
 import 'dart:convert';
 
+import 'iso_time.dart';
+
 enum McpTransport { stdio, http }
 
 enum McpClientTarget {
@@ -66,7 +68,7 @@ class McpServer {
     'args_json': jsonEncode(args),
     'url': url,
     'env_json': jsonEncode(env),
-    'created_at': createdAt.toIso8601String(),
+    'created_at': isoUtc(createdAt),
   };
 
   factory McpServer.fromMap(Map<String, Object?> map) {
@@ -97,7 +99,7 @@ class McpServer {
       args: args,
       url: map['url'] as String?,
       env: env,
-      createdAt: DateTime.parse(map['created_at']! as String),
+      createdAt: parseLocal(map['created_at']! as String),
     );
   }
 
