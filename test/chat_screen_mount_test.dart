@@ -6,25 +6,159 @@
 // built it at all. The fix is not a change to the screen: it is an in-memory
 // database, a seeded `ActiveAcpSessions`, and letting the real event loop run
 // between pumps.
+import 'dart:async';
 import 'dart:io';
 
 import 'package:agenthorde/app/app_theme.dart';
 import 'package:agenthorde/app/providers.dart';
 import 'package:agenthorde/data/local/app_database.dart';
+import 'package:agenthorde/data/models/agent_mode.dart';
+import 'package:agenthorde/data/models/agent_model.dart';
 import 'package:agenthorde/data/models/agent_provider.dart';
 import 'package:agenthorde/data/models/chat.dart';
 import 'package:agenthorde/data/models/host.dart';
+import 'package:agenthorde/data/models/prompt_image.dart';
 import 'package:agenthorde/data/models/repo.dart';
 import 'package:agenthorde/features/agents/chat_composer.dart';
 import 'package:agenthorde/features/agents/chat_screen.dart';
+import 'package:agenthorde/features/agents/permission_prompt_bar.dart';
+import 'package:agenthorde/services/agent_session.dart';
 import 'package:agenthorde/services/background_keep_alive.dart';
 import 'package:agenthorde/services/chat_session_runtime.dart';
+import 'package:agenthorde/services/cursor_acp_service.dart';
 import 'package:agenthorde/services/local_notification_service.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
+
+/// A transport that answers nothing: the screen never opens one in these
+/// tests, and a runtime needs one to exist.
+class _IdleSession implements AgentSession {
+  final _updates = StreamController<AcpUpdate>.broadcast();
+
+  @override
+  Stream<AcpUpdate> get updates => _updates.stream;
+
+  @override
+  String? sessionId = 'session-1';
+
+  @override
+  AcpTransport get transport => AcpTransport.durable;
+
+  @override
+  AgentSessionMode mode = AgentSessionMode.agent;
+
+  @override
+  PermissionPolicy permissionPolicy = PermissionPolicy.ask;
+
+  @override
+  List<AgentModel> get availableModels => const [];
+
+  @override
+  String? get currentModelId => null;
+
+  @override
+  List<String> get availableModeIds => const [];
+
+  @override
+  AcpAgentCapabilities get capabilities =>
+      const AcpAgentCapabilities(loadSession: true);
+
+  @override
+  bool get isPromptActive => false;
+
+  @override
+  bool get resumedInPlace => false;
+
+  @override
+  void seedModelCatalog(List<AgentModel> models) {}
+
+  @override
+  Future<void> prompt(
+    String text, {
+    List<PromptImage> images = const [],
+    String? userMessageId,
+    DateTime? userCreatedAt,
+    bool force = false,
+  }) async {}
+
+  @override
+  Future<void> cancel() async {}
+
+  @override
+  Future<void> setMode(AgentSessionMode next) async => mode = next;
+
+  @override
+  Future<void> setModel(String modelId) async {}
+
+  @override
+  void setPermissionPolicy(PermissionPolicy policy) =>
+      permissionPolicy = policy;
+
+  @override
+  void resolvePermission(Object requestId, String optionId) {}
+
+  @override
+  void cancelOpenPermissions() {}
+
+  @override
+  Future<void> ensureModelCatalog({
+    required List<Map<String, dynamic>> mcpServers,
+  }) async {}
+
+  @override
+  void handOffPrompt() {}
+
+  @override
+  Future<void> close() async {
+    await _updates.close();
+  }
+}
+
+/// A live runtime that records what the screen asked it to do, with the parts
+/// that reach for a host or SQLite stubbed out.
+class _RecordingRuntime extends ChatSessionRuntime {
+  _RecordingRuntime({required super.chatId, required super.db})
+    : super(session: _IdleSession());
+
+  final prompts = <({String text, List<ChatImageRef> images})>[];
+  final answered = <({Object requestId, String optionId})>[];
+  var resumes = 0;
+
+  @override
+  Future<void> enqueueOrPrompt(
+    String text, {
+    List<ChatImageRef> images = const [],
+  }) async {
+    prompts.add((text: text, images: images));
+  }
+
+  @override
+  void resolvePermission(Object requestId, String optionId) {
+    answered.add((requestId: requestId, optionId: optionId));
+    pendingPermission = null;
+    notifyListeners();
+  }
+
+  // Both reach for the host on bind; neither says anything about the screen.
+  @override
+  void resumeOutboundQueue() => resumes++;
+
+  @override
+  Future<void> recoverTrailingUserPromptIfStuck() async {}
+
+  @override
+  Future<void> resyncBusyFromHost() async {}
+
+  /// Raise a permission request the way an ACP `session/request_permission`
+  /// would.
+  void askPermission(PendingPermissionRequest request) {
+    pendingPermission = request;
+    notifyListeners();
+  }
+}
 
 /// [ActiveAcpSessions] a test can put a runtime into without a transport.
 class _SeededSessions extends ActiveAcpSessions {
@@ -161,5 +295,70 @@ void main() {
     await unmount(tester);
 
     expect(container.read(chatComposerDraftsProvider)['c1'], 'half a thought');
+  });
+
+  testWidgets('type a message, hit send, and the runtime is asked to run it',
+      (tester) async {
+    final runtime = _RecordingRuntime(chatId: 'c1', db: db);
+    sessions.seed('c1', runtime);
+
+    await mount(tester);
+
+    await tester.enterText(find.byType(TextField), 'split the chat screen');
+    await tester.pump();
+    await tester.tap(find.byIcon(Icons.arrow_upward_rounded));
+    await tester.pump();
+
+    expect(runtime.prompts.single.text, 'split the chat screen');
+    expect(runtime.prompts.single.images, isEmpty);
+    // The composer empties immediately — it never waits on the host.
+    expect(find.text('split the chat screen'), findsNothing);
+
+    await unmount(tester);
+  });
+
+  testWidgets('a permission request shows the bar, and Allow answers it',
+      (tester) async {
+    final runtime = _RecordingRuntime(chatId: 'c1', db: db);
+    sessions.seed('c1', runtime);
+
+    await mount(tester);
+    expect(find.byType(PermissionPromptBar), findsNothing);
+
+    runtime.askPermission(
+      const PendingPermissionRequest(
+        requestId: 'req-1',
+        title: 'Run a shell command',
+        description: 'rm -rf build',
+        options: [
+          PermissionOption(
+            optionId: 'allow-once',
+            name: 'Allow once',
+            kind: 'allow_once',
+          ),
+          PermissionOption(
+            optionId: 'reject-once',
+            name: 'Reject',
+            kind: 'reject_once',
+          ),
+        ],
+      ),
+    );
+    await tester.pump();
+
+    expect(find.byType(PermissionPromptBar), findsOneWidget);
+    expect(find.text('Run a shell command'), findsOneWidget);
+    expect(find.text('rm -rf build'), findsOneWidget);
+
+    await tester.tap(find.text('Allow'));
+    // The answer clears the prompt, which is not urgent chrome — the screen
+    // coalesces runtime notifications at ~3 Hz.
+    await tester.pump(const Duration(milliseconds: 400));
+
+    expect(runtime.answered.single.requestId, 'req-1');
+    expect(runtime.answered.single.optionId, 'allow-once');
+    expect(find.byType(PermissionPromptBar), findsNothing);
+
+    await unmount(tester);
   });
 }
