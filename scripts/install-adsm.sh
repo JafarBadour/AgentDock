@@ -30,8 +30,8 @@ fi
 
 say "AgentHorde · ADSM install"
 
-# Keep in sync with `_bundledAdsmFiles` / `_bundledArchonFiles` in
-# lib/services/ssh_service.dart — adsm_version_sync_test asserts both lists
+# Keep in sync with `kBundledAdsmFiles` / `kBundledArchonFiles` in
+# lib/services/adsm_bundle.dart — adsm_version_sync_test asserts both lists
 # match. A missing module is an ImportError on the first `-m adsm`, which is
 # how the documented one-liner (and the in-app GitHub fallback) used to fail.
 ADSM_MODULES="__init__.py __main__.py paths.py protocol.py diag.py worker.py daemon.py cli.py scheduler.py transcript.py process_hygiene.py images.py transport.py winproc.py"

@@ -16,6 +16,8 @@ import 'agent_log.dart';
 import '../data/models/remote_path.dart' as remote_path;
 import '../data/secure/safe_log.dart';
 import '../data/secure/secure_store.dart';
+import 'adsm_build.g.dart';
+import 'adsm_bundle.dart';
 import 'adsm_version.dart';
 import 'local_host_bootstrap.dart';
 import 'remote_setup_guide.dart';
@@ -45,6 +47,20 @@ class MissingToolException implements Exception {
 }
 
 enum _BundledAdsmPush { ok, noAssets, failed }
+
+/// What one ADSM probe learned about a host.
+///
+/// [build] is the content digest of the files the app last uploaded there, as
+/// the daemon reports it; it — not [version] — decides whether the host is
+/// replaced. A daemon too old to report one, or one installed by hand, leaves
+/// it null, which reads as stale.
+typedef _AdsmProbe = ({
+  bool ok,
+  bool hasBin,
+  String? version,
+  String? build,
+  String raw,
+});
 
 /// Why a connection attempt failed, and whether retrying could ever help.
 enum SshFailureKind {
@@ -457,9 +473,14 @@ class SshService {
     return blocked.until.difference(DateTime.now());
   }
 
-  /// Hosts whose ADSM already meets [kRequiredAdsmVersion] this process.
-  /// Avoids re-uploading / restarting the daemon on every chat reconnect.
+  /// The ADSM release each host last reported. Human-facing only — the
+  /// upload decision reads [_adsmVerifiedBuild].
   final Map<String, String> _adsmVerifiedVersion = {};
+
+  /// The payload digest each host last reported. A host is "ready" when this
+  /// equals [kAdsmPayloadDigest]: it is running exactly the bytes this build
+  /// ships, which a version number could never establish.
+  final Map<String, String> _adsmVerifiedBuild = {};
 
   /// Cached absolute paths for Cursor / Claude binaries per host.
   final Map<String, String> _toolPathCache = {};
@@ -477,11 +498,34 @@ class SshService {
   static const _healthInterval = Duration(seconds: 45);
   static const _pingTimeout = Duration(seconds: 6);
 
-  /// True when this app already verified the host at the required ADSM version.
-  bool isAdsmReady(String hostId) {
-    final v = _adsmVerifiedVersion[hostId];
-    return v != null && adsmVersionMeets(v, kRequiredAdsmVersion);
+  /// The last `KEY=value` the probe script printed, or null.
+  ///
+  /// Last, not first: the probe pings, runs `ensure-running`, then pings
+  /// again, and the daemon that answers the second ping is the one that will
+  /// serve the session.
+  static String? _probeField(String out, String key) {
+    String? value;
+    for (final line in out.split('\n')) {
+      final t = line.trim();
+      if (t.startsWith('$key=')) {
+        final v = t.substring(key.length + 1).trim();
+        if (v.isNotEmpty) value = v;
+      }
+    }
+    return value;
   }
+
+  /// True when this app already verified the host is running this build's
+  /// exact ADSM payload.
+  bool isAdsmReady(String hostId) =>
+      adsmBuildMatches(_adsmVerifiedBuild[hostId]);
+
+  /// The ADSM release [hostId] last reported, for messages and the status
+  /// sheet. Never the upload decision.
+  String? adsmVersionOn(String hostId) => _adsmVerifiedVersion[hostId];
+
+  /// The payload digest [hostId] last reported.
+  String? adsmBuildOn(String hostId) => _adsmVerifiedBuild[hostId];
 
   /// Before a background (non-chat) connect: on Windows This PC, upgrade a
   /// stale daemon first — pre-0.7 ADSM uses Unix sockets, which the Windows
@@ -498,7 +542,13 @@ class SshService {
   /// hides a real mismatch, so the UI can warn and the log always records it.
   bool hostAhead(String hostId) => _hostAheadOfApp.contains(hostId);
 
-  void _markAdsmReady(String hostId, String version) {
+  /// Record what a host reported. [build] is what makes it "ready";
+  /// [version] only feeds messages and the host-ahead warning.
+  void _markAdsmReady(String hostId, {String? version, String? build}) {
+    if (build != null && build.isNotEmpty) {
+      _adsmVerifiedBuild[hostId] = build;
+    }
+    if (version == null || version.isEmpty) return;
     _adsmVerifiedVersion[hostId] = version;
     if (adsmVersionAhead(version)) {
       if (_hostAheadOfApp.add(hostId)) {
@@ -514,6 +564,7 @@ class SshService {
 
   void clearAdsmReady(String hostId) {
     _adsmVerifiedVersion.remove(hostId);
+    _adsmVerifiedBuild.remove(hostId);
     _hostAheadOfApp.remove(hostId);
   }
 
@@ -2092,14 +2143,25 @@ test -x "$HOME/.local/bin/codex-acp"
     return path;
   }
 
-  /// Installs/starts ADSM on the host and verifies it responds at
-  /// [kRequiredAdsmVersion] or newer.
+  /// Installs/starts ADSM on the host and verifies it is running *this build's
+  /// payload* — `build == kAdsmPayloadDigest`, not a version comparison.
+  ///
+  /// The version gate this replaced could only ask "is the host at least
+  /// 0.7.19?", so a behaviour-only change to `host/adsm` left every
+  /// already-provisioned host judged up to date, and a hand-edited version
+  /// string made a host up to date forever. The digest covers the bytes, so
+  /// equal means equal and anything else — different digest, no digest, a
+  /// daemon too old to report one — uploads.
   ///
   /// Prefers uploading the ADSM package bundled with this app. GitHub is only
   /// used when this build has no ADSM assets (should not happen in release).
   ///
   /// Set [allowUpgrade] to false on reconnects so we never restart the daemon
-  /// mid-chat — that was killing the shared bridge and causing reconnect loops.
+  /// mid-chat — that was killing the shared bridge and causing reconnect
+  /// loops. Deferring is now purely a scheduling decision: the skipped host
+  /// records the build it actually reported, so it stays visibly stale until
+  /// a connect that may restart replaces it. Under the version gate, deferring
+  /// and "up to date" were indistinguishable afterwards.
   Future<void> ensureAdsm(
     Host host, {
     void Function(String status)? onProgress,
@@ -2266,17 +2328,24 @@ if ! agentdock-adsm ensure-running; then
 fi
 ''';
 
-  Future<String?> _windowsRemoteAdsmVersion(Host host) async {
+  Future<({String? version, String? build})> _windowsRemoteAdsmStatus(
+    Host host,
+  ) async {
     try {
       final out = await exec(
         host,
         _adsmStatusWindows,
         timeout: const Duration(seconds: 20),
       );
-      return WindowsLocalAgent.versionFromStatus(out);
+      return (
+        version: WindowsLocalAgent.versionFromStatus(out),
+        // `agentdock-adsm status` prints the raw `daemon.status` reply, so the
+        // digest is in the same line the version comes from.
+        build: RegExp(r'"build"\s*:\s*"([^"]+)"').firstMatch(out)?.group(1),
+      );
     } catch (e) {
       SafeLog.d('ADSM status on ${host.displayLabel} failed', e);
-      return null;
+      return (version: null, build: null);
     }
   }
 
@@ -2287,8 +2356,8 @@ fi
     required bool allowUpgrade,
   }) async {
     onProgress?.call('Checking ADSM…');
-    var running = await _windowsRemoteAdsmVersion(host);
-    if (running == null) {
+    var running = await _windowsRemoteAdsmStatus(host);
+    if (running.version == null) {
       onProgress?.call('Starting ADSM…');
       try {
         await exec(
@@ -2299,11 +2368,15 @@ fi
       } catch (e) {
         SafeLog.d('ADSM ensure-running on ${host.displayLabel} failed', e);
       }
-      running = await _windowsRemoteAdsmVersion(host);
+      running = await _windowsRemoteAdsmStatus(host);
     }
-    if (running != null &&
-        (adsmVersionMeets(running, kRequiredAdsmVersion) || !allowUpgrade)) {
-      _markAdsmReady(host.id, running);
+    if (running.version != null &&
+        (adsmBuildMatches(running.build) || !allowUpgrade)) {
+      _markAdsmReady(
+        host.id,
+        version: running.version,
+        build: running.build,
+      );
       onProgress?.call('ADSM ready');
       return;
     }
@@ -2314,19 +2387,18 @@ fi
       onProgress: onProgress,
       restartScript: _adsmRestartScriptWindows,
     );
-    final version = await _windowsRemoteAdsmVersion(host);
-    if (push != _BundledAdsmPush.ok ||
-        version == null ||
-        !adsmVersionMeets(version, kRequiredAdsmVersion)) {
+    final after = await _windowsRemoteAdsmStatus(host);
+    if (push != _BundledAdsmPush.ok || !adsmBuildMatches(after.build)) {
       throw MissingToolException(
         'ADSM',
-        'ADSM v$kRequiredAdsmVersion did not come up on ${host.displayLabel} '
-            '(running: ${version ?? 'none'}). On that PC, see '
+        'ADSM build $kAdsmPayloadDigestShort did not come up on '
+            '${host.displayLabel} (running: v${after.version ?? 'none'} / '
+            '${shortAdsmBuild(after.build)}). On that PC, see '
             '%USERPROFILE%\\.agentdock\\adsm.log.',
       );
     }
-    _markAdsmReady(host.id, version);
-    onProgress?.call('ADSM v$version ready');
+    _markAdsmReady(host.id, version: after.version, build: after.build);
+    onProgress?.call('ADSM v${after.version} ready');
   }
 
   /// Windows This PC: install bundled ADSM and run it with Python directly.
@@ -2337,29 +2409,34 @@ fi
   }) async {
     onProgress?.call('Checking ADSM…');
     final running = await WindowsLocalAgent.runningVersion();
-    if (running != null &&
-        (adsmVersionMeets(running, kRequiredAdsmVersion) || !allowUpgrade)) {
-      _markAdsmReady(host.id, running);
+    // This PC has no shell in the install path, so read the digest file the
+    // same way the daemon does rather than parsing a status line.
+    final runningBuild = await _readLocalAdsmBuild();
+    if (running != null && (adsmBuildMatches(runningBuild) || !allowUpgrade)) {
+      _markAdsmReady(host.id, version: running, build: runningBuild);
       onProgress?.call('ADSM ready');
       return;
     }
     onProgress?.call('Installing ADSM v$kRequiredAdsmVersion…');
     try {
-      await WindowsLocalAgent.installAndRestart(
-        await _loadBundledAdsmPayloads(),
-      );
+      final payloads = await _loadBundledAdsmPayloads();
+      // Before the restart: the daemon reads the digest once at start-up.
+      await _writeLocalAdsmBuild();
+      await WindowsLocalAgent.installAndRestart(payloads);
     } on StateError catch (e) {
       throw MissingToolException('ADSM', e.message);
     }
     final version = await WindowsLocalAgent.runningVersion();
-    if (version == null || !adsmVersionMeets(version, kRequiredAdsmVersion)) {
+    final build = await _readLocalAdsmBuild();
+    if (version == null || !adsmBuildMatches(build)) {
       throw MissingToolException(
         'ADSM',
-        'ADSM did not come up on This PC (running: ${version ?? 'none'}). '
+        'ADSM did not come up on This PC (running: v${version ?? 'none'} / '
+            '${shortAdsmBuild(build)}, expected $kAdsmPayloadDigestShort). '
             'See %USERPROFILE%\\.agentdock\\adsm.log.',
       );
     }
-    _markAdsmReady(host.id, version);
+    _markAdsmReady(host.id, version: version, build: build);
     onProgress?.call('ADSM v$version ready');
   }
 
@@ -2435,8 +2512,7 @@ fi
           t.contains('socket has been shut down');
     }
 
-    Future<({bool ok, bool hasBin, String? version, String raw})>
-    quickPing() async {
+    Future<_AdsmProbe> quickPing() async {
       try {
         final out = await runCmd(r'''
 set +e
@@ -2454,13 +2530,18 @@ try:
     data = s.recv(8192).decode("utf-8", "replace")
     print(data.strip())
     ver = ""
+    build = ""
     try:
         msg = json.loads(data.strip().splitlines()[0])
-        ver = str((msg.get("result") or {}).get("version") or "")
+        result = msg.get("result") or {}
+        ver = str(result.get("version") or "")
+        build = str(result.get("build") or "")
     except Exception:
         pass
     if ver:
         print(f"ADSM_VERSION={ver}")
+    if build:
+        print(f"ADSM_BUILD={build}")
     if '"ok"' in data or "version" in data:
         print("ADSM_PROBE=ok")
         sys.exit(0)
@@ -2475,28 +2556,26 @@ sys.exit(0)
 PY
 ''', timeout: const Duration(seconds: 15));
         lastProbe = out.trim();
-        String? version;
-        for (final line in out.split('\n')) {
-          final t = line.trim();
-          if (t.startsWith('ADSM_VERSION=')) {
-            version = t.substring('ADSM_VERSION='.length).trim();
-            if (version.isEmpty) version = null;
-          }
-        }
         return (
           ok: out.contains('ADSM_PROBE=ok'),
           hasBin: true,
-          version: version,
+          version: _probeField(out, 'ADSM_VERSION'),
+          build: _probeField(out, 'ADSM_BUILD'),
           raw: lastProbe,
         );
       } catch (e) {
         SafeLog.d('ADSM quick ping failed', e);
-        return (ok: false, hasBin: true, version: null, raw: '$e');
+        return (
+          ok: false,
+          hasBin: true,
+          version: null,
+          build: null,
+          raw: '$e',
+        );
       }
     }
 
-    Future<({bool ok, bool hasBin, String? version, String raw})>
-    probe() async {
+    Future<_AdsmProbe> probe() async {
       try {
         final out = await runCmd(r'''
 set +e
@@ -2518,13 +2597,18 @@ try:
     data = s.recv(8192).decode("utf-8", "replace")
     print(data.strip())
     ver = ""
+    build = ""
     try:
         msg = json.loads(data.strip().splitlines()[0])
-        ver = str((msg.get("result") or {}).get("version") or "")
+        result = msg.get("result") or {}
+        ver = str(result.get("version") or "")
+        build = str(result.get("build") or "")
     except Exception:
         pass
     if ver:
         print(f"ADSM_VERSION={ver}")
+    if build:
+        print(f"ADSM_BUILD={build}")
     if '"ok"' in data or "version" in data:
         print("ADSM_PROBE=ok")
         sys.exit(0)
@@ -2565,9 +2649,13 @@ try:
     data = s.recv(8192).decode("utf-8", "replace")
     print(data.strip())
     msg = json.loads(data.strip().splitlines()[0])
-    ver = str((msg.get("result") or {}).get("version") or "")
+    result = msg.get("result") or {}
+    ver = str(result.get("version") or "")
+    build = str(result.get("build") or "")
     if ver:
         print(f"ADSM_VERSION={ver}")
+    if build:
+        print(f"ADSM_BUILD={build}")
 except Exception:
     pass
 finally:
@@ -2586,23 +2674,19 @@ exit 0
 ''', timeout: const Duration(seconds: 20));
         lastProbe = out.trim();
         SafeLog.d('ADSM probe: $lastProbe');
-        String? version;
-        for (final line in out.split('\n')) {
-          final t = line.trim();
-          if (t.startsWith('ADSM_VERSION=')) {
-            version = t.substring('ADSM_VERSION='.length).trim();
-            if (version.isEmpty) version = null;
-          }
-        }
-        // Fallback: parse version from status / ping JSON line.
-        if (version == null) {
-          final m = RegExp(r'"version"\s*:\s*"([^"]+)"').firstMatch(out);
-          if (m != null) version = m.group(1);
-        }
+        var version = _probeField(out, 'ADSM_VERSION');
+        var build = _probeField(out, 'ADSM_BUILD');
+        // Fallback: parse out of the status / ping JSON line the script also
+        // echoes, in case the helper's own `print` was cut off.
+        version ??= RegExp(
+          r'"version"\s*:\s*"([^"]+)"',
+        ).firstMatch(out)?.group(1);
+        build ??= RegExp(r'"build"\s*:\s*"([^"]+)"').firstMatch(out)?.group(1);
         return (
           ok: out.contains('ADSM_PROBE=ok'),
           hasBin: !out.contains('ADSM_PROBE=missing_bin'),
           version: version,
+          build: build,
           raw: out,
         );
       } catch (e) {
@@ -2613,9 +2697,30 @@ exit 0
             await refreshClient();
           } catch (_) {}
         }
-        return (ok: false, hasBin: false, version: null, raw: lastProbe);
+        return (
+          ok: false,
+          hasBin: false,
+          version: null,
+          build: null,
+          raw: lastProbe,
+        );
       }
     }
+
+    // Set when this build shipped without ADSM assets and the GitHub
+    // installer ran instead. That payload is `main`'s, not ours, so it can
+    // never hash to [kAdsmPayloadDigest] — insisting on the digest would
+    // report a host that just installed correctly as permanently broken. The
+    // version gate is the best this path can do, and it is the path that
+    // "should not happen in release".
+    var payloadFromGitHub = false;
+
+    /// Whether [s] is a host we should leave alone.
+    bool upToDate(_AdsmProbe s) =>
+        s.ok &&
+        (adsmBuildMatches(s.build) ||
+            (payloadFromGitHub &&
+                adsmVersionMeets(s.version, kRequiredAdsmVersion)));
 
     Future<void> installOrUpgrade({required String reason}) async {
       onProgress?.call(reason);
@@ -2644,6 +2749,7 @@ exit 0
       }
 
       // Assets missing from this build — last resort.
+      payloadFromGitHub = true;
       final installed = await _runAgentDockInstallScriptOnHost(
         host,
         scriptName: 'install-adsm.sh',
@@ -2665,18 +2771,39 @@ exit 0
       }
     }
 
-    Future<bool> waitForRequired({int attempts = 10}) async {
+    /// Why this host is about to be replaced, in the words the user sees.
+    ///
+    /// The version is still the readable half of the story — "host has 0.7.18,
+    /// this app needs 0.7.19" is a sentence someone can act on — but it is no
+    /// longer the question. Two daemons at the same version and different
+    /// bytes is the case that shipped four fixes to nobody, so it gets a
+    /// sentence of its own rather than being invisible.
+    String upgradeReason(_AdsmProbe s) {
+      final have = s.version ?? 'unknown';
+      if (!adsmVersionMeets(s.version, kRequiredAdsmVersion)) {
+        return 'ADSM mismatch — host has v$have, this app needs '
+            'v$kRequiredAdsmVersion. Updating…';
+      }
+      return 'ADSM build mismatch on v$have — host has '
+          '${shortAdsmBuild(s.build)}, this app ships '
+          '$kAdsmPayloadDigestShort. Updating…';
+    }
+
+    String readyLine(_AdsmProbe s) =>
+        'ADSM ready (v${s.version ?? "unknown"} · ${shortAdsmBuild(s.build)})';
+
+    Future<bool> waitForPayload({int attempts = 10}) async {
       for (var i = 0; i < attempts; i++) {
         await Future<void>.delayed(Duration(milliseconds: 400 + i * 200));
         final state = await probe();
-        if (state.ok && adsmVersionMeets(state.version, kRequiredAdsmVersion)) {
-          _markAdsmReady(host.id, state.version!);
-          onProgress?.call('ADSM ready (v${state.version})');
+        if (upToDate(state)) {
+          _markAdsmReady(host.id, version: state.version, build: state.build);
+          onProgress?.call(readyLine(state));
           return true;
         }
         onProgress?.call(
-          'Waiting for ADSM v$kRequiredAdsmVersion… '
-          '(host reports ${state.version ?? "unknown"})',
+          'Waiting for ADSM build $kAdsmPayloadDigestShort… '
+          '(host reports ${shortAdsmBuild(state.build)})',
         );
       }
       return false;
@@ -2689,32 +2816,41 @@ exit 0
     if (!allowUpgrade || isAdsmReady(host.id)) {
       final quick = await quickPing();
       if (quick.ok) {
-        if (adsmVersionMeets(quick.version, kRequiredAdsmVersion)) {
-          _markAdsmReady(host.id, quick.version!);
+        _markAdsmReady(host.id, version: quick.version, build: quick.build);
+        // `!allowUpgrade` means "do not restart mid-chat" and stops here even
+        // on a mismatch. When upgrading *is* allowed, a cached-ready host
+        // whose digest moved under us (another device, a hand install) falls
+        // through to the full probe instead of being waved past: the whole
+        // point of the digest is that it is checked, not remembered.
+        if (!allowUpgrade || adsmBuildMatches(quick.build)) {
+          onProgress?.call(readyLine(quick));
+          return;
         }
-        onProgress?.call(
-          quick.version != null
-              ? 'ADSM ready (v${quick.version})'
-              : 'ADSM ready',
-        );
-        return;
       }
     }
     var state = await probe();
 
-    // Healthy + new enough → done.
-    if (state.ok && adsmVersionMeets(state.version, kRequiredAdsmVersion)) {
-      _markAdsmReady(host.id, state.version!);
-      onProgress?.call('ADSM ready (v${state.version})');
+    // Healthy and running exactly this build → done. This is the whole gate:
+    // equal digests skip, anything else uploads.
+    if (upToDate(state)) {
+      _markAdsmReady(host.id, version: state.version, build: state.build);
+      onProgress?.call(readyLine(state));
       return;
     }
 
     // Reconnect / soft path: keep a working daemon alive; never pkill.
+    //
+    // Deferring is safe now in a way it was not before. The gate is exact, so
+    // a host skipped mid-chat is not "probably fine" — it is recorded as a
+    // build this app did not ship, and the next connect that may restart
+    // uploads. Nothing silently decides it is up to date in between.
     if (!allowUpgrade || isAdsmReady(host.id)) {
       if (state.ok) {
+        _markAdsmReady(host.id, version: state.version, build: state.build);
         onProgress?.call(
-          'ADSM v${state.version ?? "unknown"} running '
-          '(app prefers v$kRequiredAdsmVersion) — continuing',
+          'ADSM v${state.version ?? "unknown"} (build '
+          '${shortAdsmBuild(state.build)}) running; this app ships '
+          '$kAdsmPayloadDigestShort — not restarting mid-chat',
         );
         return;
       }
@@ -2722,10 +2858,8 @@ exit 0
         onProgress?.call('Starting ADSM…');
         state = await probe(); // ensure-running is inside probe path
         if (state.ok) {
-          if (adsmVersionMeets(state.version, kRequiredAdsmVersion)) {
-            _markAdsmReady(host.id, state.version!);
-          }
-          onProgress?.call('ADSM ready (v${state.version ?? "unknown"})');
+          _markAdsmReady(host.id, version: state.version, build: state.build);
+          onProgress?.call(readyLine(state));
           return;
         }
       }
@@ -2736,20 +2870,16 @@ exit 0
       );
     }
 
-    // Running but too old (or version unknown on an old build).
-    if (state.ok && !adsmVersionMeets(state.version, kRequiredAdsmVersion)) {
-      final have = state.version ?? 'unknown';
-      await installOrUpgrade(
-        reason:
-            'ADSM mismatch — host has v$have, this app needs '
-            'v$kRequiredAdsmVersion. Updating…',
-      );
-      if (await waitForRequired()) return;
+    // Running, but not this payload — the one case the version gate missed.
+    if (state.ok) {
+      await installOrUpgrade(reason: upgradeReason(state));
+      if (await waitForPayload()) return;
       throw MissingToolException(
         'ADSM',
-        'ADSM mismatch — cannot run until the host is on '
-            'v$kRequiredAdsmVersion (host still reports '
-            '${state.version ?? "unknown"}).\n'
+        'ADSM mismatch — cannot run until the host runs this app\'s daemon '
+            '(build $kAdsmPayloadDigestShort). The host still reports '
+            'v${state.version ?? "unknown"} / '
+            '${shortAdsmBuild(state.build)}.\n'
             'Open this agent again to retry the automatic update.\n\n'
             '# Probe:\n$lastProbe',
       );
@@ -2763,25 +2893,17 @@ exit 0
         // Yield so Flutter can paint / handle input between SSH probes.
         await Future<void>.delayed(Duration(milliseconds: 50 + i * 100));
         state = await probe();
-        if (state.ok && adsmVersionMeets(state.version, kRequiredAdsmVersion)) {
-          _markAdsmReady(host.id, state.version!);
-          onProgress?.call('ADSM ready (v${state.version})');
+        if (upToDate(state)) {
+          _markAdsmReady(host.id, version: state.version, build: state.build);
+          onProgress?.call(readyLine(state));
           return;
         }
-        if (state.ok &&
-            !adsmVersionMeets(state.version, kRequiredAdsmVersion)) {
-          break; // fall through to upgrade
-        }
+        if (state.ok) break; // answering, wrong payload — fall through
       }
-      if (state.ok && !adsmVersionMeets(state.version, kRequiredAdsmVersion)) {
-        final have = state.version ?? 'unknown';
-        await installOrUpgrade(
-          reason:
-              'ADSM mismatch — host has v$have, this app needs '
-              'v$kRequiredAdsmVersion. Updating…',
-        );
-        if (await waitForRequired()) return;
-      } else if (!state.ok) {
+      if (state.ok) {
+        await installOrUpgrade(reason: upgradeReason(state));
+        if (await waitForPayload()) return;
+      } else {
         throw MissingToolException(
           'ADSM',
           '${kRemoteAdsmSetupGuide.trim()}\n\n'
@@ -2791,23 +2913,23 @@ exit 0
     }
 
     // Missing binary, dead probe, or upgrade path above failed — push/install.
-    if (!state.hasBin ||
-        !adsmVersionMeets(state.version, kRequiredAdsmVersion)) {
+    if (!state.hasBin || !upToDate(state)) {
       await installOrUpgrade(
         reason: state.hasBin
-            ? 'ADSM mismatch — updating host to v$kRequiredAdsmVersion…'
+            ? upgradeReason(state)
             : 'Installing ADSM on the remote…',
       );
     }
 
-    if (await waitForRequired()) return;
+    if (await waitForPayload()) return;
 
     state = await probe();
-    if (state.ok && !adsmVersionMeets(state.version, kRequiredAdsmVersion)) {
+    if (state.ok) {
       throw MissingToolException(
         'ADSM',
-        'ADSM mismatch — cannot run. Host is still '
-            'v${state.version ?? "unknown"}; this app needs v$kRequiredAdsmVersion.\n'
+        'ADSM mismatch — cannot run. The host still reports '
+            'v${state.version ?? "unknown"} / ${shortAdsmBuild(state.build)}; '
+            'this app ships $kAdsmPayloadDigestShort.\n'
             'Reconnect to retry the automatic update.\n\n# Probe:\n$lastProbe',
       );
     }
@@ -2818,50 +2940,16 @@ exit 0
     );
   }
 
-  static const _bundledAdsmFiles = <String>[
-    '__init__.py',
-    '__main__.py',
-    'paths.py',
-    'protocol.py',
-    'diag.py',
-    'worker.py',
-    'daemon.py',
-    'cli.py',
-    'scheduler.py',
-    'transcript.py',
-    'process_hygiene.py',
-    'images.py',
-    'transport.py',
-    'winproc.py',
-  ];
-
-  /// Archon's package, uploaded beside ADSM.
-  ///
-  /// Listing these in the app's assets only puts them *in the app*. Until
-  /// they are uploaded too, Archon reads its skill, runs `archon agents` as
-  /// instructed, and gets "command not found" — which is what happened.
-  static const _bundledArchonFiles = <String>[
-    '__init__.py',
-    '__main__.py',
-    'paths.py',
-    'store.py',
-    'triggers.py',
-    'directory.py',
-    'cli.py',
-    'daemon.py',
-  ];
-
+  /// The shipped file list lives in `adsm_bundle.dart`, because
+  /// `tool/gen_adsm_build.dart` and the freshness test have to hash exactly
+  /// what this uploads. A second copy here would let the digest describe a
+  /// payload nobody sends.
   Future<Map<String, Uint8List>> _loadBundledAdsmPayloads() async {
     final payloads = <String, Uint8List>{};
     Uint8List read(ByteData data) =>
         data.buffer.asUint8List(data.offsetInBytes, data.lengthInBytes);
-    for (final name in _bundledAdsmFiles) {
-      payloads['adsm/$name'] = read(await rootBundle.load('host/adsm/$name'));
-    }
-    for (final name in _bundledArchonFiles) {
-      payloads['archon/$name'] = read(
-        await rootBundle.load('host/archon/$name'),
-      );
+    for (final path in bundledHostPayloadPaths()) {
+      payloads[path] = read(await rootBundle.load('host/$path'));
     }
     return payloads;
   }
@@ -2893,6 +2981,17 @@ done
 exec python3 -m archon "$@"
 ''';
 
+  /// Records the digest of what we just wrote where the daemon reads it.
+  ///
+  /// Runs after the files land and before `ensure-running`, because the daemon
+  /// reads the file once at start-up. Written with `printf` and no trailing
+  /// newline games: `read_build` takes the first line and rejects anything
+  /// that is not one hex token, so a torn write reads as "no build" and the
+  /// next connect uploads again rather than trusting a half-digest.
+  static String _recordBuildScript([String digest = kAdsmPayloadDigest]) =>
+      'mkdir -p "\$HOME/.agentdock"\n'
+      'printf %s ${shellQuote(digest)} > "\$HOME/.agentdock/adsm.build"\n';
+
   static const _adsmRestartScript = r'''
 set -e
 chmod +x "$HOME/.local/bin/agentdock-adsm"
@@ -2910,6 +3009,32 @@ if ! agentdock-adsm ensure-running; then
   exit 1
 fi
 ''';
+
+  /// `~/.agentdock/adsm.build` on This Mac/PC, written with dart:io rather
+  /// than a shell line: Windows This PC has no shell in the install path at
+  /// all, and the file is what the next connect's gate reads back.
+  Future<void> _writeLocalAdsmBuild() async {
+    final dir = Directory(localFsPath('${localHostHome()}/.agentdock'));
+    await dir.create(recursive: true);
+    await File(
+      '${dir.path}${Platform.pathSeparator}adsm.build',
+    ).writeAsString(kAdsmPayloadDigest, flush: true);
+  }
+
+  /// The build recorded on This Mac/PC, or null when none/unreadable.
+  Future<String?> _readLocalAdsmBuild() async {
+    try {
+      final file = File(
+        localFsPath('${localHostHome()}/.agentdock/adsm.build'),
+      );
+      if (!await file.exists()) return null;
+      final raw = (await file.readAsString()).trim();
+      return raw.isEmpty ? null : raw.split('\n').first.trim();
+    } catch (e) {
+      SafeLog.d('could not read local adsm.build', e);
+      return null;
+    }
+  }
 
   /// Install bundled ADSM onto This Mac/PC via local filesystem (no SSH).
   Future<_BundledAdsmPush> _pushBundledAdsmLocal({
@@ -2949,6 +3074,7 @@ fi
         'chmod +x ${shellQuote(archonBin.path)}',
         timeout: const Duration(seconds: 15),
       );
+      await _writeLocalAdsmBuild();
       await _execLocal(
         _adsmRestartScript,
         timeout: const Duration(seconds: 45),
@@ -3078,6 +3204,7 @@ fi
       ..writeln(_archonWrapper.trimRight())
       ..writeln('ARCHON_WRAP')
       ..writeln('chmod +x "\$BIN/archon"')
+      ..write(_recordBuildScript())
       ..writeln(restartScript);
     await _runScriptViaStdin(
       client,
@@ -3166,7 +3293,7 @@ fi
 
     await _run(
       client,
-      restartScript,
+      '${_recordBuildScript()}$restartScript',
       hostId: hostId,
       timeout: const Duration(seconds: 45),
     );

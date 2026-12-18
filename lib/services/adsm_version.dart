@@ -1,8 +1,48 @@
-/// ADSM protocol version this app build expects on the host.
+import 'adsm_build.g.dart';
+
+/// ADSM release this app build ships.
 ///
-/// Keep in sync with `host/adsm/protocol.py` `VERSION`. On connect, AgentHorde
-/// upgrades the remote daemon when the host is older than this.
+/// Keep in sync with `host/adsm/protocol.py` `VERSION`. This is *not* the
+/// deployment gate any more — [kAdsmPayloadDigest] is (see
+/// [adsmBuildMatches]). `VERSION` names a release for humans: the
+/// "host has 0.7.x, this app needs 0.7.y" message, [adsmVersionAhead], and
+/// feature gates like [adsmSupportsWireChunks] that have to reason about
+/// daemons older than the digest scheme itself.
 const String kRequiredAdsmVersion = '0.7.19';
+
+/// Wire-format generation this app speaks.
+///
+/// Bumped only for a genuine protocol break — a framing change, or a field
+/// whose meaning flips — not for new methods or new reply fields, which stay
+/// backward compatible and are handled by the content digest re-uploading the
+/// daemon. 1 is every daemon that predates the constant (they report no
+/// `wire` at all); 2 is the NDJSON + `rpc.chunk` wire as it stands.
+const int kRequiredAdsmWire = 2;
+
+/// What a daemon that does not report `wire` is assumed to speak.
+const int kLegacyAdsmWire = 1;
+
+/// Whether the host reports at least [required] wire generation, treating a
+/// daemon that reports none as [kLegacyAdsmWire].
+///
+/// Nothing calls this as a gate, on purpose: no break has happened, and the
+/// content digest already replaces any daemon that is not this build's. It
+/// exists so the *next* genuine break has a mechanism that is not "bump
+/// VERSION and hope every host notices".
+bool adsmWireMeets(int? hostWire, [int required = kRequiredAdsmWire]) =>
+    (hostWire ?? kLegacyAdsmWire) >= required;
+
+/// Whether the daemon on the host was built from exactly the bytes this app
+/// ships.
+///
+/// This is the deployment gate. `VERSION` could only ever say "a release at
+/// least this new", so two daemons both claiming `0.7.19` could be different
+/// code — which is how four behaviour-only fixes reached no host on
+/// 2026-12-18 — and a host whose `~/.agentdock/adsm.build` was hand-edited
+/// stayed "up to date" forever. A digest mismatch, or a host too old to report
+/// one, means upload.
+bool adsmBuildMatches(String? hostBuild) =>
+    hostBuild != null && hostBuild.isNotEmpty && hostBuild == kAdsmPayloadDigest;
 
 /// Compare dotted versions (`1.2.3`). Returns negative / zero / positive like
 /// `Comparable.compare`. Missing / empty versions sort as older than anything.
