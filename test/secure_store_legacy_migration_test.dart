@@ -3,7 +3,7 @@ library;
 
 import 'dart:io';
 
-import 'package:agentplantation/data/secure/secure_store.dart';
+import 'package:agenthorde/data/secure/secure_store.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
 
@@ -15,7 +15,7 @@ void main() {
 
   setUp(() async {
     root = await Directory.systemTemp.createTemp('secure_store_migration');
-    support = Directory(p.join(root.path, 'AgentPlantation'));
+    support = Directory(p.join(root.path, 'AgentHorde'));
     secrets = await Directory(p.join(support.path, 'secrets'))
         .create(recursive: true);
     legacy = await Directory(p.join(root.path, 'agent_dock', 'secrets'))

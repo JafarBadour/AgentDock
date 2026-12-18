@@ -1,6 +1,6 @@
 import 'dart:io';
 
-import 'package:agentplantation/services/adsm_version.dart';
+import 'package:agenthorde/services/adsm_version.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 /// The app ships `host/adsm/` as assets and uploads it to a host only when the

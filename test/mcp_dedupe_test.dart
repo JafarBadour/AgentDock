@@ -1,5 +1,5 @@
-import 'package:agentplantation/data/local/app_database.dart';
-import 'package:agentplantation/data/models/mcp_server.dart';
+import 'package:agenthorde/data/local/app_database.dart';
+import 'package:agenthorde/data/models/mcp_server.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 

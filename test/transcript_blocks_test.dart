@@ -1,9 +1,9 @@
-import 'package:agentplantation/data/models/chat_message.dart';
-import 'package:agentplantation/data/models/thought_message.dart';
-import 'package:agentplantation/data/models/tool_call_state.dart';
-import 'package:agentplantation/data/models/turn_stats_message.dart';
-import 'package:agentplantation/features/agents/transcript_blocks.dart';
-import 'package:agentplantation/services/chat_session_runtime.dart';
+import 'package:agenthorde/data/models/chat_message.dart';
+import 'package:agenthorde/data/models/thought_message.dart';
+import 'package:agenthorde/data/models/tool_call_state.dart';
+import 'package:agenthorde/data/models/turn_stats_message.dart';
+import 'package:agenthorde/features/agents/transcript_blocks.dart';
+import 'package:agenthorde/services/chat_session_runtime.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 ChatMessage _msg(

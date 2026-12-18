@@ -1,4 +1,4 @@
-# AgentPlantation
+# AgentHorde
 
 Flutter app (Android-first, iOS beta, plus a desktop build) for a Cursor-style
 **Agents** window over SSH. Desktop — macOS, Windows, Linux — gets the
@@ -106,7 +106,7 @@ SSH access; host can reach GitHub raw URLs for install scripts. Auth: `agent log
 `claude login` or `codex login --device-auth` (or API keys in Settings).
 
 Those CLI sign-in flows run from the app over a real PTY. On the machine running
-AgentPlantation that PTY is **local**, so signing a host in there needs no Remote
+AgentHorde that PTY is **local**, so signing a host in there needs no Remote
 Login / OpenSSH Server.
 
 ## Run

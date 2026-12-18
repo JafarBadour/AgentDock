@@ -1,7 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:agentplantation/services/agentdock_service.dart';
+import 'package:agenthorde/services/agentdock_service.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 /// The command that writes `~/.agentdock/agents/<id>.json` is run on the host,

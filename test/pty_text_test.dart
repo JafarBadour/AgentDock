@@ -1,4 +1,4 @@
-import 'package:agentplantation/services/pty_text.dart';
+import 'package:agenthorde/services/pty_text.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
