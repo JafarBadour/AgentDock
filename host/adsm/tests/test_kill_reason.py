@@ -11,15 +11,15 @@ from __future__ import annotations
 import unittest
 from unittest import mock
 
-from adsm import worker
+from adsm import agent_launch
 
 
 class KillReasonTest(unittest.TestCase):
     def test_every_kill_names_itself(self) -> None:
-        with mock.patch.object(worker.subprocess, "run"), mock.patch.object(
-            worker.diag, "log"
-        ) as log:
-            worker.kill_agent("chat-9", "ensure(forceNewSession)")
+        with mock.patch.object(
+            agent_launch.subprocess, "run"
+        ), mock.patch.object(agent_launch.diag, "log") as log:
+            agent_launch.kill_agent("chat-9", "ensure(forceNewSession)")
         line = log.call_args.args[0]
         self.assertIn("chat-9", line)
         self.assertIn("forceNewSession", line)
@@ -27,10 +27,10 @@ class KillReasonTest(unittest.TestCase):
     def test_an_old_caller_still_logs(self) -> None:
         # The default keeps a stale caller from crashing; it must not read as
         # a successful attribution.
-        with mock.patch.object(worker.subprocess, "run"), mock.patch.object(
-            worker.diag, "log"
-        ) as log:
-            worker.kill_agent("chat-9")
+        with mock.patch.object(
+            agent_launch.subprocess, "run"
+        ), mock.patch.object(agent_launch.diag, "log") as log:
+            agent_launch.kill_agent("chat-9")
         self.assertIn("unspecified", log.call_args.args[0])
 
 

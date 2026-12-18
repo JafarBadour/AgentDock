@@ -1,4 +1,20 @@
-"""Per-chat ACP worker: tmux + FIFO/journal owned exclusively by ADSM.
+"""Per-chat ACP session: JSON-RPC over the pipes ADSM owns, mapped to events.
+
+One chat's ACP lifecycle — initialize, session/new or /load, prompt, cancel,
+permissions — plus the journal tail that turns the agent's stdout into host
+events and durable transcript rows.
+
+What used to sit in this file alongside it is two modules now:
+
+  * [agent_launch] — the process those pipes belong to: tmux, `run.sh`, the
+    0600 env file, the FIFO and its holder, the Windows child, liveness and
+    kill. No ACP anywhere in it.
+  * [provider_capabilities] — pure mapping between a provider's ACP vocabulary
+    and the app's: model catalogues out of `configOptions`, Codex
+    `model[effort=level]` presets, and the ask/agent/plan mode ids.
+
+Both are re-exported here for one release, so an out-of-tree caller or a
+pinned test import keeps working; new code should name the module it means.
 
 On Windows the agent is a daemon-owned child process instead (see winproc).
 """
@@ -8,9 +24,6 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-import shlex
-import subprocess
-import sys
 import time
 import uuid
 from pathlib import Path
@@ -21,16 +34,39 @@ from . import process_hygiene
 from . import images as images_util
 from . import transcript as transcript_store
 from . import winproc
-
-IS_WINDOWS = sys.platform == "win32"
+from .agent_launch import (  # noqa: F401 — re-exported for one release
+    IS_WINDOWS,
+    _agent_argv,
+    _agent_env,
+    _env_file,
+    _FifoInput,
+    _PipeInput,
+    _run_script,
+    _shell_quote,
+    agent_alive,
+    ensure_agent_worker,
+    ensure_tmux_worker,
+    kill_agent,
+)
+from .provider_capabilities import (  # noqa: F401 — re-exported for one release
+    _CODEX_EFFORT_ATTR,
+    _config_option,
+    _flatten_config_select_options,
+    _uses_config_options,
+    app_mode_id,
+    codex_current_model_from_config_options,
+    codex_models_from_config_options,
+    codex_presets_from_native_models,
+    current_model_from_config_options,
+    models_from_config_options,
+    resolve_mode_id,
+    split_codex_model_id,
+    split_codex_native_model_id,
+)
 
 # Returns the event seq (daemon) or None (tests).
 EmitFn = Callable[[Dict[str, Any]], Awaitable[Optional[int]]]
 StatusFn = Callable[[str, str, Optional[str]], Awaitable[None]]
-
-
-def _shell_quote(s: str) -> str:
-    return shlex.quote(s)
 
 
 def _is_acp_method_not_found(exc: BaseException, method: str) -> bool:
@@ -63,70 +99,6 @@ def _is_session_not_found(exc: BaseException) -> bool:
     return "-32603" in text and "session" in text
 
 
-def _flatten_config_select_options(options: Any) -> list[dict[str, Any]]:
-    """Flatten nested select option groups from ACP configOptions."""
-    if not isinstance(options, list):
-        return []
-    out: list[dict[str, Any]] = []
-    for entry in options:
-        if not isinstance(entry, dict):
-            continue
-        nested = entry.get("options")
-        if isinstance(nested, list):
-            for sub in nested:
-                if isinstance(sub, dict) and sub.get("value") is not None:
-                    out.append(dict(sub))
-        elif entry.get("value") is not None:
-            out.append(dict(entry))
-    return out
-
-
-def models_from_config_options(config_options: Any) -> list[dict[str, Any]]:
-    """Extract model catalogue from Claude-style session configOptions."""
-    if not isinstance(config_options, list):
-        return []
-    model_opt: Optional[dict[str, Any]] = None
-    for entry in config_options:
-        if not isinstance(entry, dict):
-            continue
-        opt_id = entry.get("id") or entry.get("configId") or entry.get("config_id")
-        category = entry.get("category")
-        if opt_id == "model" or category == "model":
-            model_opt = entry
-            break
-    if model_opt is None:
-        return []
-    out: list[dict[str, Any]] = []
-    for item in _flatten_config_select_options(model_opt.get("options")):
-        value = item.get("value")
-        if value is None:
-            continue
-        name = item.get("name") or str(value)
-        out.append({"modelId": str(value), "name": str(name)})
-    return out
-
-
-def current_model_from_config_options(config_options: Any) -> Optional[str]:
-    if not isinstance(config_options, list):
-        return None
-    for entry in config_options:
-        if not isinstance(entry, dict):
-            continue
-        opt_id = entry.get("id") or entry.get("configId") or entry.get("config_id")
-        category = entry.get("category")
-        if opt_id == "model" or category == "model":
-            cur = entry.get("currentValue") or entry.get("current_value")
-            return str(cur) if cur is not None else None
-    return None
-
-
-def _uses_config_options(provider: str) -> bool:
-    """Providers whose ACP adapter exposes models via session configOptions."""
-    return (provider or "").lower() in ("claude", "codex")
-
-
-_CODEX_EFFORT_ATTR = "effort"
-
 # History replayed into a fresh ACP session (see _history_bootstrap_prompt).
 # The cap is the byte budget; the message count is only a sanity ceiling. A
 # flat 40-message cap used to fill the window with short assistant preambles
@@ -136,416 +108,6 @@ _BOOTSTRAP_MAX_MESSAGES = 200
 _BOOTSTRAP_MAX_CHARS_PER_MESSAGE = 6_000
 _BOOTSTRAP_MIN_USER_TURNS = 6
 
-
-def _config_option(config_options: Any, opt_id: str) -> Optional[dict[str, Any]]:
-    if not isinstance(config_options, list):
-        return None
-    for entry in config_options:
-        if not isinstance(entry, dict):
-            continue
-        eid = entry.get("id") or entry.get("configId") or entry.get("config_id")
-        if eid == opt_id:
-            return entry
-    return None
-
-
-def split_codex_model_id(model_id: str) -> tuple[str, Optional[str]]:
-    """`gpt-5.5[effort=high]` -> (`gpt-5.5`, `high`); plain ids pass through."""
-    mid = (model_id or "").strip()
-    open_i = mid.find("[")
-    close_i = mid.rfind("]")
-    if open_i < 0 or close_i <= open_i:
-        return mid, None
-    base = mid[:open_i]
-    effort: Optional[str] = None
-    for pair in mid[open_i + 1 : close_i].split(","):
-        k, _, v = pair.partition("=")
-        if k.strip() == _CODEX_EFFORT_ATTR and v.strip():
-            effort = v.strip()
-    return base, effort
-
-
-def codex_models_from_config_options(config_options: Any) -> list[dict[str, Any]]:
-    """Codex exposes model and reasoning effort as two independent selects.
-
-    The app treats a model as a single preset string (like Cursor's
-    `model[thinking=true]` ids), so we advertise the cross product as
-    `model[effort=level]` presets. Without an effort option the plain model
-    list is returned unchanged.
-    """
-    base = models_from_config_options(config_options)
-    effort_opt = _config_option(config_options, "reasoning_effort")
-    if not base or effort_opt is None:
-        return base
-    levels = [
-        str(o.get("value"))
-        for o in _flatten_config_select_options(effort_opt.get("options"))
-        if o.get("value") is not None
-    ]
-    if not levels:
-        return base
-    out: list[dict[str, Any]] = []
-    for m in base:
-        for level in levels:
-            out.append(
-                {
-                    "modelId": f"{m['modelId']}[{_CODEX_EFFORT_ATTR}={level}]",
-                    "name": m["name"],
-                }
-            )
-    return out
-
-
-def split_codex_native_model_id(model_id: str) -> tuple[str, Optional[str]]:
-    """codex-acp's legacy `models` ids look like `gpt-6-astra[high]`."""
-    mid = (model_id or "").strip()
-    open_i = mid.find("[")
-    close_i = mid.rfind("]")
-    if open_i < 0 or close_i <= open_i:
-        return mid, None
-    inner = mid[open_i + 1 : close_i].strip()
-    if not inner or "=" in inner:
-        return split_codex_model_id(mid)
-    return mid[:open_i], inner
-
-
-def codex_presets_from_native_models(models: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Turn `gpt-6-astra[high]` / `6 Astra (high)` into app presets
-    `gpt-6-astra[effort=high]` / `6 Astra` (effort becomes a badge)."""
-    out: list[dict[str, Any]] = []
-    for m in models:
-        raw = str(m.get("modelId") or m.get("model_id") or "")
-        if not raw:
-            continue
-        base, eff = split_codex_native_model_id(raw)
-        name = str(m.get("name") or base)
-        if eff:
-            suffix = f" ({eff})"
-            if name.endswith(suffix):
-                name = name[: -len(suffix)]
-            out.append({"modelId": f"{base}[{_CODEX_EFFORT_ATTR}={eff}]", "name": name})
-        else:
-            out.append({"modelId": base, "name": name})
-    return out
-
-
-def codex_current_model_from_config_options(config_options: Any) -> Optional[str]:
-    cur = current_model_from_config_options(config_options)
-    if cur is None:
-        return None
-    effort_opt = _config_option(config_options, "reasoning_effort")
-    if effort_opt is None:
-        return cur
-    level = effort_opt.get("currentValue") or effort_opt.get("current_value")
-    if level is None:
-        return cur
-    return f"{cur}[{_CODEX_EFFORT_ATTR}={level}]"
-
-
-def _agent_argv(
-    provider: str, full_access: bool, model_id: Optional[str]
-) -> list[str]:
-    """Arguments after the agent binary (shared by run.sh and Windows)."""
-    if provider in ("claude", "codex"):
-        # claude-agent-acp and codex-acp are bare stdio ACP agents: model,
-        # reasoning effort and the approval preset are set per session over RPC.
-        return []
-    model = ["--model", model_id] if provider == "cursor" and model_id else []
-    if full_access:
-        return model + ["--force", "--approve-mcps", "--trust", "acp"]
-    return model + ["acp"]
-
-
-def _agent_env(
-    provider: str, api_key: Optional[str], model_id: Optional[str]
-) -> dict[str, str]:
-    """Secrets and model selection passed to the agent process."""
-    env: dict[str, str] = {}
-    if api_key:
-        if provider == "claude":
-            env["ANTHROPIC_API_KEY"] = api_key
-        elif provider == "codex":
-            env["OPENAI_API_KEY"] = api_key
-        else:
-            env["CURSOR_API_KEY"] = api_key
-    if provider == "claude" and model_id:
-        env["CLAUDE_ACP_MODEL"] = model_id
-    return env
-
-
-def _run_script(
-    *,
-    dir_path: str,
-    cwd: str,
-    binary: str,
-    provider: str,
-    full_access: bool,
-    model_id: Optional[str] = None,
-) -> str:
-    q = _shell_quote
-    agent_args = " ".join(
-        q(a) for a in _agent_argv(provider, full_access, model_id)
-    )
-    skip_perms = (
-        "export CLAUDE_ACP_SKIP_PERMISSIONS=true\n"
-        if provider == "claude" and full_access
-        else ""
-    )
-    exec_line = q(binary) if not agent_args else f"{q(binary)} {agent_args}"
-    return f"""#!/bin/sh
-DIR={q(dir_path)}
-
-if [ -f "$DIR/env" ]; then
-  . "$DIR/env"
-  rm -f "$DIR/env"
-fi
-
-{skip_perms}for d in "$HOME"/.nvm/versions/node/*/bin; do
-  [ -d "$d" ] && PATH="$d:$PATH"
-done
-export PATH="$HOME/.local/bin:$HOME/.cursor/bin:/usr/local/bin:/opt/homebrew/bin:$PATH"
-cd {q(cwd)} || exit 1
-
-sleep 2147483647 > "$DIR/in" &
-echo $! > "$DIR/holder.pid"
-
-exec < "$DIR/in"
-exec >> "$DIR/out.jsonl"
-exec 2>> "$DIR/err.log"
-
-if command -v stdbuf >/dev/null 2>&1; then
-  exec stdbuf -oL -eL {exec_line}
-fi
-exec {exec_line}
-"""
-
-
-def _env_file(
-    provider: str,
-    api_key: Optional[str],
-    model_id: Optional[str] = None,
-) -> Optional[str]:
-    lines: list[str] = []
-    for key, value in _agent_env(provider, api_key, model_id).items():
-        lines.append(f"{key}={_shell_quote(value)}")
-        lines.append(f"export {key}")
-    if not lines:
-        return None
-    return "\n".join(lines) + "\n"
-
-
-def ensure_tmux_worker(
-    *,
-    chat_id: str,
-    cwd: str,
-    binary: str,
-    provider: str = "cursor",
-    api_key: Optional[str] = None,
-    full_access: bool = True,
-    model_id: Optional[str] = None,
-) -> tuple[str, int]:
-    """Start or adopt tmux worker. Returns (state, journal_size)."""
-    dir_path = paths.session_dir(chat_id)
-    tmux = paths.tmux_session_name(chat_id)
-    dir_path.mkdir(parents=True, exist_ok=True)
-    os.chmod(dir_path, 0o700)
-
-    run_sh = _run_script(
-        dir_path=str(dir_path),
-        cwd=cwd,
-        binary=binary,
-        provider=provider,
-        full_access=full_access,
-        model_id=model_id,
-    )
-    (dir_path / "run.sh").write_text(run_sh, encoding="utf-8")
-    os.chmod(dir_path / "run.sh", 0o755)
-
-    fifo = dir_path / "in"
-    if not fifo.exists():
-        os.mkfifo(fifo, 0o600)
-    journal = dir_path / "out.jsonl"
-    journal.touch(exist_ok=True)
-
-    want = "1" if full_access else "0"
-    marker = dir_path / "full_access"
-    have = marker.read_text(encoding="utf-8").strip() if marker.exists() else ""
-    model_marker = dir_path / "desired_model"
-    want_model = model_id or ""
-    have_model = (
-        model_marker.read_text(encoding="utf-8").strip()
-        if model_marker.exists()
-        else ""
-    )
-
-    env_body = _env_file(provider, api_key, model_id)
-
-    def _write_env() -> None:
-        if env_body is None:
-            return
-        env_path = dir_path / "env"
-        env_path.write_text(env_body, encoding="utf-8")
-        os.chmod(env_path, 0o600)
-
-    def _tmux_alive() -> bool:
-        r = subprocess.run(
-            ["tmux", "has-session", "-t", tmux],
-            capture_output=True,
-        )
-        return r.returncode == 0
-
-    def _start() -> None:
-        _write_env()
-        marker.write_text(want, encoding="utf-8")
-        model_marker.write_text(want_model, encoding="utf-8")
-        r = subprocess.run(
-            [
-                "tmux",
-                "new-session",
-                "-d",
-                "-s",
-                tmux,
-                "-c",
-                cwd,
-                f"sh {dir_path / 'run.sh'}",
-            ],
-            capture_output=True,
-            text=True,
-        )
-        if r.returncode != 0:
-            env_path = dir_path / "env"
-            if env_path.exists():
-                env_path.unlink(missing_ok=True)
-            raise RuntimeError(
-                f"tmux start failed: {r.stderr.strip() or r.stdout.strip() or r.returncode}"
-            )
-
-    if _tmux_alive():
-        if have == want and have_model == want_model:
-            state = "RUNNING"
-        else:
-            subprocess.run(
-                ["tmux", "kill-session", "-t", tmux],
-                capture_output=True,
-            )
-            _start()
-            state = "RESTARTED"
-    else:
-        journal.write_text("", encoding="utf-8")
-        _start()
-        state = "STARTED"
-
-    size = journal.stat().st_size if journal.exists() else 0
-    return state, size
-
-
-def ensure_agent_worker(
-    *,
-    chat_id: str,
-    cwd: str,
-    binary: str,
-    provider: str = "cursor",
-    api_key: Optional[str] = None,
-    full_access: bool = True,
-    model_id: Optional[str] = None,
-) -> tuple[str, int]:
-    """Start or adopt this chat's agent process. Returns (state, journal_size)."""
-    if not IS_WINDOWS:
-        return ensure_tmux_worker(
-            chat_id=chat_id,
-            cwd=cwd,
-            binary=binary,
-            provider=provider,
-            api_key=api_key,
-            full_access=full_access,
-            model_id=model_id,
-        )
-    env = _agent_env(provider, api_key, model_id)
-    if provider == "claude" and full_access:
-        env["CLAUDE_ACP_SKIP_PERMISSIONS"] = "true"
-    return winproc.ensure_worker(
-        chat_id=chat_id,
-        cwd=cwd,
-        binary=binary,
-        argv=_agent_argv(provider, full_access, model_id),
-        env=env,
-        full_access=full_access,
-        model_id=model_id,
-    )
-
-
-def agent_alive(chat_id: str) -> bool:
-    if IS_WINDOWS:
-        return winproc.alive(chat_id)
-    r = subprocess.run(
-        ["tmux", "has-session", "-t", paths.tmux_session_name(chat_id)],
-        capture_output=True,
-    )
-    return r.returncode == 0
-
-
-def kill_agent(chat_id: str, reason: str = "unspecified") -> None:
-    """Stop this chat's agent process, on the record.
-
-    Every death used to be anonymous: three call sites here plus the idle
-    reaper, none of them logged, so "why did my agent disconnect?" could only
-    be answered by elimination from timestamps. The reason is mandatory in
-    spirit — the default exists so an old caller cannot crash, not so a new
-    one can stay quiet.
-    """
-    diag.log(f"ADSM kill_agent: {chat_id} — {reason}")
-    if IS_WINDOWS:
-        winproc.kill(chat_id)
-        return
-    subprocess.run(
-        ["tmux", "kill-session", "-t", paths.tmux_session_name(chat_id)],
-        capture_output=True,
-    )
-
-
-class _FifoInput:
-    """Write end of the tmux worker's stdin FIFO."""
-
-    def __init__(self, fd: int) -> None:
-        self._fd = fd
-
-    def write(self, data: bytes) -> None:
-        # FIFO may briefly block; retry with a hard deadline so a stalled
-        # reader cannot freeze the journal tail (and leave permissions
-        # unanswered).
-        remaining = data
-        deadline = time.monotonic() + 5.0
-        while remaining:
-            try:
-                n = os.write(self._fd, remaining)
-                remaining = remaining[n:]
-            except BlockingIOError:
-                if time.monotonic() >= deadline:
-                    raise TimeoutError(
-                        f"FIFO write timed out ({len(data) - len(remaining)}/"
-                        f"{len(data)} bytes)"
-                    )
-                time.sleep(0.01)
-
-    def close(self) -> None:
-        try:
-            os.close(self._fd)
-        except OSError:
-            pass
-
-
-class _PipeInput:
-    """Stdin pipe of a Windows agent process (owned by winproc)."""
-
-    def __init__(self, chat_id: str) -> None:
-        self._chat_id = chat_id
-
-    def write(self, data: bytes) -> None:
-        winproc.write(self._chat_id, data)
-
-    def close(self) -> None:
-        # The pipe lives as long as the process; kill_agent closes it.
-        pass
 
 def segment_message_id(chat_id: str, turn_id: str, seq: int) -> str:
     """Message id of the reply segment that starts with event [seq] of turn
@@ -1737,80 +1299,19 @@ class Worker:
             raise RuntimeError(f"collaboration_mode: {e}") from e
 
     def _app_mode_id(self, native: str) -> str:
-        """Map a provider mode id back to the app's ask/agent/plan."""
-        n = (native or "").strip()
-        low = n.lower()
-        if self.provider == "codex":
-            if self._codex_plan:
-                return "plan"
-            if low in ("ask", "agent"):
-                return low
-            if low == "read-only":
-                return "ask"
-            if low in ("agent-full-access", "full-access", "auto"):
-                return "agent"
-            return n
-        if low in ("ask", "agent", "plan"):
-            return low
-        if self.provider == "claude":
-            if low == "dontask":
-                return "ask"
-            if low in ("default", "acceptedits", "bypasspermissions", "auto"):
-                return "agent"
-            return n
-        return n
+        """This chat's ask/agent/plan for a provider mode id."""
+        return app_mode_id(
+            native, provider=self.provider, codex_plan=self._codex_plan
+        )
 
     def _resolve_mode_id(self, mode_id: str) -> str:
-        """Map app modes (ask/agent/plan) onto provider ACP mode ids."""
-        mid = (mode_id or "").strip()
-        if not mid:
-            return mid
-        available = list(self.available_modes or [])
-        by_lower = {m.lower(): m for m in available}
-        # Codex advertises an `agent` id too, but the app's "agent" must
-        # become full access when the chat runs with the allow-all policy,
-        # so map before the exact-match shortcut.
-        if mid.lower() in by_lower and self.provider != "codex":
-            return by_lower[mid.lower()]
-        if self.provider == "codex":
-            # codex-acp approval presets: read-only ("ask for approval"),
-            # agent ("approve for me"), agent-full-access. Plan is a separate
-            # `collaboration_mode` config option layered on read-only (see
-            # set_mode), so it maps to read-only here.
-            if mid.lower() == "agent":
-                candidates = (
-                    ["agent-full-access", "full-access", "agent", "auto"]
-                    if self.full_access
-                    else ["agent", "auto"]
-                )
-            elif mid.lower() in ("ask", "plan"):
-                candidates = ["read-only"]
-            else:
-                candidates = [mid]
-            for c in candidates:
-                if c.lower() in by_lower:
-                    return by_lower[c.lower()]
-            return candidates[0]
-        if self.provider == "claude":
-            # Claude ACP: auto/default/acceptEdits/plan/dontAsk/bypassPermissions
-            if mid.lower() == "agent":
-                prefer = (
-                    "bypassPermissions" if self.full_access else "default"
-                )
-            elif mid.lower() == "ask":
-                prefer = "dontAsk"
-            elif mid.lower() == "plan":
-                prefer = "plan"
-            else:
-                prefer = mid
-            if prefer.lower() in by_lower:
-                return by_lower[prefer.lower()]
-            if self.full_access and "bypasspermissions" in by_lower:
-                return by_lower["bypasspermissions"]
-            if "default" in by_lower:
-                return by_lower["default"]
-            return prefer
-        return mid
+        """The provider ACP mode id for one of the app's modes."""
+        return resolve_mode_id(
+            mode_id,
+            provider=self.provider,
+            available_modes=self.available_modes,
+            full_access=self.full_access,
+        )
 
     def _turn_in_flight(self) -> bool:
         if self._turn_task is not None and not self._turn_task.done():

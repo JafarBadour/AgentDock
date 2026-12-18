@@ -21,6 +21,7 @@ import 'adsm_bundle.dart';
 import 'adsm_version.dart';
 import 'local_host_bootstrap.dart';
 import 'remote_setup_guide.dart';
+import 'remote_tool_installer.dart';
 import 'ssh_host_keys.dart';
 import 'ssh_no_delay_socket.dart';
 import 'windows_local_agent.dart';
@@ -406,6 +407,10 @@ class SshService {
   final SecureStore _secureStore;
   final AppDatabase _db;
 
+  /// The shell scripts this service runs on a host, read from
+  /// `assets/host_scripts/` (see [RemoteToolInstaller]).
+  final RemoteToolInstaller _scripts = RemoteToolInstaller();
+
   /// Trust-on-first-use host-key pins. Every connection — including each hop
   /// of a ProxyJump chain, which goes through [connect] under its own host id —
   /// is checked against one.
@@ -576,17 +581,11 @@ class SshService {
   /// Stop the ADSM daemon on [host] (local shell or SSH). Clears ready cache.
   Future<void> stopAdsm(Host host) async {
     clearAdsmReady(host.id);
-    await exec(host, r'''
-set +e
-export PATH="$HOME/.local/bin:$PATH"
-if command -v agentdock-adsm >/dev/null 2>&1; then
-  agentdock-adsm stop 2>/dev/null || true
-fi
-pkill -f '[Pp]ython[0-9.]* -m adsm serve' 2>/dev/null || true
-rm -f "$HOME/.agentdock/adsm.sock" 2>/dev/null || true
-rm -f "$HOME/.agentdock/adsm.pid" 2>/dev/null || true
-exit 0
-''', timeout: const Duration(seconds: 20));
+    await exec(
+      host,
+      await _scripts.script('adsm_stop.sh'),
+      timeout: const Duration(seconds: 20),
+    );
   }
 
   /// CPU / memory / free disk on [host]. Hard-capped at [timeout] (default 1s).
@@ -595,7 +594,11 @@ exit 0
     Duration timeout = const Duration(seconds: 1),
   }) async {
     try {
-      final out = await exec(host, _hostMetricsScript, timeout: timeout);
+      final out = await exec(
+        host,
+        await _scripts.script('host_metrics.sh'),
+        timeout: timeout,
+      );
       return _parseHostSystemMetrics(out);
     } on TimeoutException {
       return const HostSystemMetrics(error: 'Timed out (>1s)');
@@ -610,6 +613,9 @@ exit 0
   /// Read as a file rather than through an RPC on purpose: the daemon is
   /// often the thing that died, and this still has to work then. It also
   /// means a host on an older ADSM can be read without upgrading it first.
+  ///
+  /// The tail itself is Python rather than `tail`, so This PC behaves like a
+  /// Linux box — ADSM needs python on the host anyway.
   Future<AgentLogSnapshot> fetchAgentLog(
     Host host, {
     int lines = 500,
@@ -617,7 +623,16 @@ exit 0
   }) async {
     final n = lines.clamp(1, 5000);
     try {
-      final out = await exec(host, _agentLogScript(n), timeout: timeout);
+      final out = await exec(
+        host,
+        await _scripts.script(
+          'agent_log_tail.sh',
+          // A clamped integer inside a Python expression: quoting it would
+          // make `maxlen='500'`, which is a TypeError, not a safer script.
+          params: {'lines': ShellRaw('$n')},
+        ),
+        timeout: timeout,
+      );
       return AgentLogSnapshot.parse(out);
     } on TimeoutException {
       return AgentLogSnapshot(
@@ -630,105 +645,6 @@ exit 0
       );
     }
   }
-
-  /// Python rather than `tail`, so This PC behaves like a Linux box — ADSM
-  /// needs python on the host anyway.
-  static String _agentLogScript(int lines) =>
-      _agentLogTemplate.replaceAll('__LINES__', '$lines');
-
-  static const _agentLogTemplate = r'''
-set +e
-python3 - <<'ADSMLOG'
-import collections, os
-path = os.path.join(os.path.expanduser("~"), ".agentdock", "adsm.log")
-try:
-    # The last write dates the last line, which is what lets the app put a
-    # time on a log from a daemon too old to stamp its own lines.
-    print("#adsm-log-mtime %d" % int(os.path.getmtime(path)))
-    with open(path, "r", encoding="utf-8", errors="replace") as fh:
-        tail = collections.deque(fh, maxlen=__LINES__)
-except FileNotFoundError:
-    print("(no adsm.log on this host yet)")
-except Exception as e:
-    print("(could not read adsm.log: %s)" % e)
-else:
-    for line in tail:
-        print(line.rstrip("\n"))
-ADSMLOG
-''';
-
-  static const _hostMetricsScript = r'''
-set +e
-python3 - <<'PY'
-import os, re, shutil, subprocess, sys
-
-def emit(k, v):
-    if v is None:
-        return
-    print(f"{k}={v}")
-
-# --- disk (root) ---
-try:
-    u = shutil.disk_usage("/")
-    emit("DISK_FREE", u.free)
-    emit("DISK_TOTAL", u.total)
-except Exception:
-    pass
-
-# --- memory ---
-try:
-    if sys.platform == "darwin":
-        total = int(subprocess.check_output(["sysctl", "-n", "hw.memsize"], text=True).strip())
-        vm = subprocess.check_output(["vm_stat"], text=True)
-        m = re.search(r"page size of (\d+)", vm)
-        page = int(m.group(1)) if m else 4096
-        def pages(label):
-            mm = re.search(rf"{re.escape(label)}:\s+(\d+)", vm)
-            return int(mm.group(1)) if mm else 0
-        # Approx used: active + wired + compressed (fallback speculative).
-        used_pages = (
-            pages("Pages active")
-            + pages("Pages wired down")
-            + pages("Pages occupied by compressor")
-        )
-        if used_pages <= 0:
-            used_pages = total // page - pages("Pages free") - pages("Pages speculative")
-        used = max(0, min(total, used_pages * page))
-        emit("MEM_USED", used)
-        emit("MEM_TOTAL", total)
-    elif os.path.exists("/proc/meminfo"):
-        info = {}
-        with open("/proc/meminfo", encoding="utf-8", errors="replace") as f:
-            for line in f:
-                parts = line.split()
-                if len(parts) >= 2 and parts[0].endswith(":"):
-                    info[parts[0][:-1]] = int(parts[1]) * 1024
-        total = info.get("MemTotal")
-        avail = info.get("MemAvailable")
-        if total:
-            emit("MEM_TOTAL", total)
-            if avail is not None:
-                emit("MEM_USED", max(0, total - avail))
-except Exception:
-    pass
-
-# --- cpu (sum of process %cpu / ncpu; fast, no sleep sample) ---
-try:
-    ncpu = os.cpu_count() or 1
-    out = subprocess.check_output(["ps", "-A", "-o", "%cpu="], text=True, stderr=subprocess.DEVNULL)
-    s = 0.0
-    for tok in out.split():
-        try:
-            s += float(tok)
-        except ValueError:
-            pass
-    pct = max(0.0, min(100.0, s / float(ncpu)))
-    emit("CPU_PCT", f"{pct:.1f}")
-except Exception:
-    pass
-PY
-exit 0
-''';
 
   static HostSystemMetrics _parseHostSystemMetrics(String out) {
     double? cpu;
@@ -1558,47 +1474,11 @@ exit 0
           : 'Installing tmux on the remote…',
     );
     try {
-      await exec(host, r'''
-set -e
-export PATH="$HOME/.local/bin:/usr/local/bin:/opt/homebrew/bin:$PATH"
-if command -v tmux >/dev/null 2>&1; then command -v tmux; exit 0; fi
-
-# Environment modules (common on HPC — no sudo).
-if [ -f /etc/profile.d/modules.sh ]; then . /etc/profile.d/modules.sh; fi
-if [ -f /usr/share/lmod/lmod/init/bash ]; then . /usr/share/lmod/lmod/init/bash; fi
-if command -v module >/dev/null 2>&1; then
-  module load tmux 2>/dev/null || true
-  module load tools/tmux 2>/dev/null || true
-  module load app/tmux 2>/dev/null || true
-  if command -v tmux >/dev/null 2>&1; then command -v tmux; exit 0; fi
-fi
-
-# User-local conda/mamba (also no sudo).
-if command -v conda >/dev/null 2>&1; then
-  conda install -y -c conda-forge tmux </dev/null && command -v tmux && exit 0
-fi
-if command -v mamba >/dev/null 2>&1; then
-  mamba install -y -c conda-forge tmux </dev/null && command -v tmux && exit 0
-fi
-
-# System package managers (need sudo / brew).
-if command -v apt-get >/dev/null 2>&1; then
-  sudo DEBIAN_FRONTEND=noninteractive apt-get update -y
-  sudo DEBIAN_FRONTEND=noninteractive apt-get install -y tmux
-elif command -v dnf >/dev/null 2>&1; then
-  sudo dnf install -y tmux
-elif command -v yum >/dev/null 2>&1; then
-  sudo yum install -y tmux
-elif command -v brew >/dev/null 2>&1; then
-  brew install tmux
-elif command -v zypper >/dev/null 2>&1; then
-  sudo zypper install -y tmux
-else
-  echo "no package manager for tmux" >&2
-  exit 1
-fi
-command -v tmux
-''', timeout: const Duration(minutes: 5));
+      await exec(
+        host,
+        await _scripts.script('tmux_install.sh'),
+        timeout: const Duration(minutes: 5),
+      );
     } catch (e) {
       SafeLog.d('tmux auto-install failed', e);
     }
@@ -1611,25 +1491,7 @@ command -v tmux
 
   /// Locate tmux via PATH, known paths, and HPC environment modules.
   Future<String?> _resolveTmuxPathOnHost(Host host) async {
-    const script = r'''
-set +e
-export PATH="$HOME/.local/bin:/usr/local/bin:/opt/homebrew/bin:$PATH"
-if command -v tmux >/dev/null 2>&1; then command -v tmux; exit 0; fi
-for p in /usr/bin/tmux /usr/local/bin/tmux /opt/homebrew/bin/tmux \
-         "$HOME/.local/bin/tmux"; do
-  if [ -x "$p" ]; then printf %s "$p"; exit 0; fi
-done
-if [ -f /etc/profile.d/modules.sh ]; then . /etc/profile.d/modules.sh; fi
-if [ -f /usr/share/lmod/lmod/init/bash ]; then . /usr/share/lmod/lmod/init/bash; fi
-if [ -f /usr/share/Modules/init/bash ]; then . /usr/share/Modules/init/bash; fi
-if command -v module >/dev/null 2>&1; then
-  module load tmux 2>/dev/null || true
-  module load tools/tmux 2>/dev/null || true
-  module load app/tmux 2>/dev/null || true
-  if command -v tmux >/dev/null 2>&1; then command -v tmux; exit 0; fi
-fi
-exit 1
-''';
+    final script = await _scripts.script('tmux_resolve.sh');
     try {
       final out = await exec(
         host,
@@ -1691,16 +1553,11 @@ exit 1
     if (!installed) {
       onProgress?.call('Trying Cursor official installer…');
       try {
-        await exec(host, r'''
-set -e
-export PATH="$HOME/.local/bin:$HOME/.cursor/bin:$PATH"
-curl -fsSL https://cursor.com/install | bash
-mkdir -p "$HOME/.local/bin"
-if command -v agent >/dev/null 2>&1 && ! command -v cursor-agent >/dev/null 2>&1; then
-  ln -sfn "$(command -v agent)" "$HOME/.local/bin/cursor-agent"
-fi
-command -v cursor-agent >/dev/null || command -v agent >/dev/null
-''', timeout: const Duration(minutes: 5));
+        await exec(
+          host,
+          await _scripts.script('cursor_cli_install.sh'),
+          timeout: const Duration(minutes: 5),
+        );
       } catch (e) {
         SafeLog.d('Cursor official installer failed', e);
       }
@@ -1793,56 +1650,6 @@ command -v cursor-agent >/dev/null || command -v agent >/dev/null
     return gate == null ? body() : gate.run(body);
   }
 
-  static const _claudeInlineInstall = r'''
-set -e
-export PATH="$HOME/.local/bin:$HOME/.npm-global/bin:/usr/local/bin:/opt/homebrew/bin:$PATH"
-[ -s "$HOME/.nvm/nvm.sh" ] && . "$HOME/.nvm/nvm.sh"
-mkdir -p "$HOME/.local/bin"
-
-if ! command -v claude >/dev/null 2>&1; then
-  curl -fsSL https://claude.ai/install.sh | bash
-fi
-
-if ! command -v node >/dev/null 2>&1 || ! command -v npm >/dev/null 2>&1; then
-  if [ ! -s "$HOME/.nvm/nvm.sh" ]; then
-    curl -fsSL https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.1/install.sh | bash
-  fi
-  . "$HOME/.nvm/nvm.sh"
-  nvm install --lts
-fi
-# `.` of a missing file is fatal under set -e in POSIX sh, even with || true.
-if [ -s "$HOME/.nvm/nvm.sh" ]; then . "$HOME/.nvm/nvm.sh"; fi
-
-npm install -g @agentclientprotocol/claude-agent-acp \
-  || npm install -g @zed-industries/claude-code-acp
-
-NODE_BIN="$(dirname "$(command -v node)")"
-PREFIX_BIN="$(npm prefix -g 2>/dev/null)/bin"
-REAL=
-for dir in "$NODE_BIN" "$PREFIX_BIN"; do
-  [ -d "$dir" ] || continue
-  [ "$(cd "$dir" && pwd -P)" = "$(cd "$HOME/.local/bin" && pwd -P)" ] && continue
-  for name in claude-agent-acp claude-code-acp; do
-    if [ -x "$dir/$name" ]; then REAL="$dir/$name"; break 2; fi
-  done
-done
-[ -n "$REAL" ]
-
-cat > "$HOME/.local/bin/claude-code-acp" <<'EOF'
-#!/usr/bin/env bash
-export NVM_DIR="${NVM_DIR:-$HOME/.nvm}"
-[ -s "$NVM_DIR/nvm.sh" ] && . "$NVM_DIR/nvm.sh"
-for d in "$HOME"/.nvm/versions/node/*/bin; do
-  [ -d "$d" ] && PATH="$d:$PATH"
-done
-export PATH="$HOME/.local/bin:$PATH"
-EOF
-printf 'exec %q "$@"\n' "$REAL" >> "$HOME/.local/bin/claude-code-acp"
-chmod +x "$HOME/.local/bin/claude-code-acp"
-ln -sfn "$HOME/.local/bin/claude-code-acp" "$HOME/.local/bin/claude-agent-acp"
-test -x "$HOME/.local/bin/claude-code-acp"
-''';
-
   Future<void> _tryClaudeInlineInstall(
     SSHClient client, {
     required String hostId,
@@ -1851,7 +1658,7 @@ test -x "$HOME/.local/bin/claude-code-acp"
     onProgress?.call('Installing Claude ACP adapter (npm)…');
     await _runWithInstallProgress(
       client,
-      _claudeInlineInstall,
+      await _scripts.script('claude_acp_install.sh'),
       hostId: hostId,
       timeout: const Duration(minutes: 12),
       onProgress: onProgress,
@@ -1866,7 +1673,7 @@ test -x "$HOME/.local/bin/claude-code-acp"
       onProgress?.call('Installing Claude ACP adapter (npm)…');
       await exec(
         host,
-        _claudeInlineInstall,
+        await _scripts.script('claude_acp_install.sh'),
         timeout: const Duration(minutes: 12),
       );
       return;
@@ -1968,71 +1775,6 @@ test -x "$HOME/.local/bin/claude-code-acp"
 
   /// The maintained adapter is TypeScript (`@agentclientprotocol/codex-acp`)
   /// and bundles the Codex CLI's native binary, so only Node 20+ is needed.
-  static const _codexInlineInstall = r'''
-set -e
-export PATH="$HOME/.local/bin:$HOME/.npm-global/bin:/usr/local/bin:/opt/homebrew/bin:$PATH"
-[ -s "$HOME/.nvm/nvm.sh" ] && . "$HOME/.nvm/nvm.sh"
-mkdir -p "$HOME/.local/bin"
-
-node_ok() {
-  command -v node >/dev/null 2>&1 || return 1
-  major="$(node -p 'process.versions.node.split(".")[0]' 2>/dev/null || echo 0)"
-  [ "${major:-0}" -ge 20 ]
-}
-if ! node_ok || ! command -v npm >/dev/null 2>&1; then
-  if [ ! -s "$HOME/.nvm/nvm.sh" ]; then
-    curl -fsSL https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.1/install.sh | bash
-  fi
-  . "$HOME/.nvm/nvm.sh"
-  nvm install --lts
-fi
-# `.` of a missing file is fatal under set -e in POSIX sh, even with || true.
-if [ -s "$HOME/.nvm/nvm.sh" ]; then . "$HOME/.nvm/nvm.sh"; fi
-node_ok
-
-npm install -g @agentclientprotocol/codex-acp@latest
-
-NODE_BIN="$(dirname "$(command -v node)")"
-PREFIX_BIN="$(npm prefix -g 2>/dev/null)/bin"
-REAL=
-for dir in "$NODE_BIN" "$PREFIX_BIN"; do
-  [ -d "$dir" ] || continue
-  [ "$(cd "$dir" && pwd -P)" = "$(cd "$HOME/.local/bin" && pwd -P)" ] && continue
-  if [ -x "$dir/codex-acp" ]; then REAL="$dir/codex-acp"; break; fi
-done
-[ -n "$REAL" ]
-
-{
-  printf '#!/usr/bin/env bash\n'
-  printf 'export NVM_DIR="${NVM_DIR:-$HOME/.nvm}"\n'
-  printf '[ -s "$NVM_DIR/nvm.sh" ] && . "$NVM_DIR/nvm.sh"\n'
-  printf 'for d in "$HOME"/.nvm/versions/node/*/bin; do\n'
-  printf '  [ -d "$d" ] && PATH="$d:$PATH"\n'
-  printf 'done\n'
-  printf 'export PATH="$HOME/.local/bin:%s:$PATH"\n' "$NODE_BIN"
-  printf 'export NO_BROWSER=1\n'
-  printf 'exec %q "$@"\n' "$REAL"
-} > "$HOME/.local/bin/codex-acp"
-chmod +x "$HOME/.local/bin/codex-acp"
-
-# `codex` CLI for `codex login` — the adapter bundles it.
-CODEX_JS="$(npm root -g 2>/dev/null)/@agentclientprotocol/codex-acp/node_modules/@openai/codex/bin/codex.js"
-if ! command -v codex >/dev/null 2>&1 && [ -f "$CODEX_JS" ]; then
-  {
-    printf '#!/usr/bin/env bash\n'
-    printf 'export NVM_DIR="${NVM_DIR:-$HOME/.nvm}"\n'
-    printf '[ -s "$NVM_DIR/nvm.sh" ] && . "$NVM_DIR/nvm.sh"\n'
-    printf 'for d in "$HOME"/.nvm/versions/node/*/bin; do\n'
-    printf '  [ -d "$d" ] && PATH="$d:$PATH"\n'
-    printf 'done\n'
-    printf 'export PATH="%s:$PATH"\n' "$NODE_BIN"
-    printf 'exec node %q "$@"\n' "$CODEX_JS"
-  } > "$HOME/.local/bin/codex"
-  chmod +x "$HOME/.local/bin/codex"
-fi
-test -x "$HOME/.local/bin/codex-acp"
-''';
-
   Future<void> _tryCodexInlineInstallOnHost(
     Host host, {
     void Function(String status)? onProgress,
@@ -2041,7 +1783,7 @@ test -x "$HOME/.local/bin/codex-acp"
     if (_preferLocalFs(host)) {
       await exec(
         host,
-        _codexInlineInstall,
+        await _scripts.script('codex_acp_install.sh'),
         timeout: const Duration(minutes: 12),
       );
       return;
@@ -2054,7 +1796,7 @@ test -x "$HOME/.local/bin/codex-acp"
     );
     await _runWithInstallProgress(
       client,
-      _codexInlineInstall,
+      await _scripts.script('codex_acp_install.sh'),
       hostId: host.id,
       timeout: const Duration(minutes: 12),
       onProgress: onProgress,
@@ -2241,22 +1983,6 @@ test -x "$HOME/.local/bin/codex-acp"
     return path;
   }
 
-  /// Where npm put an agent's Windows shim (`__NAMES__` are the candidate
-  /// names), as a native path. The daemon
-  /// starts agents with CreateProcess, which can run `C:\…\x.cmd` but not
-  /// the `/c/…/x` shell script that `command -v` finds in Git Bash.
-  static const _windowsNpmShimLookup = r'''
-for n in __NAMES__; do
-  f="$APPDATA/npm/$n.cmd"
-  if [ -f "$f" ]; then cygpath -w "$f"; exit 0; fi
-done
-for n in __NAMES__; do
-  w="$(where.exe "$n" 2>/dev/null | tr -d '\r' | grep -iE '\.(cmd|exe|bat)$' | head -n 1)"
-  if [ -n "$w" ]; then printf '%s\n' "$w"; exit 0; fi
-done
-exit 0
-''';
-
   /// [_ensureWindowsNpmAgent] for a Windows PC reached over SSH.
   Future<String> _ensureWindowsRemoteNpmAgent(
     Host host, {
@@ -2267,9 +1993,13 @@ exit 0
     void Function(String status)? onProgress,
   }) async {
     onProgress?.call('Looking for $label…');
-    final lookup = _windowsNpmShimLookup.replaceAll(
-      '__NAMES__',
-      shimNames.map(shellQuote).join(' '),
+    // Where npm put the shim, as a native path: the daemon starts agents with
+    // CreateProcess, which can run `C:\…\x.cmd` but not the `/c/…/x` shell
+    // script `command -v` finds in Git Bash. Each candidate name is quoted
+    // before it becomes a word of the script's `for` list.
+    final lookup = await _scripts.script(
+      'windows_npm_shim_lookup.sh',
+      params: {'names': ShellRaw(shimNames.map(shellQuote).join(' '))},
     );
     Future<String?> find() async {
       final out = await exec(
@@ -2308,33 +2038,16 @@ exit 0
     return path;
   }
 
-  /// Windows ADSM listens on a token-protected loopback port, not the Unix
-  /// socket the Linux probe looks for, and Git Bash has no `pkill` for the
-  /// Linux restart. `agentdock-adsm` itself knows the port, so ask it.
-  static const _adsmStatusWindows = r'''
-export PATH="$HOME/.local/bin:$PATH"
-agentdock-adsm status 2>/dev/null
-''';
-
-  static const _adsmRestartScriptWindows = r'''
-set -e
-chmod +x "$HOME/.local/bin/agentdock-adsm"
-export PATH="$HOME/.local/bin:$PATH"
-agentdock-adsm stop >/dev/null 2>&1 || true
-if ! agentdock-adsm ensure-running; then
-  echo "ADSM_START_FAILED" >&2
-  tail -n 25 "$HOME/.agentdock/adsm.log" >&2 2>/dev/null || true
-  exit 1
-fi
-''';
-
   Future<({String? version, String? build})> _windowsRemoteAdsmStatus(
     Host host,
   ) async {
     try {
+      // Windows ADSM listens on a token-protected loopback port, not the Unix
+      // socket the Linux probe looks for. `agentdock-adsm` itself knows the
+      // port, so ask it.
       final out = await exec(
         host,
-        _adsmStatusWindows,
+        await _scripts.script('adsm_status_windows.sh'),
         timeout: const Duration(seconds: 20),
       );
       return (
@@ -2385,7 +2098,9 @@ fi
       client,
       hostId: host.id,
       onProgress: onProgress,
-      restartScript: _adsmRestartScriptWindows,
+      // Git Bash has no `pkill`, so the Windows restart stops the daemon
+      // through its own CLI instead.
+      restartScript: await _scripts.script('adsm_restart_windows.sh'),
     );
     final after = await _windowsRemoteAdsmStatus(host);
     if (push != _BundledAdsmPush.ok || !adsmBuildMatches(after.build)) {
@@ -2514,47 +2229,10 @@ fi
 
     Future<_AdsmProbe> quickPing() async {
       try {
-        final out = await runCmd(r'''
-set +e
-python3 - <<'PY' 2>/dev/null
-import json, os, socket, sys
-p = os.path.expanduser("~/.agentdock/adsm.sock")
-if not os.path.exists(p):
-    print("ADSM_PROBE=missing_sock")
-    sys.exit(0)
-s = socket.socket(socket.AF_UNIX)
-s.settimeout(3)
-try:
-    s.connect(p)
-    s.sendall(b'{"id":1,"method":"ping","params":{}}\n')
-    data = s.recv(8192).decode("utf-8", "replace")
-    print(data.strip())
-    ver = ""
-    build = ""
-    try:
-        msg = json.loads(data.strip().splitlines()[0])
-        result = msg.get("result") or {}
-        ver = str(result.get("version") or "")
-        build = str(result.get("build") or "")
-    except Exception:
-        pass
-    if ver:
-        print(f"ADSM_VERSION={ver}")
-    if build:
-        print(f"ADSM_BUILD={build}")
-    if '"ok"' in data or "version" in data:
-        print("ADSM_PROBE=ok")
-        sys.exit(0)
-except Exception as e:
-    print(f"ADSM_SOCK_ERR={e}")
-finally:
-    try:
-        s.close()
-    except Exception:
-        pass
-sys.exit(0)
-PY
-''', timeout: const Duration(seconds: 15));
+        final out = await runCmd(
+          await _scripts.script('adsm_quick_ping.sh'),
+          timeout: const Duration(seconds: 15),
+        );
         lastProbe = out.trim();
         return (
           ok: out.contains('ADSM_PROBE=ok'),
@@ -2577,101 +2255,10 @@ PY
 
     Future<_AdsmProbe> probe() async {
       try {
-        final out = await runCmd(r'''
-set +e
-export PATH="$HOME/.local/bin:$PATH"
-BIN="$(command -v agentdock-adsm 2>/dev/null)"
-[ -n "$BIN" ] || BIN="$HOME/.local/bin/agentdock-adsm"
-
-# Direct socket ping — works even when the wrapper is not on PATH.
-python3 - <<'PY' 2>/dev/null
-import json, os, socket, sys
-p = os.path.expanduser("~/.agentdock/adsm.sock")
-if not os.path.exists(p):
-    sys.exit(2)
-s = socket.socket(socket.AF_UNIX)
-s.settimeout(3)
-try:
-    s.connect(p)
-    s.sendall(b'{"id":1,"method":"ping","params":{}}\n')
-    data = s.recv(8192).decode("utf-8", "replace")
-    print(data.strip())
-    ver = ""
-    build = ""
-    try:
-        msg = json.loads(data.strip().splitlines()[0])
-        result = msg.get("result") or {}
-        ver = str(result.get("version") or "")
-        build = str(result.get("build") or "")
-    except Exception:
-        pass
-    if ver:
-        print(f"ADSM_VERSION={ver}")
-    if build:
-        print(f"ADSM_BUILD={build}")
-    if '"ok"' in data or "version" in data:
-        print("ADSM_PROBE=ok")
-        sys.exit(0)
-except Exception as e:
-    print(f"ADSM_SOCK_ERR={e}")
-    sys.exit(1)
-finally:
-    try:
-        s.close()
-    except Exception:
-        pass
-sys.exit(1)
-PY
-SOCK_EC=$?
-if [ "$SOCK_EC" -eq 0 ]; then
-  exit 0
-fi
-
-if [ ! -x "$BIN" ]; then
-  echo "ADSM_PROBE=missing_bin"
-  exit 0
-fi
-echo "ADSM_BIN=$BIN"
-OUT="$("$BIN" ensure-running 2>&1)"
-EC=$?
-printf '%s\n' "$OUT"
-# Re-ping after ensure-running for version.
-python3 - <<'PY' 2>/dev/null
-import json, os, socket, sys
-p = os.path.expanduser("~/.agentdock/adsm.sock")
-if not os.path.exists(p):
-    sys.exit(0)
-s = socket.socket(socket.AF_UNIX)
-s.settimeout(3)
-try:
-    s.connect(p)
-    s.sendall(b'{"id":1,"method":"ping","params":{}}\n')
-    data = s.recv(8192).decode("utf-8", "replace")
-    print(data.strip())
-    msg = json.loads(data.strip().splitlines()[0])
-    result = msg.get("result") or {}
-    ver = str(result.get("version") or "")
-    build = str(result.get("build") or "")
-    if ver:
-        print(f"ADSM_VERSION={ver}")
-    if build:
-        print(f"ADSM_BUILD={build}")
-except Exception:
-    pass
-finally:
-    try:
-        s.close()
-    except Exception:
-        pass
-PY
-if [ "$EC" -eq 0 ]; then
-  echo "ADSM_PROBE=ok"
-else
-  echo "ADSM_PROBE=ensure_failed ec=$EC"
-fi
-"$BIN" status 2>/dev/null | head -1 || true
-exit 0
-''', timeout: const Duration(seconds: 20));
+        final out = await runCmd(
+          await _scripts.script('adsm_probe.sh'),
+          timeout: const Duration(seconds: 20),
+        );
         lastProbe = out.trim();
         SafeLog.d('ADSM probe: $lastProbe');
         var version = _probeField(out, 'ADSM_VERSION');
@@ -2758,13 +2345,10 @@ exit 0
       if (!installed) {
         onProgress?.call('Starting ADSM…');
         try {
-          await runCmd(r'''
-set +e
-export PATH="$HOME/.local/bin:$PATH"
-command -v agentdock-adsm >/dev/null || exit 1
-agentdock-adsm ensure-running
-exit 0
-''', timeout: const Duration(seconds: 45));
+          await runCmd(
+            await _scripts.script('adsm_ensure_running.sh'),
+            timeout: const Duration(seconds: 45),
+          );
         } catch (e) {
           SafeLog.d('ADSM ensure-running after failed install failed', e);
         }
@@ -2954,32 +2538,14 @@ exit 0
     return payloads;
   }
 
-  static const _adsmWrapper = r'''
-#!/usr/bin/env bash
-export PYTHONPATH="$HOME/.local/share/agentdock/host${PYTHONPATH:+:$PYTHONPATH}"
-export PATH="$HOME/.local/bin:$PATH"
-# Prefer the newest Python 3 on PATH (uv/pyenv installs live in ~/.local/bin);
-# the system python3 on older distros can be 3.8.
-for py in python3.14 python3.13 python3.12 python3.11 python3.10 python3.9 python3; do
-  if command -v "$py" >/dev/null 2>&1 && "$py" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)' 2>/dev/null; then
-    exec "$py" -m adsm "$@"
-  fi
-done
-exec python3 -m adsm "$@"
-''';
-
-  /// `archon` on PATH, so the skill's instructions are runnable.
-  static const _archonWrapper = r'''
-#!/usr/bin/env bash
-export PYTHONPATH="$HOME/.local/share/agentdock/host${PYTHONPATH:+:$PYTHONPATH}"
-export PATH="$HOME/.local/bin:$PATH"
-for py in python3.14 python3.13 python3.12 python3.11 python3.10 python3.9 python3; do
-  if command -v "$py" >/dev/null 2>&1 && "$py" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)' 2>/dev/null; then
-    exec "$py" -m archon "$@"
-  fi
-done
-exec python3 -m archon "$@"
-''';
+  /// The `agentdock-adsm` and `archon` wrappers written onto a host's PATH.
+  ///
+  /// Two names, not one script: `archon` exists so the Archon skill's own
+  /// instructions (`archon agents`) are runnable on the host.
+  Future<({String adsm, String archon})> _hostWrappers() async => (
+    adsm: await _scripts.script('agentdock_adsm_wrapper.sh'),
+    archon: await _scripts.script('archon_wrapper.sh'),
+  );
 
   /// Records the digest of what we just wrote where the daemon reads it.
   ///
@@ -2992,23 +2558,6 @@ exec python3 -m archon "$@"
       'mkdir -p "\$HOME/.agentdock"\n'
       'printf %s ${shellQuote(digest)} > "\$HOME/.agentdock/adsm.build"\n';
 
-  static const _adsmRestartScript = r'''
-set -e
-chmod +x "$HOME/.local/bin/agentdock-adsm"
-export PATH="$HOME/.local/bin:$PATH"
-pkill -f '[Pp]ython[0-9.]* -m adsm serve' 2>/dev/null || true
-for i in 1 2 3 4 5 6 7 8 9 10; do
-  pgrep -f '[Pp]ython[0-9.]* -m adsm serve' >/dev/null 2>&1 || break
-  sleep 0.5
-done
-pkill -KILL -f '[Pp]ython[0-9.]* -m adsm serve' 2>/dev/null || true
-rm -f "$HOME/.agentdock/adsm.sock" 2>/dev/null || true
-if ! agentdock-adsm ensure-running; then
-  echo "ADSM_START_FAILED" >&2
-  tail -n 25 "$HOME/.agentdock/adsm.log" >&2 2>/dev/null || true
-  exit 1
-fi
-''';
 
   /// `~/.agentdock/adsm.build` on This Mac/PC, written with dart:io rather
   /// than a shell line: Windows This PC has no shell in the install path at
@@ -3064,19 +2613,20 @@ fi
         await file.parent.create(recursive: true);
         await file.writeAsBytes(entry.value);
       }
+      final wrappers = await _hostWrappers();
       // The restart script below marks agentdock-adsm executable.
       await File(
         '${binDir.path}${Platform.pathSeparator}agentdock-adsm',
-      ).writeAsString(_adsmWrapper);
+      ).writeAsString(wrappers.adsm);
       final archonBin = File('${binDir.path}${Platform.pathSeparator}archon');
-      await archonBin.writeAsString(_archonWrapper);
+      await archonBin.writeAsString(wrappers.archon);
       await _execLocal(
         'chmod +x ${shellQuote(archonBin.path)}',
         timeout: const Duration(seconds: 15),
       );
       await _writeLocalAdsmBuild();
       await _execLocal(
-        _adsmRestartScript,
+        await _scripts.script('adsm_restart.sh'),
         timeout: const Duration(seconds: 45),
       );
       onProgress?.call('ADSM v$kRequiredAdsmVersion installed');
@@ -3094,7 +2644,7 @@ fi
     SSHClient client, {
     required String hostId,
     void Function(String status)? onProgress,
-    String restartScript = _adsmRestartScript,
+    String? restartScript,
   }) async {
     onProgress?.call('Uploading ADSM v$kRequiredAdsmVersion from this app…');
     late final Map<String, Uint8List> payloads;
@@ -3183,8 +2733,11 @@ fi
     SSHClient client, {
     required String hostId,
     required Map<String, Uint8List> payloads,
-    String restartScript = _adsmRestartScript,
+    String? restartScript,
   }) async {
+    final wrappers = await _hostWrappers();
+    final restart =
+        restartScript ?? await _scripts.script('adsm_restart.sh');
     final buf = StringBuffer()
       ..writeln('set -euo pipefail')
       ..writeln('SHARE="\$HOME/.local/share/agentdock/host"')
@@ -3198,14 +2751,14 @@ fi
     }
     buf
       ..writeln('cat > "\$BIN/agentdock-adsm" <<\'ADSM_WRAP\'')
-      ..writeln(_adsmWrapper.trimRight())
+      ..writeln(wrappers.adsm.trimRight())
       ..writeln('ADSM_WRAP')
       ..writeln('cat > "\$BIN/archon" <<\'ARCHON_WRAP\'')
-      ..writeln(_archonWrapper.trimRight())
+      ..writeln(wrappers.archon.trimRight())
       ..writeln('ARCHON_WRAP')
       ..writeln('chmod +x "\$BIN/archon"')
       ..write(_recordBuildScript())
-      ..writeln(restartScript);
+      ..writeln(restart);
     await _runScriptViaStdin(
       client,
       hostId: hostId,
@@ -3218,8 +2771,11 @@ fi
     SSHClient client, {
     required String hostId,
     required Map<String, Uint8List> payloads,
-    String restartScript = _adsmRestartScript,
+    String? restartScript,
   }) async {
+    final wrappers = await _hostWrappers();
+    final restart =
+        restartScript ?? await _scripts.script('adsm_restart.sh');
     final homeOut = await _run(
       client,
       r'printf %s "$HOME"',
@@ -3261,8 +2817,8 @@ fi
       }
 
       for (final wrapper in {
-        '$binDir/agentdock-adsm': _adsmWrapper,
-        '$binDir/archon': _archonWrapper,
+        '$binDir/agentdock-adsm': wrappers.adsm,
+        '$binDir/archon': wrappers.archon,
       }.entries) {
         final wrapperFile = await sftp.open(
           wrapper.key,
@@ -3293,11 +2849,22 @@ fi
 
     await _run(
       client,
-      '${_recordBuildScript()}$restartScript',
+      '${_recordBuildScript()}$restart',
       hostId: hostId,
       timeout: const Duration(seconds: 45),
     );
   }
+
+  /// `curl … | bash` for one of AgentHorde's own `scripts/*.sh` installers.
+  ///
+  /// The URL is shell-quoted, as it always was — [scriptName] reaches here
+  /// from a call site, but the quoting is the script's contract, not the
+  /// caller's.
+  Future<String> _agentDockInstallCommand(String scriptName) =>
+      _scripts.script(
+        'agentdock_install_script.sh',
+        params: {'url': '$kAgentDockScriptsBase/$scriptName'},
+      );
 
   /// Downloads and runs an AgentHorde `scripts/*.sh` installer on the host.
   ///
@@ -3309,17 +2876,13 @@ fi
     Duration timeout = const Duration(minutes: 10),
   }) async {
     if (_preferLocalFs(host)) {
-      final url = '$kAgentDockScriptsBase/$scriptName';
       onProgress?.call('Running $scriptName…');
       try {
-        await exec(host, '''
-set -e
-export AGENTDOCK_SKIP_TMUX=1
-export AGENTDOCK_SKIP_ADSM=1
-export PATH="\$HOME/.local/bin:\$HOME/.npm-global/bin:/usr/local/bin:/opt/homebrew/bin:\$PATH"
-[ -s "\$HOME/.nvm/nvm.sh" ] && . "\$HOME/.nvm/nvm.sh"
-curl -fsSL ${shellQuote(url)} | bash
-''', timeout: timeout);
+        await exec(
+          host,
+          await _agentDockInstallCommand(scriptName),
+          timeout: timeout,
+        );
         return true;
       } catch (e) {
         SafeLog.d('AgentHorde install script $scriptName failed (local)', e);
@@ -3352,19 +2915,11 @@ curl -fsSL ${shellQuote(url)} | bash
     void Function(String status)? onProgress,
     Duration timeout = const Duration(minutes: 10),
   }) async {
-    final url = '$kAgentDockScriptsBase/$scriptName';
     onProgress?.call('Running $scriptName on the remote…');
     try {
       await _runWithInstallProgress(
         client,
-        '''
-set -e
-export AGENTDOCK_SKIP_TMUX=1
-export AGENTDOCK_SKIP_ADSM=1
-export PATH="\$HOME/.local/bin:\$HOME/.npm-global/bin:/usr/local/bin:/opt/homebrew/bin:\$PATH"
-[ -s "\$HOME/.nvm/nvm.sh" ] && . "\$HOME/.nvm/nvm.sh"
-curl -fsSL ${shellQuote(url)} | bash
-''',
+        await _agentDockInstallCommand(scriptName),
         hostId: hostId,
         timeout: timeout,
         onProgress: onProgress,
@@ -3380,29 +2935,7 @@ curl -fsSL ${shellQuote(url)} | bash
   Future<String?> _resolveClaudeAcpPathOnHost(Host host) async {
     // Fast path: known install locations only — never source nvm (that hangs
     // on some hosts and left the UI stuck on "Checking Claude…").
-    const script = r'''
-set +e
-export PATH="$HOME/.local/bin:$HOME/.npm-global/bin:/usr/local/bin:/opt/homebrew/bin:$PATH"
-# claude-agent-acp before claude-code-acp, everywhere: the second name is
-# also the deprecated @zed-industries adapter, whose frozen model list has
-# no newer models. A host with both installed must not land on it.
-for p in \
-  "$HOME/.local/bin/claude-agent-acp" \
-  "$HOME/.local/bin/claude-code-acp" \
-  "$HOME/.npm-global/bin/claude-agent-acp" \
-  "$HOME/.npm-global/bin/claude-code-acp" \
-  /usr/local/bin/claude-agent-acp \
-  /usr/local/bin/claude-code-acp; do
-  if [ -x "$p" ]; then printf %s "$p"; exit 0; fi
-done
-for p in "$HOME"/.nvm/versions/node/*/bin/claude-agent-acp \
-         "$HOME"/.nvm/versions/node/*/bin/claude-code-acp; do
-  if [ -x "$p" ]; then printf %s "$p"; exit 0; fi
-done
-command -v claude-agent-acp 2>/dev/null && exit 0
-command -v claude-code-acp 2>/dev/null && exit 0
-exit 1
-''';
+    final script = await _scripts.script('claude_acp_resolve.sh');
     try {
       final out = await exec(
         host,
@@ -3429,22 +2962,7 @@ exit 1
 
   Future<String?> _resolveCodexAcpPathOnHost(Host host) async {
     // Known install locations only — never source nvm here (it can hang).
-    const script = r'''
-set +e
-export PATH="$HOME/.local/bin:$HOME/.npm-global/bin:/usr/local/bin:/opt/homebrew/bin:$PATH"
-for p in \
-  "$HOME/.local/bin/codex-acp" \
-  "$HOME/.npm-global/bin/codex-acp" \
-  /usr/local/bin/codex-acp \
-  /opt/homebrew/bin/codex-acp; do
-  if [ -x "$p" ]; then printf %s "$p"; exit 0; fi
-done
-for p in "$HOME"/.nvm/versions/node/*/bin/codex-acp; do
-  if [ -x "$p" ]; then printf %s "$p"; exit 0; fi
-done
-command -v codex-acp 2>/dev/null && exit 0
-exit 1
-''';
+    final script = await _scripts.script('codex_acp_resolve.sh');
     try {
       final out = await exec(
         host,

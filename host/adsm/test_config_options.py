@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import unittest
 
-from host.adsm.worker import (
+from host.adsm.provider_capabilities import (
     current_model_from_config_options,
     models_from_config_options,
 )
