@@ -1,7 +1,15 @@
 name: agenthorde
 description: Mobile Agents window over SSH — Cursor ACP on remote hosts via tmux.
 publish_to: 'none'
-version: 0.1.0+1
+# Four releases shipped (v0.1.0 … v0.1.3) while this line stayed at 0.1.0+1, so
+# every artifact — and every Android versionCode — claimed to be the first one.
+# The name is now the version in development (next tag), and the build number is
+# the Release-builds run that last produced an artifact (21). CI overrides both
+# from the tag with --build-name/--build-number, so a release never reads this
+# line; it only names local builds, just below the next CI one. See
+# docs/RELEASE.md. (ADSM's own 0.7.x in host/adsm/protocol.py is a separate
+# number and must not be copied here.)
+version: 0.1.4+21
 
 environment:
   sdk: ^3.11.5
