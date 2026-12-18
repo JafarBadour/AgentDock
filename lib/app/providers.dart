@@ -451,118 +451,34 @@ class ActiveAcpSessions extends StateNotifier<Map<String, ChatSessionRuntime>> {
   final Map<String, Timer> _offsetTimers = {};
   final Map<String, int> _pendingOffsets = {};
   final Map<String, Timer> _transcriptPushTimers = {};
-  Timer? _adsmStatusPoll;
-  Timer? _adsmStatusPollSoon;
-  bool _adsmStatusPollInFlight = false;
 
-  /// Consecutive unanswered `agents.list` polls per bridge. dartssh2's
-  /// keepalive stops after its first unanswered ping, so a half-dead TCP
-  /// path (VPN handover, sleeping laptop) otherwise stays "open" until the
-  /// OS gives up — a quarter hour of a chat that neither works nor reconnects.
-  final Map<AdsmClient, int> _bridgePollMisses = {};
+  /// Re-offers parked messages to the host.
+  ///
+  /// All that is left of the old status poll. Statuses arrive on their own
+  /// now (the host's `tick`, folded in by [AdsmSession.applyTick]) and bridge
+  /// liveness belongs to [HostLinkSupervisor] — but the outbound queue still
+  /// needs a nudge: it drains on focus, reconnect and turn_complete, and a
+  /// prompt the host refused because a turn was already running can miss all
+  /// three and then sit there looking sent.
+  Timer? _outboundRetry;
 
-  /// Misses before the bridge is declared dead and closed, which surfaces a
-  /// `closed` event to its chats so their normal auto-reconnect takes over.
-  static const _deadBridgeMisses = 2;
-
-  /// How often to ask ADSM for authoritative worker status across all live
-  /// bridges. One `agents.list` per shared bridge — not per chat.
-  static const _adsmStatusPollInterval = Duration(seconds: 30);
+  static const _outboundRetryInterval = Duration(seconds: 30);
 
   ChatSessionRuntime? get(String chatId) => state[chatId];
 
   AgentSession? sessionFor(String chatId) => state[chatId]?.session;
 
-  void _syncAdsmStatusPoll({bool kickSoon = false}) {
-    final hasAdsm = state.values.any(
-      (r) => !r.closed && r.session is AdsmSession,
-    );
-    if (!hasAdsm) {
-      _adsmStatusPoll?.cancel();
-      _adsmStatusPoll = null;
-      _adsmStatusPollSoon?.cancel();
-      _adsmStatusPollSoon = null;
+  void _syncOutboundRetry() {
+    if (state.values.every((r) => r.closed)) {
+      _outboundRetry?.cancel();
+      _outboundRetry = null;
       return;
     }
-    _adsmStatusPoll ??= Timer.periodic(_adsmStatusPollInterval, (_) {
-      unawaited(_pollAllAdsmStatuses());
-    });
-    // Coalesce transport-ready storms (N chats reconnecting on one host)
-    // instead of firing N immediate agents.list sweeps that jank the UI.
-    if (kickSoon) {
-      _adsmStatusPollSoon ??= Timer(const Duration(seconds: 2), () {
-        _adsmStatusPollSoon = null;
-        unawaited(_pollAllAdsmStatuses());
-      });
-    }
-  }
-
-  Future<void> _pollAllAdsmStatuses() async {
-    if (_adsmStatusPollInFlight) return;
-    _adsmStatusPollInFlight = true;
-    try {
-      final byBridge = <AdsmClient, List<AdsmSession>>{};
-      for (final runtime in state.values) {
-        if (runtime.closed || runtime.session is! AdsmSession) continue;
-        // Skip sessions mid-reconnect — their bridge is about to be replaced.
-        if (runtime.reconnecting) continue;
-        final session = runtime.session as AdsmSession;
-        byBridge.putIfAbsent(session.bridgeClient, () => []).add(session);
-      }
-      _bridgePollMisses.removeWhere((c, _) => !c.isOpen);
-      await Future.wait(
-        byBridge.entries.map((entry) async {
-          final client = entry.key;
-          final sessions = entry.value;
-          if (!client.isOpen) return;
-          try {
-            final list = await client.request(
-              'agents.list',
-              {},
-              timeout: const Duration(seconds: 8),
-            );
-            _bridgePollMisses.remove(client);
-            for (final session in sessions) {
-              session.applyAgentsList(list, forceEmit: false);
-            }
-          } on TimeoutException catch (e) {
-            final misses = (_bridgePollMisses[client] ?? 0) + 1;
-            _bridgePollMisses[client] = misses;
-            SafeLog.d('ADSM status poll for bridge timed out ($misses)', e);
-            if (misses < _deadBridgeMisses) {
-              // Confirm quickly instead of waiting a full poll interval.
-              _adsmStatusPollSoon ??= Timer(const Duration(seconds: 5), () {
-                _adsmStatusPollSoon = null;
-                unawaited(_pollAllAdsmStatuses());
-              });
-              return;
-            }
-            _bridgePollMisses.remove(client);
-            SafeLog.d(
-              'ADSM bridge unresponsive after $misses polls — closing it so '
-              '${sessions.length} chat(s) reconnect',
-            );
-            try {
-              await client.close();
-            } catch (_) {}
-          } catch (e) {
-            SafeLog.d('ADSM status poll for bridge failed', e);
-          }
-        }),
-        eagerError: false,
-      );
-      // The outbound queue drains on focus, reconnect and turn_complete. A
-      // prompt the host refused because a turn was already running can miss
-      // all three and then sit there looking sent, so re-check every sweep
-      // now that statuses are fresh.
+    _outboundRetry ??= Timer.periodic(_outboundRetryInterval, (_) {
       for (final runtime in state.values) {
         runtime.retryPendingOutbound();
       }
-    } catch (e) {
-      SafeLog.d('ADSM status poll sweep failed', e);
-    } finally {
-      _adsmStatusPollInFlight = false;
-    }
+    });
   }
 
   void _onRuntimeLocalChange(String chatId) {
@@ -602,7 +518,7 @@ class ActiveAcpSessions extends StateNotifier<Map<String, ChatSessionRuntime>> {
       // Do NOT copy the map here — identity churn rebuilt Agents sidebar +
       // ChatScreen on every reconnect while the runtime instance is unchanged.
       _syncKeepAlive();
-      _syncAdsmStatusPoll(kickSoon: true);
+      _syncOutboundRetry();
       return existing;
     }
 
@@ -647,7 +563,7 @@ class ActiveAcpSessions extends StateNotifier<Map<String, ChatSessionRuntime>> {
     state = {...state, chatId: runtime};
     runtime.resumeOutboundQueue();
     _syncKeepAlive();
-    _syncAdsmStatusPoll(kickSoon: true);
+    _syncOutboundRetry();
     return runtime;
   }
 
@@ -658,7 +574,7 @@ class ActiveAcpSessions extends StateNotifier<Map<String, ChatSessionRuntime>> {
     // attach already merged the bounded host transcript; do not launch a
     // second concurrent DB merge here.
     _syncKeepAlive();
-    _syncAdsmStatusPoll(kickSoon: true);
+    _syncOutboundRetry();
   }
 
   void _syncKeepAlive() {
@@ -722,7 +638,7 @@ class ActiveAcpSessions extends StateNotifier<Map<String, ChatSessionRuntime>> {
     final next = Map<String, ChatSessionRuntime>.from(state)..remove(chatId);
     state = next;
     _syncKeepAlive();
-    _syncAdsmStatusPoll();
+    _syncOutboundRetry();
   }
 
   Future<void> closeAll() async {
@@ -735,10 +651,8 @@ class ActiveAcpSessions extends StateNotifier<Map<String, ChatSessionRuntime>> {
       timer.cancel();
     }
     _transcriptPushTimers.clear();
-    _adsmStatusPoll?.cancel();
-    _adsmStatusPoll = null;
-    _adsmStatusPollSoon?.cancel();
-    _adsmStatusPollSoon = null;
+    _outboundRetry?.cancel();
+    _outboundRetry = null;
     for (final runtime in state.values) {
       await runtime.disposeRuntime();
     }
@@ -756,10 +670,8 @@ class ActiveAcpSessions extends StateNotifier<Map<String, ChatSessionRuntime>> {
       timer.cancel();
     }
     _transcriptPushTimers.clear();
-    _adsmStatusPoll?.cancel();
-    _adsmStatusPoll = null;
-    _adsmStatusPollSoon?.cancel();
-    _adsmStatusPollSoon = null;
+    _outboundRetry?.cancel();
+    _outboundRetry = null;
     super.dispose();
   }
 }

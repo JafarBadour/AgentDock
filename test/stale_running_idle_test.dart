@@ -215,27 +215,88 @@ void main() {
     },
   );
 
-  test('the host age is carried forward in local time', () {
-    final at = DateTime(2026, 1, 1, 12);
-    expect(AdsmSession.idleForFrom(ageSec: null, at: at), isNull);
-    expect(AdsmSession.idleForFrom(ageSec: 5, at: null), isNull);
-    expect(
-      AdsmSession.idleForFrom(
-        ageSec: 600,
-        at: at,
-        now: at.add(const Duration(seconds: 45)),
-      ),
-      const Duration(seconds: 645),
-    );
-    // A clock that went backwards must not shrink the age below what the
-    // host reported.
-    expect(
-      AdsmSession.idleForFrom(
-        ageSec: 600,
-        at: at,
-        now: at.subtract(const Duration(seconds: 5)),
-      ),
-      const Duration(seconds: 600),
-    );
+  // The age used to be carried forward in local time between 30-second polls,
+  // which meant trusting two clocks to agree. The host now restates it every
+  // 10 seconds, so the app only ever reads the number it was handed — see
+  // host_tick_test for the session side.
+
+  group('reconnecting onto a bridge that already knows', () {
+    // `replaceSession` used to spend an `agents.list` round trip working out
+    // whether the turn it missed was still running. The daemon pushes a tick
+    // on `session.subscribe`, so the answer is usually in hand before the new
+    // session reaches the runtime — and when it is not, nothing is asserted.
+    late StreamController<List<int>> out;
+
+    setUp(() => out = StreamController<List<int>>());
+    tearDown(() async {
+      if (!out.isClosed) await out.close();
+    });
+
+    Future<(ChatSessionRuntime, AdsmSession)> reconnect(
+      List<Map<String, Object?>> chats,
+    ) async {
+      final client = AdsmClient.overStreams(out.stream, const Stream.empty());
+      final adsm = AdsmSession.forTesting(
+        host: Host(
+          id: 'host',
+          alias: 'host',
+          hostname: 'example.com',
+          username: 'test',
+          createdAt: DateTime.utc(2026),
+        ),
+        chatId: 'chat',
+        client: client,
+      );
+      if (chats.isNotEmpty) {
+        adsm.applyTick(HostTick.parse({'chats': chats})!);
+      }
+      final (rt, _) = await build();
+      rt.replaceSession(adsm);
+      await _settle();
+      return (rt, adsm);
+    }
+
+    test('a turn the host still has keeps the busy chrome', () async {
+      final (rt, _) = await reconnect([
+        {'chatId': 'chat', 'status': 'running', 'lastEventAgeSec': 6},
+      ]);
+      expect(rt.isWorking, isTrue);
+      expect(rt.activityLabel, 'Working on host…');
+      await rt.disposeRuntime();
+    });
+
+    test('a turn that ended while we were away does not', () async {
+      final (rt, _) = await reconnect([
+        {'chatId': 'chat', 'status': 'idle', 'lastEventAgeSec': 120},
+      ]);
+      expect(rt.isWorking, isFalse);
+      expect(rt.activityLabel, isNull);
+      await rt.disposeRuntime();
+    });
+
+    test('a running that outlived its work reads idle on reconnect', () async {
+      final (rt, _) = await reconnect([
+        {
+          'chatId': 'chat',
+          'status': 'running',
+          'lastEventAgeSec':
+              (ChatSessionRuntime.staleRunningAfter + const Duration(minutes: 5))
+                  .inSeconds,
+        },
+      ]);
+      expect(rt.isWorking, isFalse);
+      expect(rt.hostRunningStale, isTrue);
+      await rt.disposeRuntime();
+    });
+
+    test('a host that has not ticked yet asserts nothing', () async {
+      // The first connect subscribes after `ensureAdsm`, so there is always a
+      // window with no tick. Unknown is not dead, and not running either.
+      final (rt, _) = await reconnect(const []);
+      expect(rt.isWorking, isFalse);
+      expect(rt.hostStopped, isFalse);
+      expect(rt.hostRunningStale, isFalse);
+      await rt.disposeRuntime();
+    });
   });
 }

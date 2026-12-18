@@ -297,7 +297,7 @@ class ChatSessionRuntime extends ChangeNotifier {
   bool hostStopped = false;
 
   /// The host still says `running`, but nothing has come out of the agent
-  /// for [staleRunningAfter]. Shown as idle; see [_showStaleRunningAsIdle].
+  /// for [staleRunningAfter]. Shown as idle; see [_showIdleForStaleRunning].
   bool hostRunningStale = false;
 
   /// What the host said when it stopped the agent, for the status line.
@@ -1279,46 +1279,18 @@ class ChatSessionRuntime extends ChangeNotifier {
     if (hasActiveTools) {
       unawaited(_finalizeStaleTools(reason: 'reconnect'));
     }
-    // Prefer host snapshot (async refresh) so a live turn re-lights busy chrome.
     if (session is AdsmSession) {
       // The bridge was down and the host kept recording. Recover whatever it
       // wrote in the gap before the chat settles on its local copy.
       unawaited(backfillMissingFromHost());
-      unawaited(
-        session.refreshDaemonStatus(forceEmit: true).then((hostStatus) {
-          if (_disposed) return;
-          final st = (hostStatus ?? '').toLowerCase();
-          if (st == 'dead') {
-            _noteHostStopped(null);
-          } else if (st.isNotEmpty) {
-            _clearHostStopped();
-          }
-          if (st == 'idle' || st == 'dead' || st == 'error' || st.isEmpty) {
-            remoteTurnActive = false;
-            promptInFlight = false;
-            sendingToHost = false;
-            activityLabel = null;
-            if (!_needsRedelivery && outboundQueue.isEmpty) {
-              deliveryError = null;
-            }
-            if (hasActiveTools) {
-              unawaited(_finalizeStaleTools(reason: 'reconnect-daemon-$st'));
-            }
-            notifyListeners();
-            if (!closed) _resumeOutboundAfterReconcile();
-          } else if (st == 'running' ||
-              st == 'waiting_permission' ||
-              st == 'starting') {
-            remoteTurnActive = true;
-            promptInFlight = true;
-            activityLabel = st == 'waiting_permission'
-                ? 'Waiting for permission'
-                : 'Working on host…';
-            _armHostBusyWatchdog();
-            notifyListeners();
-          }
-        }),
-      );
+      // And reconcile the busy chrome against what the host says *now*. This
+      // used to be an `agents.list` round trip per reconnect; the daemon
+      // pushes one tick on `session.subscribe`, so by the time the new
+      // session is handed over the answer is usually already here. If it is
+      // not — a host that has not been upgraded, or a subscribe still in
+      // flight — the next tick settles it within 10 s, and until then the
+      // chrome stays cleared rather than guessing.
+      _reconcileBusyFromHostTick(session.hostTick);
     }
     startListening();
     unawaited(rememberSessionId());
@@ -1331,7 +1303,8 @@ class ChatSessionRuntime extends ChangeNotifier {
     }
   }
 
-  /// Force-clear sticky busy chrome, then re-check ADSM if available.
+  /// Force-clear sticky busy chrome, then put back whatever the host says is
+  /// genuinely still running.
   ///
   /// Used when the user taps Retry / reconnect while the UI still says
   /// "working" after a dead turn.
@@ -1347,22 +1320,58 @@ class ChatSessionRuntime extends ChangeNotifier {
       notifyListeners();
     }
     if (_session is! AdsmSession || closed) return;
-    final st =
-        ((await (_session as AdsmSession).refreshDaemonStatus(
-                  forceEmit: true,
-                )) ??
-                '')
-            .toLowerCase();
     if (_disposed) return;
-    if (st == 'running' || st == 'waiting_permission' || st == 'starting') {
-      remoteTurnActive = true;
-      promptInFlight = true;
-      activityLabel = st == 'waiting_permission'
-          ? 'Waiting for permission'
-          : 'Working on host…';
-      _armHostBusyWatchdog();
-      notifyListeners();
+    _reconcileBusyFromHostTick((_session as AdsmSession).hostTick);
+  }
+
+  /// Settle the busy chrome against the host's last push.
+  ///
+  /// The host is the authority on whether a turn is still running — this
+  /// device can be wrong in both directions: a reconnect misses the
+  /// `turn_complete` that landed while the bridge was down, and a chat
+  /// reattached mid-turn has no local reason to believe anything is running.
+  /// A null [chat] means the host has not said yet (a daemon with no tick, a
+  /// subscribe still in flight); that is unknown, so nothing is asserted and
+  /// the next tick decides.
+  void _reconcileBusyFromHostTick(HostChatTick? chat) {
+    if (_disposed) return;
+    final st = chat?.status ?? '';
+    if (st == 'dead') {
+      _noteHostStopped(null);
+    } else if (st.isNotEmpty) {
+      _clearHostStopped();
     }
+    if (st == 'idle' || st == 'dead' || st == 'error' || st.isEmpty) {
+      remoteTurnActive = false;
+      promptInFlight = false;
+      sendingToHost = false;
+      activityLabel = null;
+      if (!_needsRedelivery && outboundQueue.isEmpty) {
+        deliveryError = null;
+      }
+      if (hasActiveTools) {
+        unawaited(_finalizeStaleTools(reason: 'reconnect-daemon-$st'));
+      }
+      notifyListeners();
+      if (!closed && st.isNotEmpty) _resumeOutboundAfterReconcile();
+      return;
+    }
+    final idleFor = chat?.sinceLastEvent;
+    if (st != 'waiting_permission' &&
+        idleFor != null &&
+        idleFor >= staleRunningAfter) {
+      // A `running` the host cannot back with any recent event. Showing it as
+      // working is how a chat sat on a spinner for hours.
+      unawaited(_showIdleForStaleRunning(idleFor));
+      return;
+    }
+    remoteTurnActive = true;
+    promptInFlight = true;
+    activityLabel = st == 'waiting_permission'
+        ? 'Waiting for permission'
+        : 'Working on host…';
+    _armHostBusyWatchdog();
+    notifyListeners();
   }
 
   /// Nothing to recover while a turn, a send or a queue is already in play.
@@ -2449,15 +2458,15 @@ class ChatSessionRuntime extends ChangeNotifier {
     await commitThought();
   }
 
-  /// Live journal output means the host is still on a turn — even when we did
-  /// not send this prompt from the phone (reconnect mid-run, cold attach).
-  bool _runningLooksStale(Duration? idleFor) =>
-      idleFor != null && idleFor >= staleRunningAfter;
-
   /// Drop the busy chrome for a `running` the host cannot back with any
   /// recent event. Not an idle: the queue is left alone and nothing is told
   /// to the host; only what the user sees changes.
-  Future<void> _showStaleRunningAsIdle(Duration idleFor) async {
+  ///
+  /// [idleFor] is the host's own `lastEventAgeSec`, which arrives with every
+  /// tick — the app never had to ask for it and never has to carry a stale
+  /// reading forward. Fresh output, or a tick with a young age, brings the
+  /// busy chrome straight back (see [_noteHostActivity]).
+  Future<void> _showIdleForStaleRunning(Duration idleFor) async {
     _clearHostBusyWatchdog();
     sendingToHost = false;
     remoteTurnActive = false;
@@ -2515,8 +2524,11 @@ class ChatSessionRuntime extends ChangeNotifier {
         ? const Duration(minutes: 3)
         : const Duration(minutes: 4);
 
-    // Host status is authoritative when we can reach ADSM. A failed poll must
-    // not keep recycling a stale "running" forever (VPN off, etc.).
+    // Status is the host's to tell, and it tells it: [AdsmSession.applyTick]
+    // folds every push straight into the busy chrome, so the watchdog no
+    // longer asks (it used to, with an `agents.list` whose two misses closed
+    // the bridge). What is left here is the two things a tick cannot say —
+    // this device's bridge is gone, and this device's send never landed.
     if (_session is AdsmSession) {
       final adsm = _session as AdsmSession;
       if (!adsm.bridgeClient.isOpen) {
@@ -2535,89 +2547,37 @@ class ChatSessionRuntime extends ChangeNotifier {
         return;
       }
 
-      final st = await adsm.refreshDaemonStatus(forceEmit: true);
-      if (_disposed) return;
-      final host = (st ?? '').toLowerCase();
-      if (_suppressHostRunning &&
-          (host == 'running' ||
-              host == 'waiting_permission' ||
-              host == 'starting')) {
-        // User pressed Stop — do not resurrect busy chrome from a lagging poll.
-        remoteTurnActive = false;
-        promptInFlight = false;
-        sendingToHost = false;
-        activityLabel = null;
-        if (hasActiveTools) {
-          await _finalizeStaleTools(reason: 'watchdog-after-stop');
-        }
-        notifyListeners();
-        if (!closed) _drainOutboundQueue();
-        return;
-      }
-      if (host == 'running' ||
-          host == 'waiting_permission' ||
-          host == 'starting') {
-        final idleFor = adsm.hostIdleFor;
-        if (host != 'waiting_permission' && _runningLooksStale(idleFor)) {
-          await _showStaleRunningAsIdle(idleFor!);
-          return;
-        }
-        hostRunningStale = false;
-        activityLabel = host == 'waiting_permission'
-            ? 'Waiting for permission'
-            : (activityLabel?.isNotEmpty == true
-                  ? activityLabel
-                  : 'Working on host…');
-        remoteTurnActive = true;
-        promptInFlight = true;
-        notifyListeners();
-        _armHostBusyWatchdog();
-        return;
-      }
-      if (host == 'idle' || host == 'dead' || host == 'error') {
-        // daemonStatus handler usually clears tools; if rows are still sticky,
-        // finish them here so "working · N tools" cannot linger.
-        if (hasActiveTools) {
-          await _finalizeStaleTools(reason: 'watchdog-daemon-$host');
-        } else if (isWorking) {
-          remoteTurnActive = false;
-          promptInFlight = false;
-          sendingToHost = false;
-          activityLabel = null;
-          notifyListeners();
-          if (!closed) _drainOutboundQueue();
-        }
-        return;
-      }
-
-      // Poll failed / unknown (null). After silence, unlock — do not keep
-      // advertising Exploring/tools while we cannot reach the host.
+      // The bridge is open but the host has gone quiet — no events and no
+      // ticks. [HostLinkSupervisor] is probing it and will close it if it is
+      // really gone, but the spinner must not wait for that: unlock rather
+      // than keep advertising Exploring/tools for a host we cannot hear.
+      // A host that has never ticked is unknown, not silent — a daemon that
+      // predates the tick would otherwise have every long shell command read
+      // as a lost host.
+      final tickAge = _hostTickAge(adsm);
+      final hostSilent = tickAge != null && tickAge >= _hostTickStale;
       final lostAfter = answered
           ? const Duration(seconds: 45)
           : const Duration(seconds: 75);
-      if (silentFor >= lostAfter) {
+      if (hostSilent && silentFor >= lostAfter) {
         SafeLog.d(
-          'watchdog: lost ADSM contact after ${silentFor.inSeconds}s '
-          'silence chat=$chatId',
+          'watchdog: no host tick for '
+          '${tickAge.inSeconds}s and ${silentFor.inSeconds}s silence '
+          'chat=$chatId',
         );
         await _clearStickyBusyAfterLostHost(
-          reason: 'poll-failed',
+          reason: 'host-silent',
           notifyLost: true,
         );
         return;
       }
       if (sendingToHost && silentFor >= const Duration(seconds: 45)) {
         SafeLog.d(
-          'watchdog: delivery stall ${silentFor.inSeconds}s '
-          '(host status unknown) chat=$chatId',
+          'watchdog: delivery stall ${silentFor.inSeconds}s chat=$chatId',
         );
         await _watchdogUnstickPrompt();
         return;
       }
-      activityLabel = activityLabel?.isNotEmpty == true
-          ? activityLabel
-          : 'Checking host…';
-      notifyListeners();
       _armHostBusyWatchdog();
       return;
     }
@@ -2825,6 +2785,20 @@ class ChatSessionRuntime extends ChangeNotifier {
   @visibleForTesting
   bool get hasBusyWatchdog => _hostBusyWatchdog != null;
 
+  /// Three missed host pushes. The daemon ticks every 10 s, so this is the
+  /// point where "the host has not said anything" stops being a slow moment.
+  static const _hostTickStale = Duration(seconds: 35);
+
+  /// How long since the host last said where this chat stands, or null when
+  /// it has never said (a daemon with no tick, or a subscribe still in
+  /// flight — unknown, not dead).
+  Duration? _hostTickAge(AdsmSession session) {
+    final at = session.hostTickAt;
+    if (at == null) return null;
+    final age = DateTime.now().difference(at);
+    return age.isNegative ? Duration.zero : age;
+  }
+
   void _clearHostBusyWatchdog() {
     _hostBusyWatchdog?.cancel();
     _hostBusyWatchdog = null;
@@ -2986,10 +2960,12 @@ class ChatSessionRuntime extends ChangeNotifier {
           _noteHostActivity();
           _notifyUi(immediate: true);
         } else if (st == 'running' || st == 'starting') {
+          // User pressed Stop — a tick from before the cancel landed must not
+          // put the busy chrome back.
           if (_suppressHostRunning) break;
           final idleFor = update.hostIdleFor;
-          if (_runningLooksStale(idleFor)) {
-            unawaited(_showStaleRunningAsIdle(idleFor!));
+          if (idleFor != null && idleFor >= staleRunningAfter) {
+            unawaited(_showIdleForStaleRunning(idleFor));
             break;
           }
           hostRunningStale = false;

@@ -6,7 +6,8 @@ import 'dart:isolate';
 import 'dart:typed_data';
 
 import 'package:dartssh2/dartssh2.dart';
-import 'package:flutter/foundation.dart' show visibleForTesting;
+import 'package:flutter/foundation.dart'
+    show ValueListenable, ValueNotifier, visibleForTesting;
 import 'package:uuid/uuid.dart';
 
 import '../data/models/agent_mode.dart';
@@ -22,6 +23,7 @@ import '../data/secure/secure_store.dart';
 import 'agent_session.dart';
 import 'adsm_version.dart';
 import 'cursor_acp_service.dart';
+import 'host_link.dart';
 import 'local_host_bootstrap.dart';
 import 'ssh_service.dart';
 import 'transcript_budget.dart';
@@ -35,12 +37,19 @@ export 'adsm_version.dart';
 /// fresh exclusive SSH per agent exhausts sshd channels (especially via
 /// ProxyJump) and surfaces as `SSHChannelOpenError(...: open failed)`.
 class AdsmBridgePool {
-  AdsmBridgePool(SshService ssh) : _ssh = ssh, openBridge = null;
+  AdsmBridgePool(SshService ssh)
+    : _ssh = ssh,
+      openBridge = null,
+      supervise = true;
 
   /// A pool with no SSH behind it, so the refcount and retry rules can be
   /// exercised without a host on the other end.
+  ///
+  /// Supervision is off unless asked for: it runs a real periodic timer, and
+  /// the rules it enforces have their own tests (`host_link_test`).
   @visibleForTesting
-  AdsmBridgePool.forTesting({required this.openBridge}) : _ssh = null;
+  AdsmBridgePool.forTesting({required this.openBridge, this.supervise = false})
+    : _ssh = null;
 
   /// How many fresh logins one [acquire] will spend on a host before it gives
   /// up and says so.
@@ -62,6 +71,11 @@ class AdsmBridgePool {
   static Duration acquireRetryDelay = const Duration(milliseconds: 500);
 
   final SshService? _ssh;
+
+  /// Whether each acquired bridge gets a [HostLinkSupervisor] — the only code
+  /// allowed to close a bridge that several chats, the digest link and the
+  /// relay are sharing.
+  final bool supervise;
 
   /// Stands in for [AdsmClient.connect]; set only by [AdsmBridgePool.forTesting].
   @visibleForTesting
@@ -136,11 +150,19 @@ class AdsmBridgePool {
           client.done.whenComplete(() {
             final cur = _entries[host.id];
             if (cur != null && identical(cur.client, client)) {
-              _entries.remove(host.id);
+              _entries.remove(host.id)?.supervisor?.stop();
             }
           }),
         );
-        return _AdsmBridgeEntry(client);
+        final fresh = _AdsmBridgeEntry(client);
+        if (supervise) {
+          fresh.supervisor = HostLinkSupervisor(
+            client: client,
+            hostLabel: host.alias,
+            subscribers: () => fresh.refs,
+          )..start();
+        }
+        return fresh;
       });
       if (!identical(entry.client, client) || !entry.client.isOpen) {
         continue;
@@ -154,6 +176,7 @@ class AdsmBridgePool {
   Future<void> drop(String hostId) async {
     final entry = _entries.remove(hostId);
     if (entry == null) return;
+    entry.supervisor?.stop();
     entry.refs = 0;
     try {
       await entry.client.close();
@@ -175,6 +198,7 @@ class AdsmBridgePool {
     entry.refs--;
     if (entry.refs > 0) return;
     _entries.remove(hostId);
+    entry.supervisor?.stop();
     try {
       await entry.client.close();
     } catch (_) {}
@@ -186,6 +210,9 @@ class _AdsmBridgeEntry {
 
   final AdsmClient client;
   int refs = 0;
+
+  /// Watches this bridge's heartbeat; see [HostLinkSupervisor].
+  HostLinkSupervisor? supervisor;
 }
 
 /// An `error` body returned by the host for one of our requests.
@@ -340,6 +367,101 @@ ChatMessage? adsmNoticeMessage(Map<String, dynamic> params) {
   );
 }
 
+/// One chat's line in a host `tick` — the host's own account of that agent.
+class HostChatTick {
+  const HostChatTick({
+    required this.chatId,
+    required this.status,
+    this.lastEventAgeSec,
+    this.turnId,
+    this.seq,
+  });
+
+  final String chatId;
+
+  /// `idle` / `running` / `waiting_permission` / `starting` / `dead` / `error`.
+  final String status;
+
+  /// Seconds since the agent last produced anything — text, tool or status.
+  ///
+  /// This is what separates "working" from a `running` flag that outlived its
+  /// turn (a dead agent process, a turn that ended without the journal saying
+  /// so). A spinner that never stops reads as "still going", so nobody looks.
+  final int? lastEventAgeSec;
+
+  /// Turn the host is on, so a device that reconnects can tell "the turn I was
+  /// watching" from "a new one started while I was away".
+  final String? turnId;
+
+  /// Last event seq the host emitted for this chat.
+  final int? seq;
+
+  Duration? get sinceLastEvent =>
+      lastEventAgeSec == null ? null : Duration(seconds: lastEventAgeSec!);
+
+  static HostChatTick? parse(Object? raw) {
+    if (raw is! Map) return null;
+    final chatId = raw['chatId']?.toString() ?? '';
+    final status = raw['status']?.toString() ?? '';
+    if (chatId.isEmpty || status.isEmpty) return null;
+    final age = raw['lastEventAgeSec'];
+    final seq = raw['seq'];
+    final turn = raw['turnId']?.toString();
+    return HostChatTick(
+      chatId: chatId,
+      status: status.toLowerCase(),
+      lastEventAgeSec: age is num ? age.toInt() : null,
+      turnId: turn == null || turn.isEmpty ? null : turn,
+      seq: seq is num ? seq.toInt() : null,
+    );
+  }
+}
+
+/// A host `tick`: where every chat this bridge watches stands, pushed on the
+/// host's own clock (ADSM `_TICK_EVERY`, 10 s).
+///
+/// Also the bridge's heartbeat: see [HostLinkSupervisor], which is the only
+/// thing allowed to close a shared bridge, and decides from the gap between
+/// inbound frames rather than from a poll it had to get an answer to.
+class HostTick {
+  const HostTick({
+    required this.at,
+    required this.chats,
+    this.build,
+    this.uptime,
+  });
+
+  /// When this device received it (local clock).
+  final DateTime at;
+
+  /// Per chat id. A chat the host does not mention has no live worker.
+  final Map<String, HostChatTick> chats;
+
+  /// Daemon build string, for the status sheet.
+  final String? build;
+
+  final Duration? uptime;
+
+  HostChatTick? forChat(String chatId) => chats[chatId];
+
+  static HostTick? parse(Map<String, dynamic> params, {DateTime? at}) {
+    final raw = params['chats'];
+    if (raw is! List) return null;
+    final chats = <String, HostChatTick>{};
+    for (final item in raw) {
+      final chat = HostChatTick.parse(item);
+      if (chat != null) chats[chat.chatId] = chat;
+    }
+    final uptime = params['uptimeSec'];
+    return HostTick(
+      at: at ?? DateTime.now(),
+      chats: chats,
+      build: params['build']?.toString(),
+      uptime: uptime is num ? Duration(seconds: uptime.toInt()) : null,
+    );
+  }
+}
+
 /// NDJSON control client for the host ADSM daemon (`agentdock-adsm client`).
 class AdsmClient {
   AdsmClient._ssh(this._sshClient, this._session)
@@ -383,6 +505,19 @@ class AdsmClient {
 
   final _pending = <Object, Completer<Map<String, dynamic>>>{};
   final _events = StreamController<Map<String, dynamic>>.broadcast();
+  final _ticks = StreamController<HostTick>.broadcast();
+  final _lastTick = ValueNotifier<HostTick?>(null);
+
+  /// When this bridge last had *anything* from the host — a reply or a
+  /// notification.
+  ///
+  /// Liveness is this, not whether a poll came back in time. dartssh2 stops
+  /// its keepalive after the first unanswered ping, so a half-dead TCP path
+  /// (VPN handover, a sleeping laptop) otherwise stays `isOpen` until the OS
+  /// gives up: a quarter of an hour of a chat that neither works nor
+  /// reconnects. Stamped as frames are split off the socket, before they are
+  /// decoded, so a backlog of 150 KB tool frames still counts as alive.
+  DateTime? lastInboundAt;
 
   /// Complete NDJSON lines waiting to be handled, plus the partial tail of
   /// the last chunk. Splitting per chunk keeps ingestion O(n): the old
@@ -442,6 +577,16 @@ class AdsmClient {
   }
 
   Stream<Map<String, dynamic>> get events => _events.stream;
+
+  /// Host status pushes (see [HostTick]).
+  Stream<HostTick> get ticks => _ticks.stream;
+
+  /// The most recent [HostTick], for anything that wants a value rather than
+  /// a subscription. Null means "not told yet" — never "dead": a host that
+  /// has not been upgraded does not tick at all, and during the first connect
+  /// `ensureAdsm` runs before `session.subscribe`, so there is always a
+  /// window where the truthful answer is "unknown".
+  ValueListenable<HostTick?> get lastTick => _lastTick;
 
   bool get isOpen => _open;
 
@@ -561,6 +706,7 @@ fi
 
   /// Park a line on the queue it belongs to; see [_drainStdout].
   void _enqueueLine(String line) {
+    lastInboundAt = DateTime.now();
     if (_pending.isNotEmpty && looksLikeRpcResponse(line)) {
       _responses.add(line);
       return;
@@ -676,6 +822,17 @@ fi
         }
         return;
       }
+      if (msg['method'] == 'tick') {
+        final params = msg['params'];
+        if (params is Map && !_ticks.isClosed) {
+          final tick = HostTick.parse(Map<String, dynamic>.from(params));
+          if (tick != null) {
+            _lastTick.value = tick;
+            _ticks.add(tick);
+          }
+        }
+        return;
+      }
       if (msg['method'] == 'closed') {
         _events.add({'method': 'closed'});
       }
@@ -788,6 +945,8 @@ fi
     }
     if (!_done.isCompleted) _done.complete();
     await _events.close();
+    await _ticks.close();
+    _lastTick.dispose();
   }
 }
 
@@ -920,6 +1079,7 @@ class AdsmSession implements AgentSession {
 
   final _updates = StreamController<AcpUpdate>.broadcast();
   StreamSubscription<Map<String, dynamic>>? _eventSub;
+  StreamSubscription<HostTick>? _tickSub;
 
   @override
   String? sessionId;
@@ -964,108 +1124,72 @@ class AdsmSession implements AgentSession {
   /// Host-authoritative status when known (`idle` / `running` / …).
   String? get daemonStatus => _daemonStatus;
 
-  /// How long the host says its agent has produced nothing — no text, tool
-  /// or status event — as of the last snapshot, carried forward in local
-  /// time. Null on a daemon too old to say.
-  Duration? get hostIdleFor =>
-      idleForFrom(ageSec: _hostEventAgeSec, at: _hostSnapshotAt);
+  /// What the host last said about *this* chat, from its own 10 s push.
+  ///
+  /// Null means the host has not told us yet — a daemon that predates the
+  /// tick, or the seconds between connecting and subscribing. Unknown, not
+  /// idle and not dead.
+  HostChatTick? get hostTick => _hostTick;
+  HostChatTick? _hostTick;
 
-  /// [ageSec] was true at [at]; the answer is how old it is [now].
-  @visibleForTesting
-  static Duration? idleForFrom({
-    required int? ageSec,
-    required DateTime? at,
-    DateTime? now,
-  }) {
-    if (ageSec == null || at == null) return null;
-    final elapsed = (now ?? DateTime.now()).difference(at);
-    if (elapsed.isNegative) return Duration(seconds: ageSec);
-    return Duration(seconds: ageSec) + elapsed;
-  }
-
-  int? _hostEventAgeSec;
-  DateTime? _hostSnapshotAt;
+  /// When [hostTick] arrived on this device.
+  DateTime? get hostTickAt => _hostTickAt;
+  DateTime? _hostTickAt;
 
   /// ADSM protocol version from the last successful `ping`.
   String? get protocolVersion => _client.protocolVersion;
 
-  /// Pull this worker's status from `agents.list` and push it through the same
-  /// update path as live daemon events — clears sticky "Exploring / Thinking"
-  /// when the host already went idle.
+  /// Fold one host push into this session, emitting a status update only when
+  /// something a listener cares about moved.
   ///
-  /// Prefer [ActiveAcpSessions] polling once per bridge via [applyAgentsList]
-  /// so N open chats do not each hammer `agents.list`.
-  ///
-  /// Set [forceEmit] when the UI must re-sync even if status is unchanged
-  /// (watchdog clearing sticky tools). Periodic polls keep it false.
-  Future<String?> refreshDaemonStatus({bool forceEmit = false}) async {
-    if (_updates.isClosed) return _daemonStatus;
-    try {
-      final list = await _client.request(
-        'agents.list',
-        {},
-        timeout: const Duration(seconds: 8),
-      );
-      return applyAgentsList(list, forceEmit: forceEmit);
-    } catch (e) {
-      SafeLog.d('ADSM status poll failed chat=$chatId', e);
-      // Do not return a stale "running" — that freezes the UI as working
-      // forever when the bridge/VPN drops.
-      return null;
-    }
-  }
-
-  /// Apply a shared `agents.list` result to this session (no extra RPC).
-  String? applyAgentsList(Map<String, dynamic> list, {bool forceEmit = false}) {
-    if (_updates.isClosed) return _daemonStatus;
-    final agents = list['agents'];
-    if (agents is! List) return _daemonStatus;
-    for (final raw in agents) {
-      if (raw is! Map) continue;
-      if (raw['chatId']?.toString() != chatId) continue;
-      final snap = Map<String, dynamic>.from(raw);
+  /// Re-emitting `running` on every beat rebuilt every agents-list row and
+  /// fought scrolling, so an unchanged status is silent — except once a
+  /// minute, which is how a `running` the host cannot back with any recent
+  /// event gets a chance to be shown as idle (see
+  /// [ChatSessionRuntime.staleRunningAfter]) without the runtime polling for
+  /// it.
+  void applyTick(HostTick tick) {
+    if (_updates.isClosed) return;
+    final chat = tick.forChat(chatId);
+    if (chat == null) {
+      // The host no longer carries this chat: the worker finished or was
+      // reaped. Only interesting if we were showing it as busy.
       final prev = _daemonStatus;
-      _applySnapshot(snap);
-      final st = _daemonStatus;
-      if (st == null || st.isEmpty) return st;
-      final changed = st != prev;
-      // Only notify the UI when status actually changes — re-emitting idle /
-      // running every 15s rebuilt every ListenableBuilder row and fought
-      // scrolling. Watchdogs pass [forceEmit] when they need a sticky clear.
-      if (changed || forceEmit) {
-        if (!_updates.isClosed) {
-          final idleFor = hostIdleFor;
-          _updates.add(AcpUpdate.daemonStatus(st, idleFor: idleFor));
-          if (st == 'idle' || st == 'dead' || st == 'error') {
-            _updates.add(const AcpUpdate.activity(''));
-          } else if (changed && st == 'waiting_permission') {
-            _updates.add(const AcpUpdate.activity('Waiting for permission'));
-          } else if (changed &&
-              (st == 'running' || st == 'starting') &&
-              idleFor == null) {
-            // An activity label counts as fresh host work in the runtime.
-            // When the host says how stale this `running` is, the runtime
-            // decides whether it deserves a label and names it itself.
-            _updates.add(const AcpUpdate.activity('Working on host…'));
-          }
-        }
-      }
-      return st;
-    }
-    // List succeeded but this chat is gone — worker finished / was reaped.
-    final prev = _daemonStatus;
-    if (prev == 'running' ||
-        prev == 'starting' ||
-        prev == 'waiting_permission' ||
-        forceEmit) {
-      _daemonStatus = 'idle';
-      if (!_updates.isClosed) {
+      _hostTick = null;
+      _hostTickAt = tick.at;
+      if (prev == 'running' || prev == 'starting' ||
+          prev == 'waiting_permission') {
+        _daemonStatus = 'idle';
         _updates.add(const AcpUpdate.daemonStatus('idle'));
         _updates.add(const AcpUpdate.activity(''));
       }
-      return 'idle';
+      return;
     }
-    return _daemonStatus;
+    final prev = _hostTick;
+    final prevStatus = _daemonStatus;
+    _hostTick = chat;
+    _hostTickAt = tick.at;
+    _daemonStatus = chat.status;
+    final ageMinutes = (chat.lastEventAgeSec ?? 0) ~/ 60;
+    final prevAgeMinutes = (prev?.lastEventAgeSec ?? 0) ~/ 60;
+    final changed = chat.status != prevStatus;
+    if (!changed && ageMinutes == prevAgeMinutes) return;
+    final idleFor = chat.sinceLastEvent;
+    _updates.add(AcpUpdate.daemonStatus(chat.status, idleFor: idleFor));
+    if (chat.status == 'idle' ||
+        chat.status == 'dead' ||
+        chat.status == 'error') {
+      _updates.add(const AcpUpdate.activity(''));
+    } else if (changed && chat.status == 'waiting_permission') {
+      _updates.add(const AcpUpdate.activity('Waiting for permission'));
+    } else if (changed &&
+        (chat.status == 'running' || chat.status == 'starting') &&
+        idleFor == null) {
+      // An activity label counts as fresh host work in the runtime. When the
+      // host says how stale this `running` is, the runtime decides whether it
+      // deserves a label and names it itself.
+      _updates.add(const AcpUpdate.activity('Working on host…'));
+    }
   }
 
   /// Live daemon + agent snapshot for the status sheet.
@@ -1217,6 +1341,12 @@ class AdsmSession implements AgentSession {
     );
     session.mode = initialMode;
     session.permissionPolicy = permissionPolicy;
+    // The host's own account of this chat, every 10 s, on the stream that is
+    // already open. Nothing polls for status any more.
+    session._tickSub = client.ticks.listen(
+      session.applyTick,
+      onError: (Object e) => SafeLog.d('ADSM tick stream error', e),
+    );
     session._eventSub = client.events.listen(
       session._onEvent,
       onDone: () {
@@ -1275,6 +1405,8 @@ class AdsmSession implements AgentSession {
     } catch (e) {
       await session._eventSub?.cancel();
       session._eventSub = null;
+      await session._tickSub?.cancel();
+      session._tickSub = null;
       if (pool != null) {
         // Hand back the bridge we borrowed, not whichever one the pool holds
         // now: a failed ensure often means the bridge died, and a reconnect
@@ -1415,11 +1547,6 @@ class AdsmSession implements AgentSession {
   void _applySnapshot(Map<String, dynamic> snap) {
     sessionId = snap['acpSessionId'] as String? ?? sessionId;
     _daemonStatus = snap['status']?.toString();
-    final age = snap['lastEventAgeSec'];
-    if (age is num) {
-      _hostEventAgeSec = age.toInt();
-      _hostSnapshotAt = DateTime.now();
-    }
     final modeId = snap['mode']?.toString();
     if (modeId != null && modeId.isNotEmpty) {
       mode = AgentSessionMode.fromId(modeId);
@@ -1802,6 +1929,8 @@ class AdsmSession implements AgentSession {
   Future<void> close() async {
     await _eventSub?.cancel();
     _eventSub = null;
+    await _tickSub?.cancel();
+    _tickSub = null;
     _finishPrompt();
     final pool = _bridgePool;
     if (pool != null) {
