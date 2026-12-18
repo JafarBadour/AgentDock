@@ -484,7 +484,16 @@ def agent_alive(chat_id: str) -> bool:
     return r.returncode == 0
 
 
-def kill_agent(chat_id: str) -> None:
+def kill_agent(chat_id: str, reason: str = "unspecified") -> None:
+    """Stop this chat's agent process, on the record.
+
+    Every death used to be anonymous: three call sites here plus the idle
+    reaper, none of them logged, so "why did my agent disconnect?" could only
+    be answered by elimination from timestamps. The reason is mandatory in
+    spirit — the default exists so an old caller cannot crash, not so a new
+    one can stay quiet.
+    """
+    diag.log(f"ADSM kill_agent: {chat_id} — {reason}")
     if IS_WINDOWS:
         winproc.kill(chat_id)
         return
@@ -578,6 +587,12 @@ class Worker:
         self.acp_session_id: Optional[str] = None
         self._needs_history_bootstrap = False
         self.model_id: Optional[str] = None
+        # A model id the agent accepted the request for and then reported a
+        # different current model against. Remembered (and persisted) so a
+        # reconnect stops re-issuing a switch that provably will not stick —
+        # that loop is what made every reconnect look like a pending model
+        # change, and on old adapters each one cost a relaunch.
+        self._declined_model_id: Optional[str] = None
         self.available_models: list[dict[str, Any]] = []
         self._models_via_config_option = False
         self.available_modes: list[str] = ["ask", "agent", "plan"]
@@ -784,7 +799,9 @@ class Worker:
             # newly deployed servers.
             if force_new_session:
                 await self._detach_fifo()
-                await asyncio.to_thread(kill_agent, self.chat_id)
+                await asyncio.to_thread(
+                    kill_agent, self.chat_id, "ensure(forceNewSession)"
+                )
                 try:
                     sid_path.unlink(missing_ok=True)
                 except OSError:
@@ -822,7 +839,11 @@ class Worker:
             # set_model / model catalog all fail with "ACP session not ready".
             if not freshly and not effective:
                 await self._detach_fifo()
-                await asyncio.to_thread(kill_agent, self.chat_id)
+                await asyncio.to_thread(
+                    kill_agent,
+                    self.chat_id,
+                    "ensure: worker running but no ACP session id to address it",
+                )
                 state, _size = await asyncio.to_thread(
                     ensure_agent_worker,
                     chat_id=self.chat_id,
@@ -890,7 +911,7 @@ class Worker:
                 # rejects app ids like "agent" (Invalid Mode) and the RPC can
                 # race permission auto-allow on the same FIFO.
                 if not self._turn_in_flight():
-                    if model_id:
+                    if model_id and not self.model_switch_is_futile(model_id):
                         try:
                             await self.set_model(model_id)
                         except Exception as e:  # noqa: BLE001
@@ -1009,6 +1030,7 @@ class Worker:
                 "configOptionIds": sorted(self._config_option_ids),
                 "codexPlan": self._codex_plan,
                 "codexNativePresets": self._codex_native_presets,
+                "declinedModelId": self._declined_model_id,
             }
             self._catalog_path().write_text(
                 json.dumps(payload, ensure_ascii=False), encoding="utf-8"
@@ -1047,6 +1069,8 @@ class Worker:
             self._codex_plan = bool(data.get("codexPlan"))
         if "codexNativePresets" in data:
             self._codex_native_presets = bool(data.get("codexNativePresets"))
+        declined = data.get("declinedModelId")
+        self._declined_model_id = str(declined) if declined else None
 
     async def _attach_pipes(self) -> None:
         if self._attached and self._input is not None:
@@ -1600,6 +1624,7 @@ class Worker:
                 else current_model_from_config_options(opts)
             )
             self.model_id = confirmed or model_id
+            self._note_model_outcome(model_id, confirmed)
             self._models_via_config_option = True
 
         async def via_set_model() -> None:
@@ -1609,6 +1634,7 @@ class Worker:
                 timeout=15.0,
             )
             self.model_id = model_id
+            self._note_model_outcome(model_id, model_id)
             self._models_via_config_option = False
 
         prefer_config = (
@@ -1656,6 +1682,29 @@ class Worker:
             loadSession=self.load_session,
         )
 
+    def _note_model_outcome(
+        self, requested: str, confirmed: Optional[str]
+    ) -> None:
+        """Record whether a model switch actually took.
+
+        An adapter can answer `session/set_config_option` with success and
+        still report a different `currentValue` — the switch was accepted and
+        dropped. Left unrecorded, the next reconnect sees `desired_model` !=
+        catalog and asks again, forever.
+        """
+        if confirmed and confirmed != requested:
+            self._declined_model_id = requested
+            self.last_error = (
+                f"model {requested} was not applied — "
+                f"the agent reports {confirmed}"
+            )
+        else:
+            self._declined_model_id = None
+
+    def model_switch_is_futile(self, model_id: Optional[str]) -> bool:
+        """True for a model this agent has already refused to move to."""
+        return bool(model_id) and model_id == self._declined_model_id
+
     async def _set_model_config_options(self, model_id: str) -> dict[str, Any]:
         """`session/set_config_option` for the model; Codex presets also
         carry a reasoning effort that is a second option."""
@@ -1697,7 +1746,11 @@ class Worker:
         self.model_id = model_id
         await self._detach_fifo()
 
-        await asyncio.to_thread(kill_agent, self.chat_id)
+        await asyncio.to_thread(
+            kill_agent,
+            self.chat_id,
+            f"relaunch for model {model_id} (adapter has no model RPC)",
+        )
         await asyncio.to_thread(
             ensure_agent_worker,
             chat_id=self.chat_id,
@@ -1710,8 +1763,12 @@ class Worker:
         )
         await self._attach_pipes()
         await self._initialize()
-        # Fresh session so startup --model / CLAUDE_ACP_MODEL apply cleanly.
-        await self._open_session(mcp_servers=[], resume_session_id=None)
+        # Startup --model / CLAUDE_ACP_MODEL are process-level, so they apply
+        # to a resumed session too. Asking for a blank one made a model switch
+        # cost the whole conversation.
+        await self._open_session(
+            mcp_servers=[], resume_session_id=self._stored_acp_session_id()
+        )
         self._persist_session_id()
         # Prefer the id we asked for when the agent omits currentModelId.
         if not self.model_id:
@@ -1732,6 +1789,28 @@ class Worker:
             pass
         if not self.model_id:
             self.model_id = model_id
+
+    def _stored_acp_session_id(self) -> Optional[str]:
+        try:
+            return (
+                (self.dir / "acp_session_id")
+                .read_text(encoding="utf-8")
+                .strip()
+                or None
+            )
+        except OSError:
+            return None
+
+    def _release_acp_session(self) -> None:
+        """Drop the live peer binding but keep the id on disk.
+
+        Claude ACP usually stops answering on a session id after a cancel, so
+        the next prompt has to re-open one. Deleting the id was how that
+        re-open became `session/new` with `resume=none` — every stop cost the
+        agent its entire context, and this chat alone minted 72 sessions that
+        way. Keeping the id lets the re-open be a `session/load` instead.
+        """
+        self.acp_session_id = None
 
     def _clear_acp_session(self) -> None:
         self.acp_session_id = None
@@ -1864,7 +1943,12 @@ class Worker:
         return True
 
     async def _ensure_acp_session(self) -> None:
-        """Mint a session when cancel/crash left us without a usable id."""
+        """Re-open a session when cancel/crash left us without a usable id.
+
+        Resume first: [_open_session] only falls through to `session/new` when
+        the stored id genuinely cannot be loaded, so a stop costs a restart
+        rather than the conversation.
+        """
         if self.acp_session_id:
             return
         alive = await asyncio.to_thread(self._tmux_alive)
@@ -1873,7 +1957,9 @@ class Worker:
             if self.acp_session_id:
                 return
         await self._initialize()
-        await self._open_session(mcp_servers=[], resume_session_id=None)
+        await self._open_session(
+            mcp_servers=[], resume_session_id=self._stored_acp_session_id()
+        )
 
     async def prompt(
         self,
@@ -2045,9 +2131,12 @@ class Worker:
             if not _is_session_not_found(e):
                 raise
             await self._emit_event(
-                "activity", label="Session expired — opening a new one…"
+                "activity", label="Session expired — reopening…"
             )
-            self._clear_acp_session()
+            # "Session not found" is often just the adapter's in-memory
+            # registry, not the transcript on disk, so try to resume before
+            # conceding a blank session.
+            self._release_acp_session()
             await self._ensure_acp_session()
             return await _send(blocks)
 
@@ -2083,10 +2172,11 @@ class Worker:
         await self._emit_event("turn_complete", reason="cancelled")
         await self._set_status(self.chat_id, protocol.STATUS_IDLE, None)
         await self._emit_event("status", status=protocol.STATUS_IDLE)
-        # Claude ACP often drops the session after cancel. Clear so the next
-        # prompt mints session/new instead of failing with Session not found.
+        # Claude ACP often drops the session after cancel, so let go of the
+        # live binding — but keep the id, so the next prompt resumes this
+        # conversation rather than starting a blank one.
         if (self.provider or "").lower() == "claude":
-            self._clear_acp_session()
+            self._release_acp_session()
 
     async def respond_permission(self, request_id: str, option_id: str) -> None:
         pending = self._open_permissions.pop(str(request_id), None)
@@ -2512,7 +2602,9 @@ class Worker:
             text=title,
         )
 
-    async def stop(self, delete_files: bool = False) -> None:
+    async def stop(
+        self, delete_files: bool = False, *, reason: str = "stop() requested"
+    ) -> None:
         if self._tail_task:
             self._tail_task.cancel()
             try:
@@ -2524,7 +2616,7 @@ class Worker:
             self._input.close()
             self._input = None
         self._attached = False
-        await asyncio.to_thread(kill_agent, self.chat_id)
+        await asyncio.to_thread(kill_agent, self.chat_id, reason)
         if delete_files:
             import shutil
 
