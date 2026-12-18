@@ -60,6 +60,10 @@ class AppDatabase {
     return openDatabase(
       path,
       version: 23,
+      // Tests open ':memory:' per AppDatabase and expect their own database.
+      // Shared, they could only pass while upserting a chat wiped its
+      // messages — see [_upsertInPlace].
+      singleInstance: path != inMemoryDatabasePath,
       onConfigure: (db) async {
         await db.execute('PRAGMA foreign_keys = ON');
       },
@@ -497,7 +501,8 @@ CREATE TABLE IF NOT EXISTS archon_managed (
             );
           }
           if (winner.name != winner.name.trim()) {
-            await db.insert(
+            await _upsertInPlace(
+              db,
               'mcp_servers',
               McpServer(
                 id: winner.id,
@@ -509,7 +514,6 @@ CREATE TABLE IF NOT EXISTS archon_managed (
                 env: winner.env,
                 createdAt: winner.createdAt,
               ).toMap(),
-              conflictAlgorithm: ConflictAlgorithm.replace,
             );
           }
         }
@@ -750,13 +754,41 @@ CREATE TABLE IF NOT EXISTS skill_host_links (
     return Host.fromMap(rows.first);
   }
 
+  /// Insert [row], or update the row with the same [key] in place.
+  ///
+  /// Never `INSERT OR REPLACE` into a table something references. SQLite
+  /// runs REPLACE as a delete followed by an insert, and with foreign keys on
+  /// the delete cascades: upserting a chat on every status change silently
+  /// emptied that chat's messages. That is why local history never outlived
+  /// a reconnect, and why a second device opened an empty transcript even
+  /// though the host had just handed it the whole thing.
+  Future<void> _upsertInPlace(
+    DatabaseExecutor db,
+    String table,
+    Map<String, Object?> row, {
+    String key = 'id',
+  }) async {
+    final updated = await db.update(
+      table,
+      row,
+      where: '$key = ?',
+      whereArgs: [row[key]],
+    );
+    if (updated > 0) return;
+    final inserted = await db.insert(
+      table,
+      row,
+      conflictAlgorithm: ConflictAlgorithm.ignore,
+    );
+    // Ignored means another writer got there first; the row exists now.
+    if (inserted == 0) {
+      await db.update(table, row, where: '$key = ?', whereArgs: [row[key]]);
+    }
+  }
+
   Future<void> upsertHost(Host host) async {
     final db = await database;
-    await db.insert(
-      'hosts',
-      host.toMap(),
-      conflictAlgorithm: ConflictAlgorithm.replace,
-    );
+    await _upsertInPlace(db, 'hosts', host.toMap());
   }
 
   Future<void> deleteHost(String id) async {
@@ -845,11 +877,7 @@ CREATE TABLE IF NOT EXISTS skill_host_links (
 
   Future<void> upsertRepo(Repo repo) async {
     final db = await database;
-    await db.insert(
-      'repos',
-      repo.toMap(),
-      conflictAlgorithm: ConflictAlgorithm.replace,
-    );
+    await _upsertInPlace(db, 'repos', repo.toMap());
   }
 
   Future<void> deleteRepo(String id) async {
@@ -935,7 +963,7 @@ CREATE TABLE IF NOT EXISTS skill_host_links (
         row['last_auto_number'] = existing.first['last_auto_number'];
       }
     }
-    await db.insert('chats', row, conflictAlgorithm: ConflictAlgorithm.replace);
+    await _upsertInPlace(db, 'chats', row);
   }
 
   /// Persist the in-memory outbound prompt queue for [chatId].
@@ -1602,11 +1630,7 @@ GROUP BY m.chat_id
 
   Future<void> upsertMcpServer(McpServer server) async {
     final db = await database;
-    await db.insert(
-      'mcp_servers',
-      server.toMap(),
-      conflictAlgorithm: ConflictAlgorithm.replace,
-    );
+    await _upsertInPlace(db, 'mcp_servers', server.toMap());
   }
 
   Future<void> deleteMcpServer(String id) async {
@@ -1706,11 +1730,7 @@ GROUP BY m.chat_id
 
   Future<void> upsertSkill(AgentSkill skill) async {
     final db = await database;
-    await db.insert(
-      'skills',
-      skill.toMap(),
-      conflictAlgorithm: ConflictAlgorithm.replace,
-    );
+    await _upsertInPlace(db, 'skills', skill.toMap());
   }
 
   Future<void> deleteSkill(String id) async {
