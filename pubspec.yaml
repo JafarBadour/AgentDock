@@ -77,6 +77,7 @@ flutter:
   uses-material-design: true
   assets:
     - assets/branding/app_icon.png
+    - assets/host_scripts/
     - host/adsm/__init__.py
     - host/adsm/__main__.py
     - host/adsm/paths.py

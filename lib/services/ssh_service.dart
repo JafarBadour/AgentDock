@@ -21,6 +21,7 @@ import 'adsm_bundle.dart';
 import 'adsm_version.dart';
 import 'local_host_bootstrap.dart';
 import 'remote_setup_guide.dart';
+import 'remote_tool_installer.dart';
 import 'ssh_host_keys.dart';
 import 'ssh_no_delay_socket.dart';
 import 'windows_local_agent.dart';
@@ -405,6 +406,10 @@ class SshService {
 
   final SecureStore _secureStore;
   final AppDatabase _db;
+
+  /// The shell scripts this service runs on a host, read from
+  /// `assets/host_scripts/` (see [RemoteToolInstaller]).
+  final RemoteToolInstaller _scripts = RemoteToolInstaller();
 
   /// Trust-on-first-use host-key pins. Every connection — including each hop
   /// of a ProxyJump chain, which goes through [connect] under its own host id —
@@ -1558,47 +1563,11 @@ exit 0
           : 'Installing tmux on the remote…',
     );
     try {
-      await exec(host, r'''
-set -e
-export PATH="$HOME/.local/bin:/usr/local/bin:/opt/homebrew/bin:$PATH"
-if command -v tmux >/dev/null 2>&1; then command -v tmux; exit 0; fi
-
-# Environment modules (common on HPC — no sudo).
-if [ -f /etc/profile.d/modules.sh ]; then . /etc/profile.d/modules.sh; fi
-if [ -f /usr/share/lmod/lmod/init/bash ]; then . /usr/share/lmod/lmod/init/bash; fi
-if command -v module >/dev/null 2>&1; then
-  module load tmux 2>/dev/null || true
-  module load tools/tmux 2>/dev/null || true
-  module load app/tmux 2>/dev/null || true
-  if command -v tmux >/dev/null 2>&1; then command -v tmux; exit 0; fi
-fi
-
-# User-local conda/mamba (also no sudo).
-if command -v conda >/dev/null 2>&1; then
-  conda install -y -c conda-forge tmux </dev/null && command -v tmux && exit 0
-fi
-if command -v mamba >/dev/null 2>&1; then
-  mamba install -y -c conda-forge tmux </dev/null && command -v tmux && exit 0
-fi
-
-# System package managers (need sudo / brew).
-if command -v apt-get >/dev/null 2>&1; then
-  sudo DEBIAN_FRONTEND=noninteractive apt-get update -y
-  sudo DEBIAN_FRONTEND=noninteractive apt-get install -y tmux
-elif command -v dnf >/dev/null 2>&1; then
-  sudo dnf install -y tmux
-elif command -v yum >/dev/null 2>&1; then
-  sudo yum install -y tmux
-elif command -v brew >/dev/null 2>&1; then
-  brew install tmux
-elif command -v zypper >/dev/null 2>&1; then
-  sudo zypper install -y tmux
-else
-  echo "no package manager for tmux" >&2
-  exit 1
-fi
-command -v tmux
-''', timeout: const Duration(minutes: 5));
+      await exec(
+        host,
+        await _scripts.script('tmux_install.sh'),
+        timeout: const Duration(minutes: 5),
+      );
     } catch (e) {
       SafeLog.d('tmux auto-install failed', e);
     }
@@ -1691,16 +1660,11 @@ exit 1
     if (!installed) {
       onProgress?.call('Trying Cursor official installer…');
       try {
-        await exec(host, r'''
-set -e
-export PATH="$HOME/.local/bin:$HOME/.cursor/bin:$PATH"
-curl -fsSL https://cursor.com/install | bash
-mkdir -p "$HOME/.local/bin"
-if command -v agent >/dev/null 2>&1 && ! command -v cursor-agent >/dev/null 2>&1; then
-  ln -sfn "$(command -v agent)" "$HOME/.local/bin/cursor-agent"
-fi
-command -v cursor-agent >/dev/null || command -v agent >/dev/null
-''', timeout: const Duration(minutes: 5));
+        await exec(
+          host,
+          await _scripts.script('cursor_cli_install.sh'),
+          timeout: const Duration(minutes: 5),
+        );
       } catch (e) {
         SafeLog.d('Cursor official installer failed', e);
       }
@@ -1793,56 +1757,6 @@ command -v cursor-agent >/dev/null || command -v agent >/dev/null
     return gate == null ? body() : gate.run(body);
   }
 
-  static const _claudeInlineInstall = r'''
-set -e
-export PATH="$HOME/.local/bin:$HOME/.npm-global/bin:/usr/local/bin:/opt/homebrew/bin:$PATH"
-[ -s "$HOME/.nvm/nvm.sh" ] && . "$HOME/.nvm/nvm.sh"
-mkdir -p "$HOME/.local/bin"
-
-if ! command -v claude >/dev/null 2>&1; then
-  curl -fsSL https://claude.ai/install.sh | bash
-fi
-
-if ! command -v node >/dev/null 2>&1 || ! command -v npm >/dev/null 2>&1; then
-  if [ ! -s "$HOME/.nvm/nvm.sh" ]; then
-    curl -fsSL https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.1/install.sh | bash
-  fi
-  . "$HOME/.nvm/nvm.sh"
-  nvm install --lts
-fi
-# `.` of a missing file is fatal under set -e in POSIX sh, even with || true.
-if [ -s "$HOME/.nvm/nvm.sh" ]; then . "$HOME/.nvm/nvm.sh"; fi
-
-npm install -g @agentclientprotocol/claude-agent-acp \
-  || npm install -g @zed-industries/claude-code-acp
-
-NODE_BIN="$(dirname "$(command -v node)")"
-PREFIX_BIN="$(npm prefix -g 2>/dev/null)/bin"
-REAL=
-for dir in "$NODE_BIN" "$PREFIX_BIN"; do
-  [ -d "$dir" ] || continue
-  [ "$(cd "$dir" && pwd -P)" = "$(cd "$HOME/.local/bin" && pwd -P)" ] && continue
-  for name in claude-agent-acp claude-code-acp; do
-    if [ -x "$dir/$name" ]; then REAL="$dir/$name"; break 2; fi
-  done
-done
-[ -n "$REAL" ]
-
-cat > "$HOME/.local/bin/claude-code-acp" <<'EOF'
-#!/usr/bin/env bash
-export NVM_DIR="${NVM_DIR:-$HOME/.nvm}"
-[ -s "$NVM_DIR/nvm.sh" ] && . "$NVM_DIR/nvm.sh"
-for d in "$HOME"/.nvm/versions/node/*/bin; do
-  [ -d "$d" ] && PATH="$d:$PATH"
-done
-export PATH="$HOME/.local/bin:$PATH"
-EOF
-printf 'exec %q "$@"\n' "$REAL" >> "$HOME/.local/bin/claude-code-acp"
-chmod +x "$HOME/.local/bin/claude-code-acp"
-ln -sfn "$HOME/.local/bin/claude-code-acp" "$HOME/.local/bin/claude-agent-acp"
-test -x "$HOME/.local/bin/claude-code-acp"
-''';
-
   Future<void> _tryClaudeInlineInstall(
     SSHClient client, {
     required String hostId,
@@ -1851,7 +1765,7 @@ test -x "$HOME/.local/bin/claude-code-acp"
     onProgress?.call('Installing Claude ACP adapter (npm)…');
     await _runWithInstallProgress(
       client,
-      _claudeInlineInstall,
+      await _scripts.script('claude_acp_install.sh'),
       hostId: hostId,
       timeout: const Duration(minutes: 12),
       onProgress: onProgress,
@@ -1866,7 +1780,7 @@ test -x "$HOME/.local/bin/claude-code-acp"
       onProgress?.call('Installing Claude ACP adapter (npm)…');
       await exec(
         host,
-        _claudeInlineInstall,
+        await _scripts.script('claude_acp_install.sh'),
         timeout: const Duration(minutes: 12),
       );
       return;
@@ -1968,71 +1882,6 @@ test -x "$HOME/.local/bin/claude-code-acp"
 
   /// The maintained adapter is TypeScript (`@agentclientprotocol/codex-acp`)
   /// and bundles the Codex CLI's native binary, so only Node 20+ is needed.
-  static const _codexInlineInstall = r'''
-set -e
-export PATH="$HOME/.local/bin:$HOME/.npm-global/bin:/usr/local/bin:/opt/homebrew/bin:$PATH"
-[ -s "$HOME/.nvm/nvm.sh" ] && . "$HOME/.nvm/nvm.sh"
-mkdir -p "$HOME/.local/bin"
-
-node_ok() {
-  command -v node >/dev/null 2>&1 || return 1
-  major="$(node -p 'process.versions.node.split(".")[0]' 2>/dev/null || echo 0)"
-  [ "${major:-0}" -ge 20 ]
-}
-if ! node_ok || ! command -v npm >/dev/null 2>&1; then
-  if [ ! -s "$HOME/.nvm/nvm.sh" ]; then
-    curl -fsSL https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.1/install.sh | bash
-  fi
-  . "$HOME/.nvm/nvm.sh"
-  nvm install --lts
-fi
-# `.` of a missing file is fatal under set -e in POSIX sh, even with || true.
-if [ -s "$HOME/.nvm/nvm.sh" ]; then . "$HOME/.nvm/nvm.sh"; fi
-node_ok
-
-npm install -g @agentclientprotocol/codex-acp@latest
-
-NODE_BIN="$(dirname "$(command -v node)")"
-PREFIX_BIN="$(npm prefix -g 2>/dev/null)/bin"
-REAL=
-for dir in "$NODE_BIN" "$PREFIX_BIN"; do
-  [ -d "$dir" ] || continue
-  [ "$(cd "$dir" && pwd -P)" = "$(cd "$HOME/.local/bin" && pwd -P)" ] && continue
-  if [ -x "$dir/codex-acp" ]; then REAL="$dir/codex-acp"; break; fi
-done
-[ -n "$REAL" ]
-
-{
-  printf '#!/usr/bin/env bash\n'
-  printf 'export NVM_DIR="${NVM_DIR:-$HOME/.nvm}"\n'
-  printf '[ -s "$NVM_DIR/nvm.sh" ] && . "$NVM_DIR/nvm.sh"\n'
-  printf 'for d in "$HOME"/.nvm/versions/node/*/bin; do\n'
-  printf '  [ -d "$d" ] && PATH="$d:$PATH"\n'
-  printf 'done\n'
-  printf 'export PATH="$HOME/.local/bin:%s:$PATH"\n' "$NODE_BIN"
-  printf 'export NO_BROWSER=1\n'
-  printf 'exec %q "$@"\n' "$REAL"
-} > "$HOME/.local/bin/codex-acp"
-chmod +x "$HOME/.local/bin/codex-acp"
-
-# `codex` CLI for `codex login` — the adapter bundles it.
-CODEX_JS="$(npm root -g 2>/dev/null)/@agentclientprotocol/codex-acp/node_modules/@openai/codex/bin/codex.js"
-if ! command -v codex >/dev/null 2>&1 && [ -f "$CODEX_JS" ]; then
-  {
-    printf '#!/usr/bin/env bash\n'
-    printf 'export NVM_DIR="${NVM_DIR:-$HOME/.nvm}"\n'
-    printf '[ -s "$NVM_DIR/nvm.sh" ] && . "$NVM_DIR/nvm.sh"\n'
-    printf 'for d in "$HOME"/.nvm/versions/node/*/bin; do\n'
-    printf '  [ -d "$d" ] && PATH="$d:$PATH"\n'
-    printf 'done\n'
-    printf 'export PATH="%s:$PATH"\n' "$NODE_BIN"
-    printf 'exec node %q "$@"\n' "$CODEX_JS"
-  } > "$HOME/.local/bin/codex"
-  chmod +x "$HOME/.local/bin/codex"
-fi
-test -x "$HOME/.local/bin/codex-acp"
-''';
-
   Future<void> _tryCodexInlineInstallOnHost(
     Host host, {
     void Function(String status)? onProgress,
@@ -2041,7 +1890,7 @@ test -x "$HOME/.local/bin/codex-acp"
     if (_preferLocalFs(host)) {
       await exec(
         host,
-        _codexInlineInstall,
+        await _scripts.script('codex_acp_install.sh'),
         timeout: const Duration(minutes: 12),
       );
       return;
@@ -2054,7 +1903,7 @@ test -x "$HOME/.local/bin/codex-acp"
     );
     await _runWithInstallProgress(
       client,
-      _codexInlineInstall,
+      await _scripts.script('codex_acp_install.sh'),
       hostId: host.id,
       timeout: const Duration(minutes: 12),
       onProgress: onProgress,
@@ -3299,6 +3148,17 @@ fi
     );
   }
 
+  /// `curl … | bash` for one of AgentHorde's own `scripts/*.sh` installers.
+  ///
+  /// The URL is shell-quoted, as it always was — [scriptName] reaches here
+  /// from a call site, but the quoting is the script's contract, not the
+  /// caller's.
+  Future<String> _agentDockInstallCommand(String scriptName) =>
+      _scripts.script(
+        'agentdock_install_script.sh',
+        params: {'url': '$kAgentDockScriptsBase/$scriptName'},
+      );
+
   /// Downloads and runs an AgentHorde `scripts/*.sh` installer on the host.
   ///
   /// Returns false when the download/run failed so callers can try a fallback.
@@ -3309,17 +3169,13 @@ fi
     Duration timeout = const Duration(minutes: 10),
   }) async {
     if (_preferLocalFs(host)) {
-      final url = '$kAgentDockScriptsBase/$scriptName';
       onProgress?.call('Running $scriptName…');
       try {
-        await exec(host, '''
-set -e
-export AGENTDOCK_SKIP_TMUX=1
-export AGENTDOCK_SKIP_ADSM=1
-export PATH="\$HOME/.local/bin:\$HOME/.npm-global/bin:/usr/local/bin:/opt/homebrew/bin:\$PATH"
-[ -s "\$HOME/.nvm/nvm.sh" ] && . "\$HOME/.nvm/nvm.sh"
-curl -fsSL ${shellQuote(url)} | bash
-''', timeout: timeout);
+        await exec(
+          host,
+          await _agentDockInstallCommand(scriptName),
+          timeout: timeout,
+        );
         return true;
       } catch (e) {
         SafeLog.d('AgentHorde install script $scriptName failed (local)', e);
@@ -3352,19 +3208,11 @@ curl -fsSL ${shellQuote(url)} | bash
     void Function(String status)? onProgress,
     Duration timeout = const Duration(minutes: 10),
   }) async {
-    final url = '$kAgentDockScriptsBase/$scriptName';
     onProgress?.call('Running $scriptName on the remote…');
     try {
       await _runWithInstallProgress(
         client,
-        '''
-set -e
-export AGENTDOCK_SKIP_TMUX=1
-export AGENTDOCK_SKIP_ADSM=1
-export PATH="\$HOME/.local/bin:\$HOME/.npm-global/bin:/usr/local/bin:/opt/homebrew/bin:\$PATH"
-[ -s "\$HOME/.nvm/nvm.sh" ] && . "\$HOME/.nvm/nvm.sh"
-curl -fsSL ${shellQuote(url)} | bash
-''',
+        await _agentDockInstallCommand(scriptName),
         hostId: hostId,
         timeout: timeout,
         onProgress: onProgress,
