@@ -3333,7 +3333,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
                 ),
               ),
               if (queue.isNotEmpty)
-                _OutboundQueueBar(
+                OutboundQueueBar(
                   queue: queue,
                   busy: streaming,
                   onForceRun: (id) => unawaited(_forceRun(messageId: id)),
@@ -3615,8 +3615,15 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
 }
 
 /// Pending outbound prompts while the agent is still on a turn.
-class _OutboundQueueBar extends StatelessWidget {
-  const _OutboundQueueBar({
+///
+/// Only the first [_inlineLimit] are listed. This bar sat in the body
+/// `Column` with no height bound, so ~8 queued follow-ups plus the keyboard
+/// squeezed the transcript to 0 px and overflowed the column — the user lost
+/// the conversation to the list of things they had asked about it.
+@visibleForTesting
+class OutboundQueueBar extends StatelessWidget {
+  const OutboundQueueBar({
+    super.key,
     required this.queue,
     required this.busy,
     required this.onForceRun,
@@ -3630,15 +3637,93 @@ class _OutboundQueueBar extends StatelessWidget {
   final VoidCallback onForceRunNext;
   final void Function(String id) onRemove;
 
+  /// Rows shown in the bar itself; the rest live behind "+N more".
+  static const int _inlineLimit = 2;
+
+  Future<void> _showAll(BuildContext context) async {
+    await showModalBottomSheet<void>(
+      context: context,
+      showDragHandle: true,
+      isScrollControlled: true,
+      builder: (ctx) {
+        final theme = Theme.of(ctx);
+        return SafeArea(
+          child: ConstrainedBox(
+            constraints: BoxConstraints(
+              maxHeight: MediaQuery.sizeOf(ctx).height * 0.7,
+            ),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(20, 0, 20, 8),
+                  child: Text(
+                    '${queue.length} queued ${queue.length == 1 ? 'message' : 'messages'}',
+                    style: theme.textTheme.titleSmall?.copyWith(
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                ),
+                Flexible(
+                  child: ListView.builder(
+                    shrinkWrap: true,
+                    itemCount: queue.length,
+                    itemBuilder: (context, i) {
+                      final m = queue[i];
+                      return ListTile(
+                        title: Text(
+                          m.content,
+                          maxLines: 4,
+                          overflow: TextOverflow.ellipsis,
+                          style: theme.textTheme.bodySmall,
+                        ),
+                        trailing: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            TextButton(
+                              onPressed: () {
+                                Navigator.pop(ctx);
+                                onForceRun(m.id);
+                              },
+                              child: const Text('Run'),
+                            ),
+                            IconButton(
+                              tooltip: 'Remove from queue',
+                              onPressed: () {
+                                Navigator.pop(ctx);
+                                onRemove(m.id);
+                              },
+                              icon: const Icon(Icons.close, size: 18),
+                            ),
+                          ],
+                        ),
+                      );
+                    },
+                  ),
+                ),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
+    final shown = queue.length <= _inlineLimit
+        ? queue
+        : queue.sublist(0, _inlineLimit);
+    final hidden = queue.length - shown.length;
     return Material(
       color: theme.colorScheme.surfaceContainerHighest.withValues(alpha: 0.55),
       child: Padding(
         padding: const EdgeInsets.fromLTRB(12, 8, 12, 8),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
+          mainAxisSize: MainAxisSize.min,
           children: [
             Row(
               children: [
@@ -3648,10 +3733,16 @@ class _OutboundQueueBar extends StatelessWidget {
                   color: theme.colorScheme.primary,
                 ),
                 const SizedBox(width: 6),
-                Text(
-                  busy ? 'Queued · agent is working' : 'Queued',
-                  style: theme.textTheme.labelMedium?.copyWith(
-                    fontWeight: FontWeight.w600,
+                Flexible(
+                  child: Text(
+                    busy
+                        ? 'Queued · agent is working'
+                        : 'Queued${queue.length > 1 ? ' · ${queue.length}' : ''}',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: theme.textTheme.labelMedium?.copyWith(
+                      fontWeight: FontWeight.w600,
+                    ),
                   ),
                 ),
                 const Spacer(),
@@ -3662,7 +3753,7 @@ class _OutboundQueueBar extends StatelessWidget {
               ],
             ),
             const SizedBox(height: 4),
-            for (final m in queue)
+            for (final m in shown)
               Padding(
                 padding: const EdgeInsets.only(bottom: 4),
                 child: Row(
@@ -3688,6 +3779,18 @@ class _OutboundQueueBar extends StatelessWidget {
                   ],
                 ),
               ),
+            if (hidden > 0)
+              Align(
+                alignment: Alignment.centerLeft,
+                child: TextButton(
+                  style: TextButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                    padding: const EdgeInsets.symmetric(horizontal: 8),
+                  ),
+                  onPressed: () => unawaited(_showAll(context)),
+                  child: Text('+$hidden more'),
+                ),
+              ),
           ],
         ),
       ),
@@ -3696,11 +3799,40 @@ class _OutboundQueueBar extends StatelessWidget {
 }
 
 /// Ask-mode approval strip — compact card above the composer.
-class _PermissionPromptBar extends StatelessWidget {
-  const _PermissionPromptBar({required this.request, required this.onSelect});
+///
+/// "Always" is the most consequential button in the app: it widens this
+/// agent's permissions for the rest of the session. This bar used to elide the
+/// title *and* the command to one line each with nothing tappable but the
+/// buttons, so the only way to find out what was being approved was to approve
+/// it. Tapping the text expands it in place; long-press opens the whole
+/// request (and the same buttons) in a sheet.
+@visibleForTesting
+class PermissionPromptBar extends StatefulWidget {
+  const PermissionPromptBar({
+    super.key,
+    required this.request,
+    required this.onSelect,
+  });
 
   final PendingPermissionRequest request;
   final void Function(String optionId) onSelect;
+
+  @override
+  State<PermissionPromptBar> createState() => _PermissionPromptBarState();
+}
+
+class _PermissionPromptBarState extends State<PermissionPromptBar> {
+  bool _expanded = false;
+
+  @override
+  void didUpdateWidget(covariant PermissionPromptBar oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    // A different request is a different decision — never let the previous
+    // one's expanded state make this one look already-read.
+    if (oldWidget.request.requestId != widget.request.requestId) {
+      _expanded = false;
+    }
+  }
 
   static String _shortLabel(PermissionOption o) {
     if (o.isAllowAlways) return 'Always';
