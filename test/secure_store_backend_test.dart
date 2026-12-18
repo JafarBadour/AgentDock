@@ -34,8 +34,16 @@ void main() {
     final result = await Process.run('chmod', ['600', file.path]);
     expect(result.exitCode, 0);
 
-    final mode = await Process.run('stat', ['-f', '%Lp', file.path]);
-    expect(mode.stdout.toString().trim(), '600');
+    // Read the mode through dart:io rather than `stat`: the format flag is
+    // not portable. `-f` is BSD's "print the mode"; on GNU coreutils it means
+    // "file system status", so on Linux this read `File: "…/ssh_private_key"`
+    // and the test failed everywhere but a Mac — which is where CI runs.
+    final mode = file.statSync().mode & 0x1FF; // permission bits only
+    expect(
+      mode.toRadixString(8).padLeft(3, '0'),
+      '600',
+      reason: 'a stored secret must not be group- or world-readable',
+    );
   });
 
   test('the MCP env key survives an awkward env name', () {
