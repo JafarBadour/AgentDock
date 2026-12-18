@@ -339,6 +339,45 @@ class AgentDockService {
     return h;
   }
 
+  /// [messages] up to the first row still waiting in the outbound queue.
+  ///
+  /// A queued message has a SQLite row but has never reached the agent. The
+  /// runtime reconciles its queue against the host transcript, so writing one
+  /// there makes it read back as already delivered and get dropped: the
+  /// message disappears, unanswered, with the chat showing it as sent. The
+  /// same rule guards [ChatSessionRuntime.pushTranscriptToHost].
+  @visibleForTesting
+  static List<ChatMessage> upToFirstQueued(
+    List<ChatMessage> messages,
+    Set<String> queuedIds,
+  ) => _upToFirstQueued(messages, queuedIds);
+
+  static List<ChatMessage> _upToFirstQueued(
+    List<ChatMessage> messages,
+    Set<String> queuedIds,
+  ) {
+    if (queuedIds.isEmpty) return messages;
+    for (var i = 0; i < messages.length; i++) {
+      if (queuedIds.contains(messages[i].id)) return messages.sublist(0, i);
+    }
+    return messages;
+  }
+
+  /// [messages] without the rows still waiting in the outbound queue.
+  ///
+  /// For the rewrite path only: cutting there would truncate the host file at
+  /// the queued row and delete every turn recorded after it.
+  static List<ChatMessage> _withoutQueued(
+    List<ChatMessage> messages,
+    Set<String> queuedIds,
+  ) {
+    if (queuedIds.isEmpty) return messages;
+    return [
+      for (final m in messages)
+        if (!queuedIds.contains(m.id)) m,
+    ];
+  }
+
   static const _watermarkPrefsKey = 'agentdock.push_watermarks.v1';
   Timer? _watermarkSaveTimer;
 
@@ -512,10 +551,26 @@ class AgentDockService {
       late final List<ChatMessage> slice;
       late final List<ChatMessage> finalTail;
       late final int finalCount;
+      // A message still waiting in the outbound queue must not reach the host
+      // transcript: the runtime reconciles the queue against what the host
+      // holds, so a queued row written here comes straight back as "already
+      // delivered" and is dropped — the user's message vanishes without the
+      // agent ever seeing it. [hostOwnsTranscript] above covers the connected
+      // case; queued is precisely when it is false.
+      final queuedIds = {for (final m in queue) m.id};
+      // True when something was held back, so the watermark cannot be trusted
+      // as a local SQL offset any more (see below).
+      var heldBackQueued = false;
       if (appendSafely) {
         // Stable SQL page: normal pushes deserialize only newly appended rows,
         // not the entire chat archive.
-        slice = await _db.listMessagePage(chatId, offset: pushed);
+        final page = await _db.listMessagePage(chatId, offset: pushed);
+        // Cut rather than filter: this path appends, and [_pushedLines] doubles
+        // as the host's line count and the next page's SQL offset, so skipping
+        // a row in the middle would make the next append start past a message
+        // that was never written. Queued rows are the newest ones, so nothing
+        // else waits long.
+        slice = _upToFirstQueued(page, queuedIds);
         finalTail = [...prefixTail, ...slice];
         finalCount = pushed + slice.length;
       } else {
@@ -535,9 +590,14 @@ class AgentDockService {
         } catch (e) {
           SafeLog.d('agentdock merge remote before push failed', e);
         }
-        slice = messages;
-        finalTail = messages;
-        finalCount = messages.length;
+        // This path truncates the host file, so a queued row cannot be cut at
+        // — that would delete every host turn after it. Drop just the queued
+        // rows and give up the watermark instead.
+        final sendable = _withoutQueued(messages, queuedIds);
+        heldBackQueued = sendable.length != messages.length;
+        slice = sendable;
+        finalTail = sendable;
+        finalCount = sendable.length;
       }
 
       // Serialize off the UI isolate — a full rewrite of a tool-heavy chat is
@@ -565,8 +625,18 @@ class AgentDockService {
         input: payload ?? const <int>[],
         timeout: const Duration(seconds: 60),
       );
-      _pushedLines[chatId] = finalCount;
-      _pushedPrefixHash[chatId] = _hashPrefixTail(finalTail, finalTail.length);
+      if (heldBackQueued) {
+        // A gap was left in the middle of the file, so the line count no
+        // longer maps to a local SQL offset. Next push rewrites from scratch.
+        _pushedLines.remove(chatId);
+        _pushedPrefixHash.remove(chatId);
+      } else {
+        _pushedLines[chatId] = finalCount;
+        _pushedPrefixHash[chatId] = _hashPrefixTail(
+          finalTail,
+          finalTail.length,
+        );
+      }
       _dirtyChats.remove(chatId);
       _scheduleWatermarkSave();
       _noteMetaPushed(host, record);
@@ -888,6 +958,11 @@ class AgentDockService {
   /// written from whichever device pushed last, so a message the host refused
   /// weeks ago bounced between phone and Mac indefinitely: imported, re-sent,
   /// refused, pushed back. See [mergeImportedOutbound].
+  // TODO(data-agent): route _absorbImportedOutbound through
+  // sessions.get(chatId)?.absorbImportedQueue when a runtime exists — a live
+  // runtime rewrites this row from its in-memory queue on the next persist,
+  // so the imported message is dropped. ChatSessionRuntime.absorbImportedQueue
+  // does the same merge in memory and then persists.
   Future<void> _absorbImportedOutbound(AgentDockRecord record) async {
     if (record.outboundQueue.isEmpty) return;
     final local = await _db.getOutboundQueue(record.id);
