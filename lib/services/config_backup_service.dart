@@ -100,80 +100,110 @@ class ConfigBackupService {
       throw FormatException('Unknown format "$format" (expected $formatId)');
     }
 
-    var hostsN = 0;
-    var reposN = 0;
-    var mcpsN = 0;
-    var linksN = 0;
-    var skillsN = 0;
-    var skillLinksN = 0;
+    var skipped = 0;
 
+    /// Decode one row, counting (not throwing on) a bad one. A single
+    /// malformed entry used to abort the whole import.
+    T? parse<T>(Object? item, T Function(Map<String, Object?>) build) {
+      if (item is! Map) {
+        skipped++;
+        return null;
+      }
+      try {
+        return build(Map<String, Object?>.from(item));
+      } catch (e) {
+        skipped++;
+        SafeLog.d('.ag row skipped', e);
+        return null;
+      }
+    }
+
+    final hosts = <Host>[];
     final hostsRaw = root['hosts'];
     if (hostsRaw is List) {
-      // Upsert jump hosts first: sort so parents (no jump) come first, then dependents.
-      final parsed = <Host>[];
       for (final item in hostsRaw) {
-        if (item is! Map) continue;
-        parsed.add(Host.fromMap(Map<String, Object?>.from(item)));
+        final host = parse(item, Host.fromMap);
+        // "This Mac/PC" describes the exporting machine, not this one; the
+        // local row is created by [ensureLocalThisComputerHost].
+        if (host == null || host.id == kLocalThisComputerHostId) continue;
+        hosts.add(host);
       }
-      parsed.sort((a, b) {
+      // Upsert jump hosts first: parents (no jump) before dependents.
+      hosts.sort((a, b) {
         final aj = a.jumpHostId == null ? 0 : 1;
         final bj = b.jumpHostId == null ? 0 : 1;
         return aj.compareTo(bj);
       });
-      for (final host in parsed) {
-        // "This Mac/PC" describes the exporting machine, not this one; the
-        // local row is created by [ensureLocalThisComputerHost].
-        if (host.id == kLocalThisComputerHostId) continue;
-        await _db.upsertHost(host);
-        hostsN++;
-      }
     }
 
+    // Host ids that will exist after this import. Links naming anything else
+    // (notably the deliberately skipped local-host row) would fail their
+    // foreign key and, before the transaction, abort every later row.
+    final knownHostIds = {
+      for (final host in await _db.listHosts()) host.id,
+      for (final host in hosts) host.id,
+    };
+
+    final repos = <Repo>[];
     final reposRaw = root['repos'];
     if (reposRaw is List) {
       for (final item in reposRaw) {
-        if (item is! Map) continue;
-        final repo = Repo.fromMap(Map<String, Object?>.from(item));
+        final repo = parse(item, Repo.fromMap);
+        if (repo == null) continue;
         // A Mac's `/Users/…` folder cannot exist on a Windows PC (and a
         // Windows `C:/…` folder cannot exist on a Mac).
         if (repo.hostId == kLocalThisComputerHostId &&
             !isLocalFolderPathForThisOs(repo.remotePath)) {
           continue;
         }
-        await _db.upsertRepo(repo);
-        reposN++;
+        if (!knownHostIds.contains(repo.hostId)) {
+          skipped++;
+          continue;
+        }
+        repos.add(repo);
       }
     }
 
+    final mcps = <McpServer>[];
     final mcpsRaw = root['mcpServers'];
     if (mcpsRaw is List) {
       for (final item in mcpsRaw) {
-        if (item is! Map) continue;
-        final mcp = McpServer.fromMap(Map<String, Object?>.from(item));
-        final existing = await _db.findMcpServerByName(mcp.name);
-        if (existing != null && existing.id != mcp.id) {
+        final mcp = parse(item, McpServer.fromMap);
+        if (mcp == null) continue;
+        final byName = await _db.findMcpServerByName(mcp.name);
+        final existing = byName ?? await _db.getMcpServer(mcp.id);
+        if (byName != null && byName.id != mcp.id) {
           // Keep the richer definition under the stable local id.
           final preferIncoming =
               ((mcp.url ?? '').trim().isNotEmpty ||
                   (mcp.command ?? '').trim().isNotEmpty) &&
-              ((existing.url ?? '').trim().isEmpty &&
-                  (existing.command ?? '').trim().isEmpty);
-          await _db.upsertMcpServer(
+              ((byName.url ?? '').trim().isEmpty &&
+                  (byName.command ?? '').trim().isEmpty);
+          mcps.add(
             preferIncoming
                 ? McpServer(
-                    id: existing.id,
+                    id: byName.id,
                     name: mcp.name.trim(),
                     transport: mcp.transport,
                     command: mcp.command,
                     args: mcp.args,
                     url: mcp.url,
-                    env: mcp.env,
-                    createdAt: existing.createdAt,
+                    env: mergeEnv(local: byName.env, incoming: mcp.env),
+                    createdAt: byName.createdAt,
                   )
-                : existing,
+                : McpServer(
+                    id: byName.id,
+                    name: byName.name,
+                    transport: byName.transport,
+                    command: byName.command,
+                    args: byName.args,
+                    url: byName.url,
+                    env: mergeEnv(local: byName.env, incoming: mcp.env),
+                    createdAt: byName.createdAt,
+                  ),
           );
         } else {
-          await _db.upsertMcpServer(
+          mcps.add(
             McpServer(
               id: mcp.id,
               name: mcp.name.trim(),
@@ -181,35 +211,49 @@ class ConfigBackupService {
               command: mcp.command,
               args: mcp.args,
               url: mcp.url,
-              env: mcp.env,
+              env: mergeEnv(
+                local: existing?.env ?? const {},
+                incoming: mcp.env,
+              ),
               createdAt: mcp.createdAt,
             ),
           );
         }
-        mcpsN++;
       }
     }
 
+    final knownMcpIds = {
+      for (final mcp in await _db.listMcpServers()) mcp.id,
+      for (final mcp in mcps) mcp.id,
+    };
+
+    final links = <McpHostLink>[];
     final linksRaw = root['mcpHostLinks'];
     if (linksRaw is List) {
       for (final item in linksRaw) {
-        if (item is! Map) continue;
-        final link = McpHostLink.fromMap(Map<String, Object?>.from(item));
-        await _db.upsertMcpHostLink(link);
-        linksN++;
+        final link = parse(item, McpHostLink.fromMap);
+        if (link == null) continue;
+        if (!knownHostIds.contains(link.hostId) ||
+            !knownMcpIds.contains(link.mcpId)) {
+          skipped++;
+          continue;
+        }
+        links.add(link);
       }
     }
 
+    final skills = <AgentSkill>[];
     final skillsRaw = root['skills'];
     if (skillsRaw is List) {
       for (final item in skillsRaw) {
-        if (item is! Map) continue;
-        final skill = AgentSkill.fromMap(Map<String, Object?>.from(item));
+        final skill = parse(item, AgentSkill.fromMap);
+        if (skill == null) continue;
         final existing = await _db.findSkillByName(skill.name);
         if (existing != null && existing.id != skill.id) {
-          final preferIncoming = skill.bodyMarkdown.trim().length >
+          final preferIncoming =
+              skill.bodyMarkdown.trim().length >
               existing.bodyMarkdown.trim().length;
-          await _db.upsertSkill(
+          skills.add(
             preferIncoming
                 ? AgentSkill(
                     id: existing.id,
@@ -222,34 +266,88 @@ class ConfigBackupService {
                 : existing,
           );
         } else {
-          await _db.upsertSkill(skill);
+          skills.add(skill);
         }
-        skillsN++;
       }
     }
 
+    final knownSkillIds = {
+      for (final skill in await _db.listSkills()) skill.id,
+      for (final skill in skills) skill.id,
+    };
+
+    final skillLinks = <SkillHostLink>[];
     final skillLinksRaw = root['skillHostLinks'];
     if (skillLinksRaw is List) {
       for (final item in skillLinksRaw) {
-        if (item is! Map) continue;
-        final link = SkillHostLink.fromMap(Map<String, Object?>.from(item));
-        await _db.upsertSkillHostLink(link);
-        skillLinksN++;
+        final link = parse(item, SkillHostLink.fromMap);
+        if (link == null) continue;
+        if (!knownHostIds.contains(link.hostId) ||
+            !knownSkillIds.contains(link.skillId)) {
+          skipped++;
+          continue;
+        }
+        skillLinks.add(link);
       }
     }
 
+    // All or nothing: a half-applied config is harder to recover from than no
+    // import at all, and the user still has the file.
+    await _db.withTransaction((txn) async {
+      for (final host in hosts) {
+        await _db.upsertHostIn(txn, host);
+      }
+      for (final repo in repos) {
+        await _db.upsertRepoIn(txn, repo);
+      }
+      for (final mcp in mcps) {
+        await _db.upsertMcpServerIn(txn, mcp);
+      }
+      for (final link in links) {
+        await _db.upsertMcpHostLinkIn(txn, link);
+      }
+      for (final skill in skills) {
+        await _db.upsertSkillIn(txn, skill);
+      }
+      for (final link in skillLinks) {
+        await _db.upsertSkillHostLinkIn(txn, link);
+      }
+    });
+
     SafeLog.d(
-      'Imported .ag hosts=$hostsN repos=$reposN mcps=$mcpsN links=$linksN '
-      'skills=$skillsN skillLinks=$skillLinksN',
+      'Imported .ag hosts=${hosts.length} repos=${repos.length} '
+      'mcps=${mcps.length} links=${links.length} skills=${skills.length} '
+      'skillLinks=${skillLinks.length} skipped=$skipped',
     );
     return ConfigImportResult(
-      hosts: hostsN,
-      repos: reposN,
-      mcpServers: mcpsN,
-      mcpHostLinks: linksN,
-      skills: skillsN,
-      skillHostLinks: skillLinksN,
+      hosts: hosts.length,
+      repos: repos.length,
+      mcpServers: mcps.length,
+      mcpHostLinks: links.length,
+      skills: skills.length,
+      skillHostLinks: skillLinks.length,
+      skipped: skipped,
     );
+  }
+
+  /// Fold an imported `env` map into what is already stored.
+  ///
+  /// Export scrubs every value to `''` (secrets must not travel in a `.ag`),
+  /// and import used to write those blanks straight back — re-importing your
+  /// own backup emptied every MCP token, and the next host toggle deployed the
+  /// empty env. An incoming blank now means "no opinion": the local value
+  /// stands, and only a non-empty incoming value overwrites it.
+  static Map<String, String> mergeEnv({
+    required Map<String, String> local,
+    required Map<String, String> incoming,
+  }) {
+    final out = <String, String>{...local};
+    for (final entry in incoming.entries) {
+      if (entry.value.isNotEmpty || !out.containsKey(entry.key)) {
+        out[entry.key] = entry.value;
+      }
+    }
+    return out;
   }
 }
 
@@ -261,6 +359,7 @@ class ConfigImportResult {
     required this.mcpHostLinks,
     this.skills = 0,
     this.skillHostLinks = 0,
+    this.skipped = 0,
   });
 
   final int hosts;
@@ -270,8 +369,13 @@ class ConfigImportResult {
   final int skills;
   final int skillHostLinks;
 
+  /// Rows that could not be read, or that referenced something this device
+  /// does not have. Reported so a partial file is not silently "imported".
+  final int skipped;
+
   String get summary =>
       'Imported $hosts host(s), $repos repo(s), $mcpServers MCP(s), '
-      '$mcpHostLinks MCP link(s), $skills skill(s), $skillHostLinks skill link(s). '
+      '$mcpHostLinks MCP link(s), $skills skill(s), $skillHostLinks skill link(s)'
+      '${skipped > 0 ? ', skipped $skipped entr${skipped == 1 ? 'y' : 'ies'}' : ''}. '
       'SSH keys are not included — add them in Settings.';
 }
