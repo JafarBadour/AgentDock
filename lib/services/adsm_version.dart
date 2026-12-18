@@ -8,7 +8,7 @@ import 'adsm_build.g.dart';
 /// "host has 0.7.x, this app needs 0.7.y" message, [adsmVersionAhead], and
 /// feature gates like [adsmSupportsWireChunks] that have to reason about
 /// daemons older than the digest scheme itself.
-const String kRequiredAdsmVersion = '0.7.19';
+const String kRequiredAdsmVersion = '0.7.20';
 
 /// Wire-format generation this app speaks.
 ///

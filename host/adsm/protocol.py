@@ -11,7 +11,7 @@ from typing import Any, Mapping, Optional
 # uploaded files (`build`, see paths.build_path) — so this names a release for
 # humans: logs, the "host has 0.7.x" message, and the handful of app-side
 # feature gates that must reason about daemons older than the digest scheme.
-VERSION = "0.7.19"
+VERSION = "0.7.20"
 
 # Wire-format generation. Bump only for a genuine protocol break: NDJSON
 # framing, `rpc.chunk` assembly, or a field whose meaning flips under an old

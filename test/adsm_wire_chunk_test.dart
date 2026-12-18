@@ -85,7 +85,13 @@ void main() {
       // resumes instead of opening a blank session. 0.7.18 was already on
       // hosts, so it must read as stale.
       expect(adsmVersionMeets('0.7.18', kRequiredAdsmVersion), isFalse);
-      expect(adsmVersionMeets('0.7.19', kRequiredAdsmVersion), isTrue);
+      // 0.7.20 is the 2026-12-18 review: non-blocking fan-out, the host tick,
+      // activity-based turn waits, single-writer transcripts, the content
+      // digest. Deployment now rides the digest, so this bump is the
+      // changelog entry rather than the mechanism — but 0.7.19 was on hosts,
+      // so it must still read as stale.
+      expect(adsmVersionMeets('0.7.19', kRequiredAdsmVersion), isFalse);
+      expect(adsmVersionMeets('0.7.20', kRequiredAdsmVersion), isTrue);
     });
 
     test('wire chunks gate at 0.4.2', () {
@@ -96,7 +102,7 @@ void main() {
     });
 
     test('required version matches protocol bump', () {
-      expect(kRequiredAdsmVersion, '0.7.19');
+      expect(kRequiredAdsmVersion, '0.7.20');
     });
   });
 }
