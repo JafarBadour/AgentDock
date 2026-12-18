@@ -376,7 +376,16 @@ final activeAcpSessionsProvider =
         final runtime = sessions.get(chatId);
         return runtime != null && !runtime.closed;
       };
-      ref.onDispose(() => dock.hostOwnsTranscript = null);
+      dock.absorbIntoRuntime = (chatId, imported) async {
+        final runtime = sessions.get(chatId);
+        if (runtime == null || runtime.closed) return false;
+        await runtime.absorbImportedQueue(imported);
+        return true;
+      };
+      ref.onDispose(() {
+        dock.hostOwnsTranscript = null;
+        dock.absorbIntoRuntime = null;
+      });
       return sessions = ActiveAcpSessions(
         ref.watch(appDatabaseProvider),
         keepAlive: ref.watch(backgroundKeepAliveProvider),

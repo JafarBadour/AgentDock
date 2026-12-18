@@ -366,6 +366,13 @@ class AgentDockService {
   /// push down the pull-whole-file / rewrite-whole-file path.
   bool Function(String chatId)? hostOwnsTranscript;
 
+  /// Hands another device's pending sends to the chat's live runtime, if it
+  /// has one. Returns true when a runtime took them. A live runtime treats its
+  /// in-memory queue as the truth and rewrites the row on its next persist, so
+  /// anything written straight to SQLite behind it is dropped unsent.
+  Future<bool> Function(String chatId, List<ChatMessage> imported)?
+  absorbIntoRuntime;
+
   /// Called after a push that changed what other devices show for the chat
   /// in their list (title, read marker, queue, new chat), so they can be told
   /// right away instead of on their next catalog refresh.
@@ -1095,13 +1102,12 @@ class AgentDockService {
   /// written from whichever device pushed last, so a message the host refused
   /// weeks ago bounced between phone and Mac indefinitely: imported, re-sent,
   /// refused, pushed back. See [mergeImportedOutbound].
-  // TODO(data-agent): route _absorbImportedOutbound through
-  // sessions.get(chatId)?.absorbImportedQueue when a runtime exists — a live
-  // runtime rewrites this row from its in-memory queue on the next persist,
-  // so the imported message is dropped. ChatSessionRuntime.absorbImportedQueue
-  // does the same merge in memory and then persists.
   Future<void> _absorbImportedOutbound(AgentDockRecord record) async {
     if (record.outboundQueue.isEmpty) return;
+    // A live runtime does the same merge in memory and persists it itself;
+    // see [absorbIntoRuntime].
+    final taken = await absorbIntoRuntime?.call(record.id, record.outboundQueue);
+    if (taken == true) return;
     final local = await _db.getOutboundQueue(record.id);
     final merged = mergeImportedOutbound(
       local: local,
