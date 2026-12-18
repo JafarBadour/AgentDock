@@ -29,7 +29,7 @@ import 'transcript_parse.dart';
 
 /// One transcript row — message and/or live tool.
 class TranscriptEntry {
-  const TranscriptEntry._({
+  TranscriptEntry._({
     this.message,
     this.tool,
     this.messageId,
@@ -56,8 +56,24 @@ class TranscriptEntry {
   final ToolCallState? tool;
   final String? messageId;
   final DateTime? _createdAt;
+  int? _bytes;
 
   DateTime? get createdAt => _createdAt ?? message?.createdAt;
+
+  /// What this row costs against the resident window, measured once.
+  ///
+  /// The trim pass re-measured every row on every append — a utf8 length over
+  /// the whole window per streamed tool tick. Rows are immutable (a changed
+  /// message is a new entry), so one measurement holds for the row's life.
+  int get bytes => _bytes ??= _measureBytes();
+
+  int _measureBytes() {
+    final m = message;
+    if (m != null) return chatMessageBytes(m);
+    final t = tool;
+    if (t != null) return toolCallBytes(t);
+    return kTranscriptRowOverheadBytes;
+  }
 }
 
 /// Long-lived ACP session + transcript for one chat.
@@ -718,14 +734,14 @@ class ChatSessionRuntime extends ChangeNotifier {
 
     var used = 0;
     for (final entry in entries) {
-      used += _entryBytes(entry);
+      used += entry.bytes;
     }
     final budget = displayBudgetBytes > 0
         ? displayBudgetBytes
         : residentTranscriptBytes;
     var removed = 0;
     while (entries.length > 1 && used > budget) {
-      used -= _entryBytes(entries.first);
+      used -= entries.first.bytes;
       entries.removeAt(0);
       removed++;
       hasMoreOlder = true;
@@ -760,29 +776,28 @@ class ChatSessionRuntime extends ChangeNotifier {
 
   bool _residentNeedsTrim() {
     if (entries.length > residentTranscriptLimit) return true;
-    // Avoid utf8 + sort on every tool tick; only remeasure when crowded.
+    // Avoid the sort on every tool tick; only re-add when crowded. The row
+    // sizes themselves are cached, so this is a walk over ints.
     if (entries.length < 120) return false;
+    final budget = displayBudgetBytes > 0
+        ? displayBudgetBytes
+        : residentTranscriptBytes;
     var used = 0;
     for (final entry in entries) {
-      used += _entryBytes(entry);
-      final budget = displayBudgetBytes > 0
-          ? displayBudgetBytes
-          : residentTranscriptBytes;
+      used += entry.bytes;
       if (used > budget) return true;
     }
     return false;
   }
 
+  /// Trim only when the window is actually over budget.
+  ///
+  /// Every append used to re-sort and re-measure the whole resident window:
+  /// with a streaming turn that is a full sort plus a utf8 length over ~900
+  /// rows several times a second, on the UI isolate. Rows appended at the tail
+  /// are already in order, so there is nothing for the sort to do.
   void _maybeTrimResident() {
     if (_residentNeedsTrim()) _trimResidentTranscript();
-  }
-
-  int _entryBytes(TranscriptEntry entry) {
-    final message = entry.message;
-    if (message != null) return chatMessageBytes(message);
-    final tool = entry.tool;
-    if (tool != null) return toolCallBytes(tool);
-    return kTranscriptRowOverheadBytes;
   }
 
   /// Reset to a single live chunk (e.g. jump-to-latest) and drop older rows.
@@ -1018,6 +1033,41 @@ class ChatSessionRuntime extends ChangeNotifier {
     _notifyUi(immediate: true);
   }
 
+  /// Fold another device's still-pending sends into this runtime's queue.
+  ///
+  /// The catalog sync writes an imported queue straight to SQLite. A live
+  /// runtime holds its queue in memory and rewrites that row wholesale on its
+  /// next persist, so the other device's message was dropped without ever
+  /// being seen. Whenever a runtime exists, the merge has to happen here
+  /// first; the row is written from memory afterwards.
+  ///
+  /// Delivery is left to the periodic sweep ([retryPendingOutbound]) rather
+  /// than kicked off here: an import is not a reason to barge into a turn.
+  Future<void> absorbImportedQueue(List<ChatMessage> imported) async {
+    if (imported.isEmpty || _disposed) return;
+    final merged = mergeImportedOutbound(
+      local: List<ChatMessage>.from(outboundQueue),
+      imported: imported,
+      delivered: _deliveredUserIds.toSet(),
+      maxAge: trailingRecoveryWindow,
+    );
+    if (merged.length == outboundQueue.length) return;
+    final added = merged.length - outboundQueue.length;
+    outboundQueue
+      ..clear()
+      ..addAll(merged);
+    // Queued bubbles are painted from the queue, not the transcript; leaving a
+    // copy in [entries] would show the message twice.
+    final ids = {for (final m in merged) m.id};
+    entries.removeWhere(
+      (e) => e.messageId != null && ids.contains(e.messageId),
+    );
+    _rebuildToolEntryIndexes();
+    await _persistOutboundQueue();
+    SafeLog.d('absorbed $added imported queued message(s) for $chatId');
+    _notifyUi(immediate: true);
+  }
+
   /// Drop queued messages the host has already recorded.
   ///
   /// `prompt()` on the host writes the user turn to its transcript and acks
@@ -1120,19 +1170,38 @@ class ChatSessionRuntime extends ChangeNotifier {
   void resumeOutboundQueue() {
     if (_disposed || closed || promptInFlight || outboundQueue.isEmpty) return;
     final next = outboundQueue.removeAt(0);
+    _claimTurnForDrain();
     unawaited(_persistOutboundQueue());
     _notifyUi(immediate: true);
     unawaited(() async {
-      await _promoteQueuedMessage(next);
+      final promoted = await _promoteQueuedMessage(next);
       await _runPrompt(
-        next.content,
-        userMessageId: next.id,
-        userCreatedAt: next.createdAt,
+        promoted.content,
+        userMessageId: promoted.id,
+        // The promoted stamp, not the original: the row on this device was
+        // just restamped to sort after the turn that finished, and telling the
+        // host the old clock put the same message somewhere else in the thread
+        // on every other device.
+        userCreatedAt: promoted.createdAt,
         // Not consumed here: a send that fails in transit keeps its claim,
         // so the retry is still forced and reconcile still spares it.
         force: _forceOnRedelivery.contains(next.id),
       );
     }());
+  }
+
+  /// Take the turn before the first `await` of a drain.
+  ///
+  /// Both drains used to pull from the queue and then await, leaving a window
+  /// in which a second drain — or the user pressing send — passed the same
+  /// `promptInFlight` check. Two `session.prompt`s then raced and the host
+  /// refused the loser with "already running", which bounced its message back
+  /// onto the queue for the next sweep to race again. [enqueueOrPrompt] has
+  /// claimed the turn synchronously for the same reason since 0.7.11.
+  void _claimTurnForDrain() {
+    promptInFlight = true;
+    sendingToHost = true;
+    activityLabel = 'Sending to host…';
   }
 
   Future<void> _persistOutboundQueue() async {
@@ -1191,6 +1260,9 @@ class ChatSessionRuntime extends ChangeNotifier {
     closed = false;
     lastError = null;
     reconnecting = false;
+    // A live bridge again: the next drop is a fresh situation, so an unfocused
+    // chat may spend another wake on it if the queue is still not empty.
+    _unfocusedWakeSpent = false;
     // Do NOT clear reconnectAttempts here — attaching is not the same as
     // holding. It is cleared once this bridge has lasted [stableAfter], so
     // a flapping host keeps escalating its backoff and eventually says so
@@ -1436,13 +1508,22 @@ class ChatSessionRuntime extends ChangeNotifier {
   /// ever saw it. Left alone the chat swallows it: sent, never answered, and
   /// never offered again. It goes back on the queue to be re-sent with
   /// `force`, which is honest — the session credited with running it is gone.
+  ///
+  /// Only the trailing run of user bubbles counts. The walk used to stop at
+  /// the first non-empty assistant message and skip everything else on the
+  /// way, so a turn the agent answered with tool calls alone — no text to
+  /// stop on — was invisible, and every question before it was force-resent
+  /// as well. Any progress recorded after a user message means the host did
+  /// receive it.
   Future<void> _reclaimTurnLostWithSession() async {
     final lost = <ChatMessage>[];
     for (var i = entries.length - 1; i >= 0; i--) {
-      final m = entries[i].message;
+      final entry = entries[i];
+      if (entry.tool != null) break;
+      final m = entry.message;
       if (m == null) continue;
-      if (m.role == MessageRole.assistant && m.content.trim().isNotEmpty) break;
-      if (m.role == MessageRole.user) lost.add(m);
+      if (m.role != MessageRole.user) break;
+      lost.add(m);
     }
     if (lost.isEmpty) return;
     var forgot = false;
@@ -1490,9 +1571,7 @@ class ChatSessionRuntime extends ChangeNotifier {
       }
     }
 
-    final durable = _session.transport == AcpTransport.durable;
-    if (durable &&
-        (promptInFlight || _session.isPromptActive || sendingToHost)) {
+    if (promptInFlight || _session.isPromptActive || sendingToHost) {
       // Hand the turn to the host: complete the local await so the UI unlocks,
       // then tear down only the SSH ADSM client channel. Daemon + tmux keep working.
       remoteTurnActive = true;
@@ -1501,8 +1580,8 @@ class ChatSessionRuntime extends ChangeNotifier {
       sendingToHost = false;
       closed = true;
       unawaited(_session.close());
-    } else if (durable && !closed) {
-      // Idle durable session — drop the bridge; reconnect on resume.
+    } else if (!closed) {
+      // Idle session — drop the bridge; reconnect on resume.
       closed = true;
       unawaited(_session.close());
     }
@@ -1564,16 +1643,42 @@ class ChatSessionRuntime extends ChangeNotifier {
     }
   }
 
+  /// Whether an unfocused chat may open one transport to drain its queue.
+  ///
+  /// A background chat normally does not fight for a socket: the host is
+  /// durable and the chat reconnects when it is opened. But a runtime closed
+  /// with something still queued has nothing that will ever send it — every
+  /// drain point needs a live session — so the message sat for days while the
+  /// chat showed it as sent. One attempt covers that; `_unfocusedWakeSpent`
+  /// stops a switched-off host from being dialled forever in the background.
+  bool get _mayWakeUnfocusedToDrain =>
+      !_unfocusedWakeSpent && (outboundQueue.isNotEmpty || _needsRedelivery);
+
+  bool _unfocusedWakeSpent = false;
+
+  /// The retry currently scheduled is that one grant, so its timer lets it
+  /// through even though the chat is still unfocused.
+  bool _unfocusedWakeArmed = false;
+
   void _scheduleReconnect({bool immediate = false}) {
     if (_disposed || _suspended) return;
     // The bridge is down, so it never earned its reset.
     _stabilityTimer?.cancel();
     _stabilityTimer = null;
+    var unfocusedWake = false;
     if (!(shouldAutoReconnect?.call() ?? true)) {
-      reconnecting = false;
-      _dropBusyChromeWithoutBridge();
-      notifyListeners();
-      return;
+      if (!_mayWakeUnfocusedToDrain) {
+        reconnecting = false;
+        _dropBusyChromeWithoutBridge();
+        notifyListeners();
+        return;
+      }
+      unfocusedWake = true;
+      _unfocusedWakeSpent = true;
+      SafeLog.d(
+        'unfocused chat $chatId still holds ${outboundQueue.length} queued '
+        'message(s) — one reconnect to drain them',
+      );
     }
     final factory = sessionFactory;
     if (factory == null) return;
@@ -1604,12 +1709,15 @@ class ChatSessionRuntime extends ChangeNotifier {
     if (lastError != null && isTransientBridgeErrorText(lastError!)) {
       lastError = null;
     }
+    _unfocusedWakeArmed = unfocusedWake;
     notifyListeners();
 
     _retryTimer = Timer(delay, () async {
       _retryTimer = null;
+      final wake = _unfocusedWakeArmed;
+      _unfocusedWakeArmed = false;
       if (_disposed || _suspended) return;
-      if (!(shouldAutoReconnect?.call() ?? true)) {
+      if (!wake && !(shouldAutoReconnect?.call() ?? true)) {
         reconnecting = false;
         _dropBusyChromeWithoutBridge();
         _notifyUi(immediate: true);
@@ -1939,7 +2047,7 @@ class ChatSessionRuntime extends ChangeNotifier {
 
     // Promote first so the bubble never vanishes if cancel/prompt hangs.
     await _persistOutboundQueue();
-    await _promoteQueuedMessage(target);
+    final promoted = await _promoteQueuedMessage(target);
     notifyListeners();
 
     _skipAutoDrain = true;
@@ -1963,9 +2071,10 @@ class ChatSessionRuntime extends ChangeNotifier {
     }
 
     await _runPrompt(
-      target.content,
-      userMessageId: target.id,
-      userCreatedAt: target.createdAt,
+      promoted.content,
+      userMessageId: promoted.id,
+      // See [resumeOutboundQueue]: send the stamp the transcript got.
+      userCreatedAt: promoted.createdAt,
       // Asked for by hand, so it outranks the host's repeat guard — this is
       // the way back if a turn died without answering.
       force: true,
@@ -2003,7 +2112,7 @@ class ChatSessionRuntime extends ChangeNotifier {
     } catch (_) {}
     if (_disposed || _knowsMessage(m.id)) return;
     entries.add(TranscriptEntry.message(m));
-    _trimResidentTranscript();
+    _maybeTrimResident();
     _writesInFlight++;
     try {
       await _db.upsertMessage(m);
@@ -2018,8 +2127,13 @@ class ChatSessionRuntime extends ChangeNotifier {
 
   /// Move a queued message into the visible transcript, stamped *now* so it
   /// sorts after the turn that just finished.
-  Future<void> _promoteQueuedMessage(ChatMessage message) async {
-    if (entries.any((e) => e.messageId == message.id)) return;
+  ///
+  /// Returns the row as stored, so the send can carry the same clock the
+  /// transcript got.
+  Future<ChatMessage> _promoteQueuedMessage(ChatMessage message) async {
+    for (final e in entries) {
+      if (e.messageId == message.id) return e.message ?? message;
+    }
     final stamped = ChatMessage(
       id: message.id,
       chatId: message.chatId,
@@ -2028,7 +2142,7 @@ class ChatSessionRuntime extends ChangeNotifier {
       createdAt: DateTime.now(),
     );
     entries.add(TranscriptEntry.message(stamped));
-    _trimResidentTranscript();
+    _maybeTrimResident();
     _writesInFlight++;
     try {
       await _db.upsertMessage(stamped);
@@ -2039,6 +2153,7 @@ class ChatSessionRuntime extends ChangeNotifier {
       _writesInFlight--;
     }
     notifyListeners();
+    return stamped;
   }
 
   Future<void> _runPrompt(
@@ -2051,7 +2166,9 @@ class ChatSessionRuntime extends ChangeNotifier {
     // session/prompt while the first await is still unwinding.
     final epoch = _promptEpoch;
     final run = _promptTail.then((_) {
-      if (epoch != _promptEpoch) return Future<void>.value();
+      if (epoch != _promptEpoch) {
+        return _abandonSupersededPrompt(userMessageId);
+      }
       return _runPromptBody(
         text,
         userMessageId: userMessageId,
@@ -2061,6 +2178,26 @@ class ChatSessionRuntime extends ChangeNotifier {
     });
     _promptTail = run.catchError((Object _) {});
     return run;
+  }
+
+  /// A prompt that never ran because Force run / reconnect broke the chain.
+  ///
+  /// This used to return silently. The bubble was already in the transcript,
+  /// nothing had been sent, and nothing was left holding the message: the chat
+  /// showed a question the agent never received and never would. Park it so
+  /// the next drain picks it up.
+  ///
+  /// Busy chrome is deliberately untouched — [_breakPromptChain] released the
+  /// claim when it bumped the epoch, and the run that superseded this one owns
+  /// it now.
+  Future<void> _abandonSupersededPrompt(String? userMessageId) async {
+    if (userMessageId == null || _deliveredUserIds.contains(userMessageId)) {
+      return;
+    }
+    SafeLog.d('prompt superseded before it ran — requeued for $chatId');
+    _needsRedelivery = true;
+    await _requeueUndeliveredUser(userMessageId);
+    notifyListeners();
   }
 
   Future<void> _runPromptBody(
@@ -2106,7 +2243,13 @@ class ChatSessionRuntime extends ChangeNotifier {
 
       Object? lastError;
       for (var attempt = 1; attempt <= 3; attempt++) {
-        if (_disposed || closed || epoch != _promptEpoch) return;
+        if (_disposed || closed || epoch != _promptEpoch) {
+          // The transport went away, or Force run took over, between retries.
+          // Returning here dropped the message: its bubble is in the
+          // transcript and no one is holding it any more.
+          if (!_disposed) await _abandonSupersededPrompt(userMessageId);
+          return;
+        }
         try {
           if (attempt > 1) {
             sendingToHost = true;
@@ -2126,15 +2269,8 @@ class ChatSessionRuntime extends ChangeNotifier {
         } catch (e) {
           lastError = e;
           SafeLog.d('prompt delivery attempt $attempt failed', e);
-          final msg = e.toString().toLowerCase();
           final retryable =
-              msg.contains('channel closed') ||
-              msg.contains('timed out') ||
-              msg.contains('timeout') ||
-              msg.contains('adsm write') ||
-              msg.contains('connection') ||
-              msg.contains('socket') ||
-              msg.contains('broken pipe');
+              classifyPromptFailure(e) == PromptFailure.retryable;
           if (agentNeedsReensure(e)) {
             // The worker cannot be reached — reconnect runs agents.ensure
             // again, restating what the app is already holding. See
@@ -2187,7 +2323,9 @@ class ChatSessionRuntime extends ChangeNotifier {
         _rememberDelivered(userMessageId);
       }
 
-      // Legacy ADSM (<0.4.3): prompt() blocked until the full turn finished.
+      // The turn is already over: either it finished while the send was still
+      // in flight (short answers do), or nothing started. Either way whatever
+      // streamed belongs on disk now, because no turn_complete is coming.
       if (!_session.isPromptActive) {
         if (assistantBuffer.trim().isEmpty && thoughtBuffer.trim().isNotEmpty) {
           assistantBuffer = thoughtBuffer;
@@ -2201,7 +2339,7 @@ class ChatSessionRuntime extends ChangeNotifier {
       // Late failure from a session that Force-run / reconnect already replaced.
       if (epoch != _promptEpoch) {
         transportFailed = true;
-      } else if (e.toString().toLowerCase().contains('already running')) {
+      } else if (classifyPromptFailure(e) == PromptFailure.hostBusy) {
         // Host still on the previous turn — park the bubble and wait.
         SafeLog.d('prompt deferred: host still running chat=$chatId');
         remoteTurnActive = true;
@@ -2237,9 +2375,13 @@ class ChatSessionRuntime extends ChangeNotifier {
         }
       }
     } finally {
-      // Superseded by Force run / reconnect — do not touch shared state.
+      // Superseded by Force run / reconnect — do not touch shared state, but
+      // the message still has to go somewhere. Dropping it left a bubble in
+      // the transcript that no queue and no turn was holding.
       final superseded = epoch != _promptEpoch;
-      if (!superseded) {
+      if (superseded) {
+        await _abandonSupersededPrompt(userMessageId);
+      } else {
         sendingToHost = false;
         if (transportFailed) {
           promptInFlight = false;
@@ -2259,7 +2401,7 @@ class ChatSessionRuntime extends ChangeNotifier {
           _armHostBusyWatchdog();
           notifyListeners();
         } else if (!_session.isPromptActive && !remoteTurnActive) {
-          // Legacy turn finished inline, or nothing started.
+          // Turn finished inside the send, or nothing started.
           promptInFlight = false;
           _settleBusyWatchdog();
           notifyListeners();
@@ -2362,25 +2504,20 @@ class ChatSessionRuntime extends ChangeNotifier {
         ? const Duration(days: 1)
         : DateTime.now().difference(_lastHostActivityAt!);
 
-    final durable = _session.transport == AcpTransport.durable;
-    // Mid-turn assistant text ("let me check…") is normal before more tools.
-    // Only treat leftover in_progress rows as stale quickly on non-durable
-    // bridges; on ADSM, ask the host before clearing busy chrome.
+    // Mid-turn assistant text ("let me check…") is normal before more tools,
+    // so a leftover in_progress row is given minutes, not seconds: ADSM is
+    // asked about the host before any busy chrome is cleared.
     final answered = _turnHasAssistantReply;
-    final toolStaleAfter = durable
-        ? (answered ? const Duration(minutes: 2) : const Duration(minutes: 3))
-        : (answered
-              ? const Duration(seconds: 25)
-              : const Duration(seconds: 45));
-    final promptStaleAfter = durable
-        ? (answered ? const Duration(minutes: 3) : const Duration(minutes: 4))
-        : (answered
-              ? const Duration(seconds: 40)
-              : const Duration(seconds: 90));
+    final toolStaleAfter = answered
+        ? const Duration(minutes: 2)
+        : const Duration(minutes: 3);
+    final promptStaleAfter = answered
+        ? const Duration(minutes: 3)
+        : const Duration(minutes: 4);
 
-    // Durable: host status is authoritative when we can reach ADSM. A failed
-    // poll must not keep recycling a stale "running" forever (VPN off, etc.).
-    if (durable && _session is AdsmSession) {
+    // Host status is authoritative when we can reach ADSM. A failed poll must
+    // not keep recycling a stale "running" forever (VPN off, etc.).
+    if (_session is AdsmSession) {
       final adsm = _session as AdsmSession;
       if (!adsm.bridgeClient.isOpen) {
         if (silentFor >= const Duration(seconds: 35)) {
@@ -3045,7 +3182,7 @@ class ChatSessionRuntime extends ChangeNotifier {
       createdAt: DateTime.now(),
     );
     entries.add(TranscriptEntry.message(message));
-    _trimResidentTranscript();
+    _maybeTrimResident();
     _writesInFlight++;
     try {
       await _db.insertMessage(message);
@@ -3067,14 +3204,17 @@ class ChatSessionRuntime extends ChangeNotifier {
       return;
     }
     final next = outboundQueue.removeAt(0);
+    _claimTurnForDrain();
     unawaited(_persistOutboundQueue());
     notifyListeners();
     unawaited(() async {
-      await _promoteQueuedMessage(next);
+      final promoted = await _promoteQueuedMessage(next);
       await _runPrompt(
-        next.content,
-        userMessageId: next.id,
-        userCreatedAt: next.createdAt,
+        promoted.content,
+        userMessageId: promoted.id,
+        // See [resumeOutboundQueue]: the host must be told the stamp this
+        // device wrote, or the bubble sorts differently on other devices.
+        userCreatedAt: promoted.createdAt,
         force: _forceOnRedelivery.contains(next.id),
       );
     }());
@@ -3097,7 +3237,7 @@ class ChatSessionRuntime extends ChangeNotifier {
       createdAt: DateTime.now(),
     );
     entries.add(TranscriptEntry.message(message));
-    _trimResidentTranscript();
+    _maybeTrimResident();
     _writesInFlight++;
     try {
       await _db.insertMessage(message);
@@ -3159,7 +3299,7 @@ class ChatSessionRuntime extends ChangeNotifier {
       entries[index] = TranscriptEntry.message(message);
     } else {
       entries.add(TranscriptEntry.message(message));
-      _trimResidentTranscript();
+      _maybeTrimResident();
     }
   }
 
@@ -3438,7 +3578,7 @@ class ChatSessionRuntime extends ChangeNotifier {
 
   Future<void> appendUserMessage(ChatMessage message) async {
     entries.add(TranscriptEntry.message(message));
-    _trimResidentTranscript();
+    _maybeTrimResident();
     await _db.insertMessage(message);
     onLocalChange?.call(chatId);
     _notifyUi(immediate: true);

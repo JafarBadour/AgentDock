@@ -35,14 +35,54 @@ export 'adsm_version.dart';
 /// fresh exclusive SSH per agent exhausts sshd channels (especially via
 /// ProxyJump) and surfaces as `SSHChannelOpenError(...: open failed)`.
 class AdsmBridgePool {
-  AdsmBridgePool(this._ssh);
+  AdsmBridgePool(SshService ssh) : _ssh = ssh, openBridge = null;
 
-  final SshService _ssh;
+  /// A pool with no SSH behind it, so the refcount and retry rules can be
+  /// exercised without a host on the other end.
+  @visibleForTesting
+  AdsmBridgePool.forTesting({required this.openBridge}) : _ssh = null;
+
+  /// How many fresh logins one [acquire] will spend on a host before it gives
+  /// up and says so.
+  ///
+  /// Every lap is a full SSH login — two for a jumped host, because the
+  /// bastion is dialled as well. The loop used to be `while (true)` with no
+  /// delay and no ceiling, so a host that accepts a connection and drops it
+  /// straight away (sshd `MaxSessions`, a daemon that exits at startup) turned
+  /// opening one chat into a login storm against the bastion.
+  @visibleForTesting
+  static int maxAcquireLogins = 3;
+
+  /// Quiet period after a bridge came back already closed.
+  ///
+  /// Held per host rather than per caller, so it also covers the waiters that
+  /// were sharing that connect: each of them used to wake up, see a dead
+  /// client, and immediately open its own replacement.
+  @visibleForTesting
+  static Duration acquireRetryDelay = const Duration(milliseconds: 500);
+
+  final SshService? _ssh;
+
+  /// Stands in for [AdsmClient.connect]; set only by [AdsmBridgePool.forTesting].
+  @visibleForTesting
+  final Future<AdsmClient> Function(Host host)? openBridge;
+
   final Map<String, _AdsmBridgeEntry> _entries = {};
   final Map<String, Future<AdsmClient>> _connecting = {};
 
-  /// Borrow the shared bridge for [host]. Pair with [release].
+  /// Earliest moment a new login for this host is allowed; see
+  /// [acquireRetryDelay].
+  final Map<String, DateTime> _nextAcquireAt = {};
+
+  Future<AdsmClient> _open(Host host) {
+    final override = openBridge;
+    if (override != null) return override(host);
+    return AdsmClient.connect(_ssh!, host);
+  }
+
+  /// Borrow the shared bridge for [host]. Pair with [releaseClient].
   Future<AdsmClient> acquire(Host host) async {
+    var logins = 0;
     while (true) {
       final existing = _entries[host.id];
       if (existing != null && existing.client.isOpen) {
@@ -55,10 +95,25 @@ class AdsmBridgePool {
 
       var inflight = _connecting[host.id];
       if (inflight == null) {
+        if (logins >= maxAcquireLogins) {
+          throw StateError(
+            'ADSM bridge for ${host.alias} would not stay open '
+            '($logins attempts)',
+          );
+        }
+        final notBefore = _nextAcquireAt[host.id];
+        final now = DateTime.now();
+        if (notBefore != null && notBefore.isAfter(now)) {
+          await Future<void>.delayed(notBefore.difference(now));
+          // Someone who shared the dead connect may have landed a good bridge
+          // while we held off; take theirs instead of opening another.
+          continue;
+        }
+        logins++;
         late final Future<AdsmClient> created;
         created = () async {
           try {
-            return await AdsmClient.connect(_ssh, host);
+            return await _open(host);
           } finally {
             if (identical(_connecting[host.id], created)) {
               _connecting.remove(host.id);
@@ -71,9 +126,11 @@ class AdsmBridgePool {
 
       final client = await inflight;
       if (!client.isOpen) {
-        // Stale connect — loop and open a fresh one.
+        // Stale connect — hold this host off briefly, then open a fresh one.
+        _nextAcquireAt[host.id] = DateTime.now().add(acquireRetryDelay);
         continue;
       }
+      _nextAcquireAt.remove(host.id);
       final entry = _entries.putIfAbsent(host.id, () {
         unawaited(
           client.done.whenComplete(() {
@@ -129,6 +186,97 @@ class _AdsmBridgeEntry {
 
   final AdsmClient client;
   int refs = 0;
+}
+
+/// An `error` body returned by the host for one of our requests.
+///
+/// Carries the decoded payload so callers can branch on a machine-readable
+/// code instead of the prose. [toString] is byte-for-byte what the plain
+/// `Exception(error.toString())` used to produce, because a long tail of
+/// guards (`agentNeedsReensure`, `isTransientBridgeError`,
+/// `isAcpSessionGoneText`) still matches on the text.
+class AdsmRpcError implements Exception {
+  AdsmRpcError(this.payload);
+
+  /// Whatever sat under `error` — `{code, message, data?}` from
+  /// `protocol.err`, or a bare string from an older daemon.
+  final Object? payload;
+
+  /// The daemon's message, if it gave one.
+  String? get message {
+    final body = payload;
+    if (body is Map) return body['message']?.toString();
+    return payload?.toString();
+  }
+
+  @override
+  String toString() => 'Exception: $payload';
+}
+
+/// Symbolic failure code from an ADSM error payload, if it carries one.
+///
+/// Today's daemon answers in the JSON-RPC shape `{code: -32603, message: …}`,
+/// where `code` is a transport-level *number* that says nothing about why a
+/// prompt failed; a symbolic code (`"agent_busy"`), under `code` or
+/// `data.code`, is what the classifiers want. Numbers are ignored so the
+/// message text still decides until the host starts sending one.
+String? adsmErrorCode(Object? error) {
+  Object? body = error is AdsmRpcError ? error.payload : null;
+  if (body is! Map) return null;
+  Object? code = body['code'];
+  if (code is! String || int.tryParse(code) != null) {
+    final data = body['data'];
+    code = data is Map ? data['code'] : null;
+  }
+  if (code is! String) return null;
+  final trimmed = code.trim();
+  if (trimmed.isEmpty || int.tryParse(trimmed) != null) return null;
+  return trimmed.toLowerCase();
+}
+
+/// What a failed `session.prompt` means for the outbound queue.
+enum PromptFailure {
+  /// The host is still on the previous turn. Park the message and wait —
+  /// retrying now just collects the same refusal.
+  hostBusy,
+
+  /// Transport-level; the same send is worth another attempt.
+  retryable,
+
+  /// Anything else: surface it and leave the message queued.
+  fatal,
+}
+
+/// Classify a delivery failure, preferring a structured code over prose.
+///
+/// Whether a user's message is parked-and-kept or reported as a failed send
+/// hung entirely on English substrings of the daemon's wording. Reword one
+/// message on the host and "the host is busy, hold the bubble" silently
+/// becomes "delivery failed" — with the working chrome torn down mid-turn.
+/// The code is read first so that stops being true the day the host sends
+/// one; until then the substring match is still the only answer available.
+PromptFailure classifyPromptFailure(Object error) {
+  switch (adsmErrorCode(error)) {
+    case 'agent_busy':
+    case 'already_running':
+      return PromptFailure.hostBusy;
+    case 'channel_closed':
+    case 'timeout':
+    case 'transport':
+      return PromptFailure.retryable;
+  }
+  final msg = error.toString().toLowerCase();
+  if (msg.contains('already running')) return PromptFailure.hostBusy;
+  if (msg.contains('channel closed') ||
+      msg.contains('timed out') ||
+      msg.contains('timeout') ||
+      msg.contains('adsm write') ||
+      msg.contains('connection') ||
+      msg.contains('socket') ||
+      msg.contains('broken pipe')) {
+    return PromptFailure.retryable;
+  }
+  return PromptFailure.fatal;
 }
 
 /// `turnId:seq` for a streamed ADSM chunk, or null from hosts before 0.6.0.
@@ -194,23 +342,36 @@ ChatMessage? adsmNoticeMessage(Map<String, dynamic> params) {
 
 /// NDJSON control client for the host ADSM daemon (`agentdock-adsm client`).
 class AdsmClient {
-  AdsmClient._ssh(this._sshClient, this._session) : _process = null;
+  AdsmClient._ssh(this._sshClient, this._session)
+    : _process = null,
+      _testStdin = null;
 
-  AdsmClient._local(this._process) : _sshClient = null, _session = null;
-
-  /// Client over raw byte streams, for exercising NDJSON ingestion in tests.
-  @visibleForTesting
-  AdsmClient.overStreams(Stream<List<int>> stdout, Stream<List<int>> stderr)
+  AdsmClient._local(this._process)
     : _sshClient = null,
       _session = null,
-      _process = null,
-      _testStdout = stdout,
-      _testStderr = stderr {
+      _testStdin = null;
+
+  /// Client over raw byte streams, for exercising NDJSON ingestion in tests.
+  ///
+  /// Requests written by the test's own calls go to [stdin], or nowhere when
+  /// the test only cares about what comes back.
+  @visibleForTesting
+  AdsmClient.overStreams(
+    Stream<List<int>> stdout,
+    Stream<List<int>> stderr, {
+    void Function(List<int> data)? stdin,
+  }) : _sshClient = null,
+       _session = null,
+       _process = null,
+       _testStdout = stdout,
+       _testStderr = stderr,
+       _testStdin = stdin ?? ((_) {}) {
     _listen();
   }
 
   Stream<List<int>>? _testStdout;
   Stream<List<int>>? _testStderr;
+  final void Function(List<int> data)? _testStdin;
 
   /// Dedicated SSH connection — not pooled, so periodic pool health checks
   /// cannot tear down a long-lived ADSM bridge mid-turn.
@@ -226,7 +387,11 @@ class AdsmClient {
   /// Complete NDJSON lines waiting to be handled, plus the partial tail of
   /// the last chunk. Splitting per chunk keeps ingestion O(n): the old
   /// StringBuffer scan re-copied the whole backlog for every line.
-  final _lines = Queue<String>();
+  ///
+  /// Replies are queued apart from notifications so a request cannot wait
+  /// behind a turn's worth of tool frames; see [_drainStdout].
+  final _responses = Queue<String>();
+  final _notifications = Queue<String>();
   final _partial = StringBuffer();
   StreamSubscription<List<int>>? _sub;
   bool _open = true;
@@ -237,6 +402,11 @@ class AdsmClient {
   StreamSubscription? _stderrSub;
 
   void _writeStdin(List<int> data) {
+    final test = _testStdin;
+    if (test != null) {
+      test(data);
+      return;
+    }
     final process = _process;
     if (process != null) {
       process.stdin.add(data);
@@ -246,6 +416,7 @@ class AdsmClient {
   }
 
   Future<void> _closeStdin() async {
+    if (_testStdin != null) return;
     final process = _process;
     if (process != null) {
       await process.stdin.close();
@@ -348,6 +519,15 @@ fi
       },
       onError: (Object e) {
         SafeLog.d('ADSM stdout error', e);
+        // A stdout error is the end of this bridge just as much as onDone is.
+        // Failing only the pending requests left the client advertising
+        // `isOpen`, so the pool kept handing it to new chats, every request on
+        // it timed out, and `done` never completed — nothing ever reconnected.
+        _open = false;
+        if (!_events.isClosed) {
+          _events.add({'method': 'closed'});
+        }
+        if (!_done.isCompleted) _done.complete();
         _failAll(e);
       },
       onDone: () {
@@ -373,10 +553,35 @@ fi
       _partial.write(chunk.substring(start, nl));
       final line = _partial.toString().trim();
       _partial.clear();
-      if (line.isNotEmpty) _lines.add(line);
+      if (line.isNotEmpty) _enqueueLine(line);
       start = nl + 1;
     }
     if (start < chunk.length) _partial.write(chunk.substring(start));
+  }
+
+  /// Park a line on the queue it belongs to; see [_drainStdout].
+  void _enqueueLine(String line) {
+    if (_pending.isNotEmpty && looksLikeRpcResponse(line)) {
+      _responses.add(line);
+      return;
+    }
+    _notifications.add(line);
+  }
+
+  /// Cheap "this answers a request we are waiting on" probe.
+  ///
+  /// Decoding first is exactly the cost being avoided: the point is to let a
+  /// small `agents.list` reply overtake a queue of 150 KB tool frames, not to
+  /// parse them sooner. The daemon writes replies id-first (`protocol.ok` /
+  /// `protocol.err`) and every notification carries `method`, so the answer is
+  /// in the first few dozen bytes. Anything not clearly a reply keeps its
+  /// place in notification order.
+  @visibleForTesting
+  static bool looksLikeRpcResponse(String line) {
+    if (!line.startsWith('{"id"')) return false;
+    final head = line.length > 64 ? line.substring(0, 64) : line;
+    if (head.contains('"method"')) return false;
+    return head.contains('"result"') || head.contains('"error"');
   }
 
   /// Lines above this are decoded in a worker isolate: a 150 KB tool payload
@@ -385,13 +590,23 @@ fi
 
   /// Handle queued NDJSON off the critical path in batches so a tool-spam
   /// burst cannot freeze scrolling / panel switches on the UI isolate.
+  ///
+  /// RPC replies go first. One connection carries both the chat's event
+  /// stream and every request on this host, and dispatch here is serial: a
+  /// turn spraying 150 KB tool frames (each decoded in a worker isolate, with
+  /// a yield between batches) pushed the 8 s `agents.list` status poll past
+  /// its timeout. Two such misses close the bridge, so every chat on the host
+  /// reconnects — because the agent was busy. Notifications keep their order
+  /// relative to each other.
   Future<void> _drainStdout() async {
     if (_drainingStdout) return;
     _drainingStdout = true;
     try {
       var processed = 0;
-      while (_lines.isNotEmpty) {
-        final line = _lines.removeFirst();
+      while (_responses.isNotEmpty || _notifications.isNotEmpty) {
+        final line = _responses.isNotEmpty
+            ? _responses.removeFirst()
+            : _notifications.removeFirst();
         await _onLine(line);
         processed++;
         // Yield between batches so Flutter frames interleave with ingestion.
@@ -402,7 +617,9 @@ fi
       }
     } finally {
       _drainingStdout = false;
-      if (_lines.isNotEmpty) unawaited(_drainStdout());
+      if (_responses.isNotEmpty || _notifications.isNotEmpty) {
+        unawaited(_drainStdout());
+      }
     }
   }
 
@@ -439,7 +656,7 @@ fi
         final c = _pending.remove(id);
         if (c == null || c.isCompleted) return;
         if (msg['error'] != null) {
-          c.completeError(Exception(msg['error'].toString()));
+          c.completeError(AdsmRpcError(msg['error']));
         } else {
           final result = msg['result'];
           c.complete(
@@ -627,12 +844,28 @@ enum PromptReplyKind {
 
   /// Pre-0.4.3 host: the RPC blocked until the whole turn was done.
   legacyTurnFinished,
+
+  /// The reply says nothing we recognise. Not a delivery.
+  unrecognised,
 }
+
+/// Fields a pre-0.4.3 host's blocking reply carried: it handed back the ACP
+/// `session/prompt` result, whose one universal member is the stop reason.
+const _legacyTurnFinishedKeys = {'stopReason', 'stop_reason'};
 
 PromptReplyKind classifyPromptReply(Map<String, dynamic> reply) {
   if (reply['accepted'] == true) return PromptReplyKind.accepted;
   if (reply['duplicate'] == true) return PromptReplyKind.alreadyRun;
-  return PromptReplyKind.legacyTurnFinished;
+  // "Turn already finished" used to be the default, so any reply shape the
+  // app did not understand — a newer daemon, a truncated frame, a relayed
+  // answer meant for something else — was read as a completed turn and the
+  // user's message was marked delivered. Nothing was ever sent. The legacy
+  // case now has to say so explicitly; everything else is a failed delivery
+  // and keeps its place in the queue.
+  if (_legacyTurnFinishedKeys.any(reply.containsKey)) {
+    return PromptReplyKind.legacyTurnFinished;
+  }
+  return PromptReplyKind.unrecognised;
 }
 
 /// Whether the refusing host is still working on a turn — the difference
@@ -664,6 +897,21 @@ class AdsmSession implements AgentSession {
     AdsmBridgePool? bridgePool,
   }) : _client = client,
        _bridgePool = bridgePool;
+
+  /// A session over an already-open bridge, so lifecycle rules (refcounts,
+  /// close ordering) can be exercised without a host on the other end.
+  @visibleForTesting
+  factory AdsmSession.forTesting({
+    required Host host,
+    required String chatId,
+    required AdsmClient client,
+    AdsmBridgePool? bridgePool,
+  }) => AdsmSession._(
+    host: host,
+    chatId: chatId,
+    client: client,
+    bridgePool: bridgePool,
+  );
 
   final Host host;
   final String chatId;
@@ -1028,7 +1276,12 @@ class AdsmSession implements AgentSession {
       await session._eventSub?.cancel();
       session._eventSub = null;
       if (pool != null) {
-        await pool.release(host.id);
+        // Hand back the bridge we borrowed, not whichever one the pool holds
+        // now: a failed ensure often means the bridge died, and a reconnect
+        // may already have replaced it. Releasing by host id decremented the
+        // *new* bridge to zero refs and closed it out from under the chats
+        // that had just attached to it.
+        await pool.releaseClient(host.id, client);
       } else {
         try {
           await client.close();
@@ -1420,6 +1673,12 @@ class AdsmSession implements AgentSession {
           }
         case PromptReplyKind.legacyTurnFinished:
           _finishPrompt();
+        case PromptReplyKind.unrecognised:
+          _finishPrompt();
+          throw StateError(
+            'ADSM session.prompt reply not understood '
+            '(keys: ${result.keys.join(', ')})',
+          );
       }
     } catch (e) {
       // Host mid-turn / transport errors — do not fake a delivery ack.
@@ -1546,7 +1805,12 @@ class AdsmSession implements AgentSession {
     _finishPrompt();
     final pool = _bridgePool;
     if (pool != null) {
-      await pool.release(host.id);
+      // Only the bridge this session borrowed. `replaceSession` closes the old
+      // session *after* the reconnect has acquired a fresh bridge, so releasing
+      // by host id dropped the new one to zero refs and closed it — the chat
+      // reconnected, worked for a moment, and died again. The flap repeated for
+      // as long as the host kept dropping sessions.
+      await pool.releaseClient(host.id, _client);
     } else {
       try {
         await _client.close();
