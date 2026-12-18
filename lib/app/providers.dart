@@ -603,6 +603,9 @@ class ActiveAcpSessions extends StateNotifier<Map<String, ChatSessionRuntime>> {
       },
     );
     await runtime.restoreOutboundQueue();
+    // Before any recovery can run: without it the first connect of a launch
+    // re-sends the last message the host already answered.
+    await runtime.restoreDeliveredUserIds();
     final page = await _db.listRecentMessagesByBytes(
       chatId,
       maxBytes: kTranscriptChunkBytes,

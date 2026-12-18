@@ -14,6 +14,7 @@ import 'package:agentplantation/data/models/chat_message.dart';
 import 'package:agentplantation/data/models/host.dart';
 import 'package:agentplantation/data/models/prompt_image.dart';
 import 'package:agentplantation/data/models/repo.dart';
+import 'package:agentplantation/data/models/tool_call_state.dart';
 import 'package:agentplantation/services/adsm_client.dart';
 import 'package:agentplantation/services/agent_session.dart';
 import 'package:agentplantation/services/chat_session_runtime.dart';
@@ -26,6 +27,16 @@ class _RecordingSession implements AgentSession {
   final _updates = StreamController<AcpUpdate>.broadcast();
   final List<String> prompts = [];
   final List<bool> forced = [];
+
+  /// Refuse the next prompt as a repeat, emitting the update from inside
+  /// `prompt()` exactly as [AdsmSession] does — the ordering is the bug.
+  bool refuseAsDuplicate = false;
+
+  /// With [refuseAsDuplicate]: the host is still on a turn, so the prompt
+  /// stays open the way [AdsmSession] leaves it (no `_finishPrompt`).
+  bool hostStillRunning = false;
+
+  bool _promptActive = false;
 
   void emit(AcpUpdate update) => _updates.add(update);
 
@@ -58,7 +69,7 @@ class _RecordingSession implements AgentSession {
       const AcpAgentCapabilities(loadSession: true);
 
   @override
-  bool get isPromptActive => false;
+  bool get isPromptActive => _promptActive;
 
   @override
   bool get resumedInPlace => true;
@@ -76,6 +87,10 @@ class _RecordingSession implements AgentSession {
   }) async {
     prompts.add(text);
     forced.add(force);
+    if (refuseAsDuplicate) {
+      _promptActive = hostStillRunning;
+      _updates.add(AcpUpdate.promptDuplicate(userMessageId ?? ''));
+    }
   }
 
   @override
@@ -396,6 +411,192 @@ void main() {
       expect(runtime.remoteTurnActive, isFalse);
       expect(runtime.sendingToHost, isFalse);
       expect(runtime.activityLabel, isNull);
+      expect(runtime.deliveryError, isNull);
+
+      await runtime.disposeRuntime();
+    });
+
+    // The refusal comes back from inside `prompt()`, so the handler clearing
+    // the busy chrome ran *before* the send path reached its "delivered —
+    // keep Thinking" tail and set the flags straight back. It also cancelled
+    // the watchdog on its way past, so nothing was left to notice and the
+    // chat sat on Working for as long as the app stayed open.
+    test('does not go back to looking busy after the refusal', () async {
+      final db = await _dbWithChat();
+      final session = _RecordingSession()..refuseAsDuplicate = true;
+      final runtime = ChatSessionRuntime(
+        chatId: 'chat',
+        session: session,
+        db: db,
+      );
+      runtime.startListening();
+      await runtime.appendUserMessage(
+        ChatMessage(
+          id: 'm-1',
+          chatId: 'chat',
+          role: MessageRole.user,
+          content: 'where are we?',
+          createdAt: DateTime.now().subtract(const Duration(minutes: 5)),
+        ),
+      );
+
+      await runtime.recoverTrailingUserPromptIfStuck();
+      await Future<void>.delayed(const Duration(milliseconds: 150));
+
+      expect(session.prompts, ['where are we?']);
+      expect(
+        runtime.isWorking,
+        isFalse,
+        reason: 'the host refused it — no turn is coming',
+      );
+      expect(runtime.activityLabel, isNull);
+
+      await runtime.disposeRuntime();
+    });
+
+    // Suppressing the chrome is scoped to the send that was refused; the
+    // next message is a real turn and has to look like one.
+    test('a later message still shows as working', () async {
+      final db = await _dbWithChat();
+      final session = _RecordingSession()..refuseAsDuplicate = true;
+      final runtime = ChatSessionRuntime(
+        chatId: 'chat',
+        session: session,
+        db: db,
+      );
+      runtime.startListening();
+      await runtime.appendUserMessage(
+        ChatMessage(
+          id: 'm-1',
+          chatId: 'chat',
+          role: MessageRole.user,
+          content: 'where are we?',
+          createdAt: DateTime.now().subtract(const Duration(minutes: 5)),
+        ),
+      );
+      await runtime.recoverTrailingUserPromptIfStuck();
+      await Future<void>.delayed(const Duration(milliseconds: 150));
+      expect(runtime.isWorking, isFalse);
+
+      session.refuseAsDuplicate = false;
+      await runtime.prompt('and now?');
+      await Future<void>.delayed(const Duration(milliseconds: 150));
+
+      expect(session.prompts, ['where are we?', 'and now?']);
+      expect(runtime.isWorking, isTrue);
+
+      await runtime.disposeRuntime();
+    });
+
+    // A tool row the host never closed keeps the chat reading as busy on its
+    // own. Cancelling the watchdog on the way past then leaves nothing to
+    // notice, which is "Agent is busy" with an idle host behind it.
+    test('keeps a watchdog while a tool row is still open', () async {
+      final db = await _dbWithChat();
+      await db.setOutboundQueue('chat', [_queued()]);
+      final session = _RecordingSession()..refuseAsDuplicate = true;
+      final runtime = ChatSessionRuntime(
+        chatId: 'chat',
+        session: session,
+        db: db,
+      );
+      runtime.startListening();
+      await runtime.restoreOutboundQueue();
+      session.emit(
+        AcpUpdate.toolCall(
+          const ToolCallState(toolCallId: 't-1', title: 'Polling…'),
+        ),
+      );
+      // Active tool writes are debounced before they land.
+      await Future<void>.delayed(const Duration(milliseconds: 500));
+      expect(runtime.hasActiveTools, isTrue, reason: 'the host never closed it');
+
+      await runtime.forceRun(messageId: 'queued-1');
+      await Future<void>.delayed(const Duration(milliseconds: 150));
+
+      expect(runtime.isWorking, isTrue, reason: 'the tool is still open');
+      expect(
+        runtime.hasBusyWatchdog,
+        isTrue,
+        reason: 'still busy, so something must be watching',
+      );
+
+      await runtime.disposeRuntime();
+    });
+
+    // The host refusing a repeat still costs a visible send: the message goes
+    // out again, the chat locks on "Agent is busy", and the device spends a
+    // round trip to be told what it already knew. The device has to remember
+    // across launches, which is the one time an in-memory list is empty.
+    test('is not sent again after the app restarts', () async {
+      final db = await _dbWithChat();
+      final sent = ChatMessage(
+        id: 'm-1',
+        chatId: 'chat',
+        role: MessageRole.user,
+        content: 'where are we?',
+        createdAt: DateTime.now().subtract(const Duration(minutes: 5)),
+      );
+
+      final first = _RecordingSession();
+      final before = ChatSessionRuntime(
+        chatId: 'chat',
+        session: first,
+        db: db,
+      );
+      before.startListening();
+      await before.appendUserMessage(sent);
+      await before.recoverTrailingUserPromptIfStuck();
+      await Future<void>.delayed(const Duration(milliseconds: 150));
+      expect(first.prompts, ['where are we?'], reason: 'nothing knew it yet');
+      await before.disposeRuntime();
+
+      // Relaunch: a brand new runtime over the same database.
+      final second = _RecordingSession();
+      final after = ChatSessionRuntime(
+        chatId: 'chat',
+        session: second,
+        db: db,
+      );
+      after.startListening();
+      await after.restoreDeliveredUserIds();
+      await after.hydrateFromMessagesAsync([sent]);
+
+      await after.recoverTrailingUserPromptIfStuck();
+      await Future<void>.delayed(const Duration(milliseconds: 150));
+
+      expect(
+        second.prompts,
+        isEmpty,
+        reason: 'this device already handed it over',
+      );
+      expect(after.isWorking, isFalse);
+      expect(after.deliveryError, isNull);
+
+      await after.disposeRuntime();
+    });
+
+    // The refusal can also say the host is mid-turn on that very message —
+    // then the chat is right to stay busy, and the turn's own events will end
+    // it. It must still have a watchdog, in case they never arrive.
+    test('stays busy, and watched, while the host is still on it', () async {
+      final db = await _dbWithChat();
+      final session = _RecordingSession()
+        ..refuseAsDuplicate = true
+        ..hostStillRunning = true;
+      final runtime = ChatSessionRuntime(
+        chatId: 'chat',
+        session: session,
+        db: db,
+      );
+      runtime.startListening();
+
+      await runtime.prompt('where are we?');
+      await Future<void>.delayed(const Duration(milliseconds: 150));
+
+      expect(session.prompts, ['where are we?']);
+      expect(runtime.isWorking, isTrue, reason: 'the host said running');
+      expect(runtime.hasBusyWatchdog, isTrue);
       expect(runtime.deliveryError, isNull);
 
       await runtime.disposeRuntime();

@@ -59,7 +59,7 @@ class AppDatabase {
         );
     return openDatabase(
       path,
-      version: 22,
+      version: 23,
       onConfigure: (db) async {
         await db.execute('PRAGMA foreign_keys = ON');
       },
@@ -103,6 +103,7 @@ CREATE TABLE chats (
   files_changed INTEGER NOT NULL DEFAULT 0,
   code_delta_day TEXT,
   outbound_queue TEXT,
+  delivered_user_ids TEXT,
   status TEXT NOT NULL,
   sort_order INTEGER NOT NULL DEFAULT 0,
   title_updated_at TEXT,
@@ -297,6 +298,14 @@ AND (
         }
         if (oldVersion < 22) {
           await _createArchonTables(db);
+        }
+        if (oldVersion < 23) {
+          await _addColumnIfMissing(
+            db,
+            table: 'chats',
+            column: 'delivered_user_ids',
+            sql: 'ALTER TABLE chats ADD COLUMN delivered_user_ids TEXT',
+          );
         }
       },
     );
@@ -903,7 +912,12 @@ CREATE TABLE IF NOT EXISTS skill_host_links (
     // snapshot rewind the read watermark or wipe the outbound queue.
     final existing = await db.query(
       'chats',
-      columns: ['last_read_at', 'outbound_queue', 'last_auto_number'],
+      columns: [
+        'last_read_at',
+        'outbound_queue',
+        'delivered_user_ids',
+        'last_auto_number',
+      ],
       where: 'id = ?',
       whereArgs: [chat.id],
     );
@@ -915,6 +929,7 @@ CREATE TABLE IF NOT EXISTS skill_host_links (
         row['last_read_at'] = current;
       }
       row['outbound_queue'] = existing.first['outbound_queue'];
+      row['delivered_user_ids'] = existing.first['delivered_user_ids'];
       // Keep the automation badge unless this write explicitly sets one.
       if (row['last_auto_number'] == null) {
         row['last_auto_number'] = existing.first['last_auto_number'];
@@ -956,6 +971,42 @@ CREATE TABLE IF NOT EXISTS skill_host_links (
           .whereType<Map>()
           .map((m) => ChatMessage.fromMap(Map<String, Object?>.from(m)))
           .toList();
+    } catch (_) {
+      return const [];
+    }
+  }
+
+  /// Ids of user messages this device has handed to the host for [chatId].
+  ///
+  /// Durable on purpose: an in-memory record is empty on every launch, so the
+  /// reconnect recovery re-sent the last message and the agent answered it
+  /// again. Newest last; the caller bounds the list.
+  Future<void> setDeliveredUserIds(String chatId, List<String> ids) async {
+    final db = await database;
+    await db.update(
+      'chats',
+      {'delivered_user_ids': ids.isEmpty ? null : jsonEncode(ids)},
+      where: 'id = ?',
+      whereArgs: [chatId],
+    );
+  }
+
+  Future<List<String>> getDeliveredUserIds(String chatId) async {
+    final db = await database;
+    final rows = await db.query(
+      'chats',
+      columns: ['delivered_user_ids'],
+      where: 'id = ?',
+      whereArgs: [chatId],
+      limit: 1,
+    );
+    if (rows.isEmpty) return const [];
+    final raw = rows.first['delivered_user_ids'] as String?;
+    if (raw == null || raw.isEmpty) return const [];
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is! List) return const [];
+      return decoded.whereType<String>().toList();
     } catch (_) {
       return const [];
     }
