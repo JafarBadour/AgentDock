@@ -56,3 +56,15 @@ agentdock-adsm status
 
 ADSM is the host session manager: one daemon owns all durable agent workers.
 The phone talks only to ADSM over SSH (`agentdock-adsm client`).
+
+This script names the modules it fetches by hand, which is how it drifted to 10
+of 14 — the installed package then raised `ImportError` on `diag`, `transport`,
+`images` or `winproc`, and `ensure-running` reported a daemon that never
+started. `test/adsm_version_sync_test.dart` now pins that loop against
+`host/adsm/*.py`, alongside the app's asset list and its upload list
+(`_bundledAdsmFiles`). Add a module to `host/adsm/` and all four have to learn
+about it; the test says which one did not.
+
+When the app cannot upload ADSM from its own assets it curls this script
+instead, so a module missing here is a host that cannot be provisioned at all —
+not just one that misses a feature.

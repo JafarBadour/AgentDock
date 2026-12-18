@@ -13,9 +13,59 @@ env:
   FLUTTER_VERSION: '3.47.5'
 
 jobs:
+  # A tag used to publish artifacts without anything having analyzed or tested
+  # the code it was cut from. Everything below needs this.
+  ci:
+    name: CI
+    uses: ./.github/workflows/ci.yml
+
+  version:
+    name: Resolve version
+    needs: ci
+    runs-on: ubuntu-latest
+    outputs:
+      build-name: ${{ steps.v.outputs.build-name }}
+      build-number: ${{ steps.v.outputs.build-number }}
+      slug: ${{ steps.v.outputs.slug }}
+    steps:
+      - uses: actions/checkout@v4
+      # Every artifact shipped so far said 0.1.0+1 — pubspec's `version:` line,
+      # untouched across four tags — so an APK's versionCode was always 1 and no
+      # install could tell which build it was. The tag is the version now.
+      - id: v
+        run: |
+          set -euo pipefail
+          case "$GITHUB_REF" in
+            refs/tags/v*)
+              name="${GITHUB_REF#refs/tags/v}"
+              if ! [[ "$name" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+                echo "::error::Tag $GITHUB_REF is not vX.Y.Z, and" \
+                  "--build-name only accepts x.y.z. Re-tag."
+                exit 1
+              fi
+              ;;
+            *)
+              # workflow_dispatch on a branch: no tag to read, so fall back to
+              # pubspec and let the build number say which run produced it.
+              name="$(sed -nE 's/^version: *([0-9]+\.[0-9]+\.[0-9]+).*/\1/p' \
+                pubspec.yaml | head -n1)"
+              : "${name:?could not read version: from pubspec.yaml}"
+              ;;
+          esac
+          number="${GITHUB_RUN_NUMBER}"
+          {
+            echo "build-name=$name"
+            echo "build-number=$number"
+            echo "slug=$name-$number"
+          } >> "$GITHUB_OUTPUT"
+          echo "Building $name+$number" >> "$GITHUB_STEP_SUMMARY"
+
   android:
     name: Build Android APK
+    needs: version
     runs-on: ubuntu-latest
+    outputs:
+      signed: ${{ steps.signing.outputs.release-key }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
@@ -28,25 +78,66 @@ jobs:
           channel: stable
           cache: true
       - run: flutter pub get
-      # Release builds sign with the debug config; restore the shared debug
-      # keystore so CI APKs install over locally built ones.
-      - name: Restore debug keystore
+
+      # Release signing. Without ANDROID_KEYSTORE_B64 this falls back to the
+      # debug keystore exactly as before, so nothing regresses the day this
+      # lands — but the APK is then debug-signed and says so in the release
+      # body. See docs/RELEASE.md for generating the keystore.
+      - name: Resolve signing material
+        id: signing
         env:
-          KEYSTORE_B64: ${{ secrets.ANDROID_DEBUG_KEYSTORE_B64 }}
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          DEBUG_KEYSTORE_B64: ${{ secrets.ANDROID_DEBUG_KEYSTORE_B64 }}
         run: |
-          mkdir -p ~/.android
-          echo "$KEYSTORE_B64" | base64 -d > ~/.android/debug.keystore
-      - run: flutter build apk --release
+          set -euo pipefail
+          if [ -n "$KEYSTORE_B64" ] && [ -n "$KEYSTORE_PASSWORD" ] \
+            && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASSWORD" ]; then
+            printf '%s' "$KEYSTORE_B64" | base64 --decode \
+              > "$RUNNER_TEMP/release.jks"
+            echo "ANDROID_KEYSTORE_PATH=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
+            echo "release-key=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::No release keystore configured" \
+              "(ANDROID_KEYSTORE_B64 + ANDROID_KEYSTORE_PASSWORD +" \
+              "ANDROID_KEY_ALIAS + ANDROID_KEY_PASSWORD). This APK will be" \
+              "DEBUG-signed."
+            echo "release-key=false" >> "$GITHUB_OUTPUT"
+            # Keep the old behaviour: a shared debug keystore so CI APKs
+            # install over each other and over locally built ones.
+            if [ -n "$DEBUG_KEYSTORE_B64" ]; then
+              mkdir -p ~/.android
+              printf '%s' "$DEBUG_KEYSTORE_B64" | base64 --decode \
+                > ~/.android/debug.keystore
+            fi
+          fi
+
+      - name: Build APK
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          flutter build apk --release \
+            --build-name=${{ needs.version.outputs.build-name }} \
+            --build-number=${{ needs.version.outputs.build-number }}
       - name: Rename APK
-        run: cp build/app/outputs/flutter-apk/app-release.apk AgentHorde-android.apk
+        run: |
+          cp build/app/outputs/flutter-apk/app-release.apk \
+            "AgentHorde-${{ needs.version.outputs.slug }}-android.apk"
       - uses: actions/upload-artifact@v4
         with:
           name: AgentHorde-android
-          path: AgentHorde-android.apk
+          path: AgentHorde-*-android.apk
 
   macos:
     name: Build macOS
+    needs: version
     runs-on: macos-latest
+    outputs:
+      notarized: ${{ steps.signing.outputs.notarize }}
     steps:
       - uses: actions/checkout@v4
       - uses: subosito/flutter-action@v2
@@ -55,18 +146,119 @@ jobs:
           channel: stable
           cache: true
       - run: flutter pub get
-      - run: flutter build macos --release
-      - name: Package
+      - run: |
+          flutter build macos --release \
+            --build-name=${{ needs.version.outputs.build-name }} \
+            --build-number=${{ needs.version.outputs.build-number }}
+
+      # macos/Runner.xcodeproj pins CODE_SIGN_IDENTITY = "-" (ad-hoc), which is
+      # right for a laptop build and useless for distribution: Gatekeeper
+      # quarantines anything downloaded from a browser, so "unzip and open
+      # AgentHorde.app" ends in "the app is damaged and can't be opened". Signing
+      # and notarizing here, rather than in the pbxproj, keeps local builds
+      # working with no certificate installed.
+      - name: Resolve signing material
+        id: signing
+        env:
+          CERT_B64: ${{ secrets.MACOS_CERT_P12_B64 }}
+          CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
-          cd build/macos/Build/Products/Release
-          zip -r "$GITHUB_WORKSPACE/AgentHorde-macos.zip" "AgentHorde.app"
+          set -euo pipefail
+          sign=false
+          notarize=false
+          if [ -n "$CERT_B64" ] && [ -n "$CERT_PASSWORD" ]; then
+            sign=true
+          else
+            echo "::warning::No MACOS_CERT_P12_B64 / MACOS_CERT_PASSWORD —" \
+              "shipping an ad-hoc signed app. Users will have to clear the" \
+              "quarantine flag by hand."
+          fi
+          if [ "$sign" = true ] && [ -n "$APPLE_ID" ] \
+            && [ -n "$APPLE_APP_PASSWORD" ] && [ -n "$APPLE_TEAM_ID" ]; then
+            notarize=true
+          fi
+          echo "sign=$sign" >> "$GITHUB_OUTPUT"
+          echo "notarize=$notarize" >> "$GITHUB_OUTPUT"
+
+      - name: Sign with Developer ID
+        if: steps.signing.outputs.sign == 'true'
+        env:
+          CERT_B64: ${{ secrets.MACOS_CERT_P12_B64 }}
+          CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+        run: |
+          set -euo pipefail
+          app="build/macos/Build/Products/Release/AgentHorde.app"
+          keychain="$RUNNER_TEMP/build.keychain-db"
+          keychain_password="$(openssl rand -base64 24)"
+          security create-keychain -p "$keychain_password" "$keychain"
+          security set-keychain-settings -lut 3600 "$keychain"
+          security unlock-keychain -p "$keychain_password" "$keychain"
+          printf '%s' "$CERT_B64" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security import "$RUNNER_TEMP/cert.p12" -k "$keychain" \
+            -P "$CERT_PASSWORD" -T /usr/bin/codesign -T /usr/bin/security
+          rm -f "$RUNNER_TEMP/cert.p12"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: \
+            -s -k "$keychain_password" "$keychain" >/dev/null
+          # Prepend, don't replace: codesign looks the private key up through
+          # the user search list, and dropping login.keychain-db from it has
+          # surprised enough people to be worth the subshell.
+          # shellcheck disable=SC2046 # word splitting is the point: one arg per keychain
+          security list-keychains -d user -s "$keychain" \
+            $(security list-keychains -d user | tr -d '"')
+          identity="$(security find-identity -v -p codesigning "$keychain" \
+            | awk '/Developer ID Application/ { print $2; exit }')"
+          : "${identity:?MACOS_CERT_P12_B64 holds no Developer ID Application identity}"
+          # --options runtime is what notarization requires; the entitlements
+          # are the same file the Release configuration uses (allow-jit, no
+          # sandbox), so nothing changes about what the app may do.
+          codesign --force --deep --options runtime --timestamp \
+            --keychain "$keychain" \
+            --entitlements macos/Runner/Release.entitlements \
+            --sign "$identity" "$app"
+          codesign --verify --strict --verbose=2 "$app"
+          # If notarization ever rejects nested code, drop --deep and sign the
+          # embedded frameworks inside-out before the bundle.
+
+      - name: Notarize and staple
+        if: steps.signing.outputs.notarize == 'true'
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          app="build/macos/Build/Products/Release/AgentHorde.app"
+          ditto -c -k --sequesterRsrc --keepParent "$app" \
+            "$RUNNER_TEMP/notarize.zip"
+          xcrun notarytool submit "$RUNNER_TEMP/notarize.zip" \
+            --apple-id "$APPLE_ID" \
+            --password "$APPLE_APP_PASSWORD" \
+            --team-id "$APPLE_TEAM_ID" \
+            --wait
+          # Stapling is the part that makes the download work offline / without
+          # a Gatekeeper round-trip.
+          xcrun stapler staple "$app"
+          xcrun stapler validate "$app"
+
+      - name: Package
+        # ditto, not `zip -r`: a .app has symlinked framework versions, and zip
+        # follows them, which both bloats the archive and invalidates the
+        # signature we just applied.
+        run: |
+          ditto -c -k --sequesterRsrc --keepParent \
+            "build/macos/Build/Products/Release/AgentHorde.app" \
+            "AgentHorde-${{ needs.version.outputs.slug }}-macos.zip"
       - uses: actions/upload-artifact@v4
         with:
           name: AgentHorde-macos
-          path: AgentHorde-macos.zip
+          path: AgentHorde-*-macos.zip
 
   windows:
     name: Build Windows
+    needs: version
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -76,19 +268,23 @@ jobs:
           channel: stable
           cache: true
       - run: flutter pub get
-      - run: flutter build windows --release
+      - run: >
+          flutter build windows --release
+          --build-name=${{ needs.version.outputs.build-name }}
+          --build-number=${{ needs.version.outputs.build-number }}
       - name: Package
         shell: pwsh
         run: |
           Compress-Archive -Path build/windows/x64/runner/Release/* `
-            -DestinationPath AgentHorde-windows-x64.zip
+            -DestinationPath "AgentHorde-${{ needs.version.outputs.slug }}-windows-x64.zip"
       - uses: actions/upload-artifact@v4
         with:
           name: AgentHorde-windows-x64
-          path: AgentHorde-windows-x64.zip
+          path: AgentHorde-*-windows-x64.zip
 
   linux:
     name: Build Linux (Ubuntu)
+    needs: version
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -104,18 +300,22 @@ jobs:
           channel: stable
           cache: true
       - run: flutter pub get
-      - run: flutter build linux --release
+      - run: |
+          flutter build linux --release \
+            --build-name=${{ needs.version.outputs.build-name }} \
+            --build-number=${{ needs.version.outputs.build-number }}
       - name: Package
         run: |
-          tar -czf AgentHorde-linux-x64.tar.gz \
+          tar -czf "AgentHorde-${{ needs.version.outputs.slug }}-linux-x64.tar.gz" \
             -C build/linux/x64/release/bundle .
       - uses: actions/upload-artifact@v4
         with:
           name: AgentHorde-linux-x64
-          path: AgentHorde-linux-x64.tar.gz
+          path: AgentHorde-*-linux-x64.tar.gz
 
   ios:
     name: Build iOS (unsigned)
+    needs: version
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -126,42 +326,81 @@ jobs:
           cache: true
       - run: flutter pub get
       - name: Build iOS (no codesign)
-        run: flutter build ios --release --no-codesign
+        run: |
+          flutter build ios --release --no-codesign \
+            --build-name=${{ needs.version.outputs.build-name }} \
+            --build-number=${{ needs.version.outputs.build-number }}
       - name: Package AgentHorde.app
         run: |
           cd build/ios/iphoneos
           APP="AgentHorde.app"
           if [ ! -d "$APP" ]; then APP="Runner.app"; fi
-          zip -r "$GITHUB_WORKSPACE/AgentHorde-ios-unsigned.zip" "$APP"
+          ditto -c -k --sequesterRsrc --keepParent "$APP" \
+            "$GITHUB_WORKSPACE/AgentHorde-${{ needs.version.outputs.slug }}-ios-unsigned.zip"
       - uses: actions/upload-artifact@v4
         with:
           name: AgentHorde-ios-unsigned
-          path: AgentHorde-ios-unsigned.zip
+          path: AgentHorde-*-ios-unsigned.zip
 
   release:
     name: GitHub Release
-    needs: [android, macos, windows, linux, ios]
+    needs: [version, android, macos, windows, linux, ios]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
+      - name: Compose release notes
+        env:
+          SLUG: ${{ needs.version.outputs.slug }}
+          BUILD_NAME: ${{ needs.version.outputs.build-name }}
+          BUILD_NUMBER: ${{ needs.version.outputs.build-number }}
+          NOTARIZED: ${{ needs.macos.outputs.notarized }}
+          ANDROID_SIGNED: ${{ needs.android.outputs.signed }}
+          # Relative links are not resolved in a release body, so spell it out.
+          DOCS_URL: ${{ github.server_url }}/${{ github.repository }}/blob/${{ github.ref_name }}/docs/RELEASE.md
+        run: |
+          set -euo pipefail
+          {
+            echo "## AgentHorde $BUILD_NAME (build $BUILD_NUMBER)"
+            echo
+            echo "- **macOS**: unzip \`AgentHorde-$SLUG-macos.zip\` and open \`AgentHorde.app\`"
+            if [ "$NOTARIZED" != "true" ]; then
+              echo "  - This build is **ad-hoc signed and not notarized**, so"
+              echo "    Gatekeeper will refuse it as \"damaged\". Clear the"
+              echo "    quarantine flag after unzipping:"
+              echo
+              echo '    ```bash'
+              echo '    xattr -dr com.apple.quarantine /Applications/AgentHorde.app'
+              echo '    ```'
+              echo
+            fi
+            echo "- **Android**: install \`AgentHorde-$SLUG-android.apk\` (sideload)"
+            if [ "$ANDROID_SIGNED" != "true" ]; then
+              echo "  - Debug-signed build — not for Play Store, and it will not"
+              echo "    install over a release-signed AgentHorde."
+            else
+              echo "  - Release-signed. Coming from an older, debug-signed"
+              echo "    AgentHorde? Uninstall it first; the signatures differ, so"
+              echo "    Android refuses the update (your chats live on the hosts"
+              echo "    and in the per-host catalog, not only on the phone)."
+            fi
+            echo "- **Windows**: unzip \`AgentHorde-$SLUG-windows-x64.zip\` and run \`agenthorde.exe\`"
+            echo "- **Linux (Ubuntu)**: \`tar -xzf AgentHorde-$SLUG-linux-x64.tar.gz\` then run \`./agenthorde\`"
+            echo "- **iOS**: \`AgentHorde-$SLUG-ios-unsigned.zip\` contains an unsigned \`AgentHorde.app\` — sign with your Apple Developer team in Xcode before installing on a device or submitting to App Store Connect"
+            echo
+            echo "Release process, secrets and versioning: [docs/RELEASE.md]($DOCS_URL)."
+          } > release-body.md
+          cat release-body.md
       - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
-          body: |
-            ## AgentHorde builds
-
-            - **macOS**: unzip `AgentHorde-macos.zip` and open `AgentHorde.app`
-            - **Android**: install `AgentHorde-android.apk` (sideload)
-            - **Windows**: unzip `AgentHorde-windows-x64.zip` and run `agenthorde.exe`
-            - **Linux (Ubuntu)**: `tar -xzf AgentHorde-linux-x64.tar.gz` then run `./agenthorde`
-            - **iOS**: `AgentHorde-ios-unsigned.zip` contains unsigned `AgentHorde.app` — sign with your Apple Developer team in Xcode before installing on a device or submitting to App Store Connect
+          body_path: release-body.md
           files: |
-            artifacts/AgentHorde-macos/AgentHorde-macos.zip
-            artifacts/AgentHorde-android/AgentHorde-android.apk
-            artifacts/AgentHorde-windows-x64/AgentHorde-windows-x64.zip
-            artifacts/AgentHorde-linux-x64/AgentHorde-linux-x64.tar.gz
-            artifacts/AgentHorde-ios-unsigned/AgentHorde-ios-unsigned.zip
+            artifacts/AgentHorde-macos/*.zip
+            artifacts/AgentHorde-android/*.apk
+            artifacts/AgentHorde-windows-x64/*.zip
+            artifacts/AgentHorde-linux-x64/*.tar.gz
+            artifacts/AgentHorde-ios-unsigned/*.zip

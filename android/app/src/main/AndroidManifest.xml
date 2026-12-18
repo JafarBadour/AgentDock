@@ -18,10 +18,19 @@
     <uses-permission android:name="android.permission.WAKE_LOCK"/>
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS"/>
 
+    <!-- allowBackup defaulted to true, so `adb backup` (and Google's auto-backup
+         on any device where it is enabled) could pull the app's private data
+         off the phone: the metadata DB with hosts, repos and plaintext MCP
+         `env` values, plus flutter_secure_storage's prefs. Off, with
+         dataExtractionRules covering Android 12+ device-to-device transfer,
+         which allowBackup="false" does not govern. See
+         res/xml/data_extraction_rules.xml. -->
     <application
         android:label="AgentHorde"
         android:name="${applicationName}"
         android:icon="@mipmap/ic_launcher"
+        android:allowBackup="false"
+        android:dataExtractionRules="@xml/data_extraction_rules"
         android:usesCleartextTraffic="false">
         <activity
             android:name=".MainActivity"

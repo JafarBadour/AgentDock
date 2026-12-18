@@ -1,0 +1,107 @@
+name: CI
+
+# Until now the only workflow was tag-triggered release builds, so nothing ever
+# ran `flutter analyze`, `flutter test` or the host suite before a merge — on a
+# repo whose suites take 3 s, 16 s and 2 s. Every regression was found by
+# running the app.
+on:
+  pull_request:
+  push:
+    branches: [main]
+  # Called by release-desktop-ios.yml so a tag cannot publish artifacts built
+  # from code that does not analyze or pass its tests.
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  # One run per branch; a force-push supersedes the run it replaced.
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  FLUTTER_VERSION: '3.47.5'
+
+jobs:
+  flutter:
+    name: Analyze and test (Flutter)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          # Caches the pinned SDK and ~/.pub-cache, which is most of the
+          # wall-clock of a run this small.
+          cache: true
+          pub-cache-key: 'pub-:os:-${{ hashFiles(''pubspec.lock'') }}'
+      - run: flutter pub get
+
+      # Analyzer policy.
+      #
+      # The tree carries 36 issues (6 warnings, 30 infos, 0 errors) that predate
+      # this workflow, so `--fatal-infos` would have made CI red on arrival and
+      # the first thing anyone did would be to turn it off. Instead:
+      #   1. errors always fail — `--no-fatal-infos --no-fatal-warnings` leaves
+      #      exactly that;
+      #   2. the issue *count* is pinned to .github/analysis_baseline.txt, so a
+      #      PR that adds a new info or warning fails even though the analyzer
+      #      itself exited 0.
+      # A count that drops only prints a notice rather than failing: with
+      # several branches in flight, failing a PR for improving the tree would be
+      # perverse. Lower the baseline in the same commit that clears issues.
+      - name: Analyze (errors fatal)
+        run: |
+          set -o pipefail
+          flutter analyze --no-fatal-infos --no-fatal-warnings 2>&1 \
+            | tee "$RUNNER_TEMP/analyze.log"
+      - name: Issue count must not grow
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/analyze.log"
+          baseline="$(head -n1 .github/analysis_baseline.txt | tr -cd '0-9')"
+          : "${baseline:?first line of .github/analysis_baseline.txt is not a number}"
+          if grep -q 'No issues found' "$log"; then
+            count=0
+          else
+            # `|| true` because pipefail would otherwise abort the step on a
+            # grep miss before the message below gets a chance to explain it.
+            count="$(grep -oE '^[0-9]+ issues? found' "$log" \
+              | grep -oE '^[0-9]+' | tail -n1 || true)"
+          fi
+          : "${count:?could not read an issue count out of flutter analyze}"
+          echo "analyzer issues: $count (baseline $baseline)"
+          if [ "$count" -gt "$baseline" ]; then
+            echo "::error::flutter analyze reports $count issues, baseline is" \
+              "$baseline. Fix the new ones; do not raise the baseline to" \
+              "cover them."
+            exit 1
+          fi
+          if [ "$count" -lt "$baseline" ]; then
+            echo "::notice::Down to $count issues — lower" \
+              ".github/analysis_baseline.txt to $count so it stays a ratchet."
+          fi
+
+      - name: Test
+        run: flutter test
+
+  host:
+    name: Host suite (pytest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: .github/requirements-dev.txt
+      - run: pip install -r .github/requirements-dev.txt
+      # host/adsm/tests has no __init__.py, so `python -m pytest` from host/
+      # (which puts host/ on sys.path) plus the repo root on PYTHONPATH is what
+      # makes both `import adsm...` and `import host...` resolve.
+      - name: pytest
+        run: cd host && PYTHONPATH="$GITHUB_WORKSPACE" python -m pytest -q
