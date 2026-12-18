@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:flutter/foundation.dart';
 import 'package:uuid/uuid.dart';
 
 import '../data/local/app_database.dart';
@@ -9,11 +10,30 @@ import '../data/models/mcp_server.dart';
 import '../data/secure/safe_log.dart';
 import 'ssh_service.dart';
 
+/// Raised when a host config could not be read, so it must not be rewritten.
+class McpConfigReadException implements Exception {
+  McpConfigReadException(this.path, this.cause);
+
+  final String path;
+  final Object cause;
+
+  @override
+  String toString() =>
+      'Could not read $path on the host — left it untouched ($cause)';
+}
+
 /// Installs / removes MCP definitions on remotes via SSH (background-friendly).
 class McpDeployService {
-  McpDeployService(this._ssh, this._db);
+  McpDeployService(SshService ssh, this._db)
+      : _ssh = ssh,
+        _execForTest = null;
 
-  final SshService _ssh;
+  /// Drives the deploy logic against a scripted shell instead of a host.
+  @visibleForTesting
+  McpDeployService.withExec(this._db, this._execForTest) : _ssh = null;
+
+  final SshService? _ssh;
+  final Future<String> Function(Host host, String command)? _execForTest;
   final AppDatabase _db;
 
   /// Merge [mcp] into Cursor, Claude, and Codex MCP configs on [host].
@@ -101,7 +121,11 @@ class McpDeployService {
       await _db.upsertMcpHostLink(link);
       return link;
     } catch (e) {
-      SafeLog.d('MCP deploy failed', e);
+      SafeLog.event(
+        'mcp.deploy.failed',
+        fields: {'mcp': mcp.name, 'host': host.id},
+        error: e,
+      );
       link = link.copyWith(
         installStatus: McpHostInstallStatus.failed,
         installDetail: e.toString(),
@@ -189,7 +213,10 @@ class McpDeployService {
     final fragment = mcp.toCodexTomlFragment();
     final payload = jsonEncode({'name': mcp.name, 'fragment': fragment});
     final b64 = base64Encode(utf8.encode(payload));
+    // umask: config.toml carries MCP tokens; 0644 published them to every
+    // account on the host.
     await _run(host, '''
+umask 077
 python3 - <<'PY'
 import base64, json, pathlib, re, sys
 raw = base64.b64decode(${SshService.shellQuote(b64)}).decode("utf-8")
@@ -254,28 +281,43 @@ PY
     required Map<String, dynamic> entry,
     required bool createRootIfMissing,
   }) async {
-    Map<String, dynamic> root = {'mcpServers': <String, dynamic>{}};
-    var hadFile = false;
+    // A slow, huge or hand-edited ~/.claude.json used to land in the catch
+    // with an empty root, which the write below then put back — losing every
+    // project, history and permission setting in the user's Claude config.
+    // Anything we cannot read is left alone.
+    final String existing;
     try {
-      final existing = await _run(
+      existing = await _run(
         host,
         'test -f ${SshService.shellQuote(path)} && cat ${SshService.shellQuote(path)} || true',
       );
-      final trimmed = existing.trim();
-      if (trimmed.isNotEmpty) {
-        hadFile = true;
-        final decoded = jsonDecode(trimmed);
-        if (decoded is Map<String, dynamic>) {
-          root = decoded;
-        } else if (decoded is Map) {
-          root = Map<String, dynamic>.from(decoded);
-        }
-      }
     } catch (e) {
-      SafeLog.d('read remote $path failed; starting fresh', e);
+      SafeLog.event('mcp.config.read.failed', fields: {'path': path}, error: e);
+      throw McpConfigReadException(path, e);
     }
 
-    if (!hadFile && !createRootIfMissing) {
+    Map<String, dynamic> root = {'mcpServers': <String, dynamic>{}};
+    final trimmed = existing.trim();
+    if (trimmed.isNotEmpty) {
+      final Object? decoded;
+      try {
+        decoded = jsonDecode(trimmed);
+      } catch (e) {
+        SafeLog.event(
+          'mcp.config.parse.failed',
+          fields: {'path': path, 'bytes': trimmed.length},
+          error: e,
+        );
+        throw McpConfigReadException(path, e);
+      }
+      if (decoded is Map<String, dynamic>) {
+        root = decoded;
+      } else if (decoded is Map) {
+        root = Map<String, dynamic>.from(decoded);
+      } else {
+        throw McpConfigReadException(path, 'not a JSON object');
+      }
+    } else if (!createRootIfMissing) {
       // Claude: only write mcpServers into an existing ~/.claude.json, or
       // create a minimal one if `claude` exists but the file does not yet.
       root = {'mcpServers': <String, dynamic>{}};
@@ -291,11 +333,10 @@ PY
     servers[name] = entry;
     root['mcpServers'] = servers;
 
-    final payload = const JsonEncoder.withIndent('  ').convert(root);
-    final b64 = base64Encode(utf8.encode(payload));
-    await _run(
+    await _writeConfig(
       host,
-      'printf %s ${SshService.shellQuote(b64)} | base64 -d > ${SshService.shellQuote(path)}',
+      path: path,
+      payload: const JsonEncoder.withIndent('  ').convert(root),
     );
   }
 
@@ -328,11 +369,10 @@ PY
       }
       if (!removed) return false;
       root['mcpServers'] = servers;
-      final payload = const JsonEncoder.withIndent('  ').convert(root);
-      final b64 = base64Encode(utf8.encode(payload));
-      await _run(
+      await _writeConfig(
         host,
-        'printf %s ${SshService.shellQuote(b64)} | base64 -d > ${SshService.shellQuote(path)}',
+        path: path,
+        payload: const JsonEncoder.withIndent('  ').convert(root),
       );
       return true;
     } catch (e) {
@@ -603,5 +643,30 @@ PY
     Host host,
     String command, {
     Duration timeout = const Duration(seconds: 20),
-  }) => _ssh.exec(host, command, timeout: timeout);
+  }) {
+    final fake = _execForTest;
+    if (fake != null) return fake(host, command);
+    return _ssh!.exec(host, command, timeout: timeout);
+  }
+
+  /// Write [payload] to [path] without ever leaving a half-written config, and
+  /// without leaving an MCP token world-readable.
+  ///
+  /// `>` truncates the real file before the bytes arrive, so a dropped
+  /// connection mid-write used to leave a truncated `~/.claude.json`; and the
+  /// default 0644 published every token in `env` to anyone on the host.
+  Future<void> _writeConfig(
+    Host host, {
+    required String path,
+    required String payload,
+  }) async {
+    final b64 = base64Encode(utf8.encode(payload));
+    final tmp = '$path.agenthorde.tmp';
+    await _run(
+      host,
+      'umask 077; printf %s ${SshService.shellQuote(b64)} | base64 -d > '
+      '${SshService.shellQuote(tmp)} && mv -f ${SshService.shellQuote(tmp)} '
+      '${SshService.shellQuote(path)}',
+    );
+  }
 }

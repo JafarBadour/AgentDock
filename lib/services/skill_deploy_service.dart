@@ -390,9 +390,11 @@ PY
     required List<int> bytes,
   }) async {
     final b64 = base64Encode(bytes);
+    // umask: skill bundles can carry credentials in scripts/, and the default
+    // 0644 handed them to every account on a shared host.
     await _run(
       host,
-      'printf %s ${SshService.shellQuote(b64)} | base64 -d > ${SshService.shellQuote(path)}',
+      'umask 077; printf %s ${SshService.shellQuote(b64)} | base64 -d > ${SshService.shellQuote(path)}',
       timeout: const Duration(seconds: 60),
     );
   }
