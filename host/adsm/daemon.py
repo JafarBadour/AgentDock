@@ -60,6 +60,15 @@ def journal_age_seconds(journal) -> float:
 
 
 _MAINTENANCE_EVERY = 60
+
+# How often every connected device is told where the chats it watches stand.
+#
+# The app used to ask instead, with an `agents.list` poll per bridge, and it
+# closed the bridge after two 8-second misses — misses a tool-spam turn causes
+# all by itself, because replies queue behind the event stream. Every chat on
+# the host then reconnected *because the agent was busy*. A push costs the
+# host one small line per device and needs no reply, so nothing can time out.
+_TICK_EVERY = 10.0
 # Stream chunks are fanned out live but must not accumulate in RAM.
 _EVENT_LOG_SKIP_KINDS = frozenset({"text", "thought", "activity", "chat_changed"})
 _EVENT_LOG_MAX = 200
@@ -236,6 +245,12 @@ class Daemon:
         # maintenance loop alive; the loop drops weak references to tasks and
         # the idle reaper could be garbage-collected mid-flight.
         self._maintenance_task: Optional[asyncio.Task[None]] = None
+        # The status heartbeat (see [_TICK_EVERY]); same reason for holding a
+        # reference as the maintenance loop above.
+        self._tick_task: Optional[asyncio.Task[None]] = None
+        # Last event seq emitted per chat, so a tick can tell a device whether
+        # it has seen everything that chat produced.
+        self._last_chat_seq: dict[str, int] = {}
         self._started_at = time.monotonic()
         self._stray_reaps = 0
 
@@ -286,6 +301,7 @@ class Daemon:
         self._maintenance_task = asyncio.create_task(
             self._maintenance_loop(), name="adsm-maintenance"
         )
+        self.start_tick_loop()
         self.start_archon_wake_loop()
 
         async with self._server:
@@ -328,14 +344,16 @@ class Daemon:
         shutdown otherwise, and on an upgrade that meant the old daemon was
         still reaping workers the new one had just adopted.
         """
-        task = self._maintenance_task
+        tasks = [self._maintenance_task, self._tick_task]
         self._maintenance_task = None
-        if task is not None and not task.done():
-            task.cancel()
-            try:
-                await task
-            except (asyncio.CancelledError, Exception):  # noqa: BLE001
-                pass
+        self._tick_task = None
+        for task in tasks:
+            if task is not None and not task.done():
+                task.cancel()
+                try:
+                    await task
+                except (asyncio.CancelledError, Exception):  # noqa: BLE001
+                    pass
         for pump in list(self._pumps.values()):
             pump.close()
         self._pumps.clear()
@@ -434,6 +452,7 @@ class Daemon:
                 del log[:-_EVENT_LOG_MAX]
             if not log and chat_id not in self.workers:
                 self._event_log.pop(chat_id, None)
+                self._last_chat_seq.pop(chat_id, None)
 
         # 4) And the daemon's own log, which grew for the life of the account.
         try:
@@ -559,6 +578,9 @@ class Daemon:
             if len(log) > _EVENT_LOG_MAX:
                 del log[:-_EVENT_LOG_MAX]
 
+        if chat_id:
+            self._last_chat_seq[chat_id] = seq
+
         targets = set(self._global_subscribers)
         targets |= self._subscribers.get(chat_id, set())
         if kind in _DIGEST_KINDS:
@@ -575,6 +597,91 @@ class Daemon:
                     chat_id, acp_session_id=str(sid)
                 )
         return seq
+
+    def _tick_chats(self, writer: asyncio.StreamWriter) -> Optional[list[str]]:
+        """Chats [writer] is owed a status for, or None if it watches none.
+
+        Its own subscriptions, plus every worker when it watches the whole
+        host (a digest link keeping a device's chat list live, or a global
+        subscriber): those are exactly the devices whose fleet view is wrong
+        when a chat they have not opened is working. A relay-only connection
+        asked for nothing but Archon's calls and is left alone.
+        """
+        whole_host = (
+            writer in self._digest_subscribers
+            or writer in self._global_subscribers
+        )
+        chat_ids = list(self.workers.keys()) if whole_host else []
+        own = False
+        for chat_id, subs in self._subscribers.items():
+            if writer not in subs:
+                continue
+            own = True
+            if chat_id not in chat_ids:
+                chat_ids.append(chat_id)
+        if not whole_host and not own:
+            return None
+        return chat_ids
+
+    def tick_payload(self, writer: asyncio.StreamWriter) -> dict[str, Any]:
+        """The `tick` notification body for one device."""
+        chats: list[dict[str, Any]] = []
+        for chat_id in self._tick_chats(writer) or ():
+            w = self.workers.get(chat_id)
+            if w is None:
+                continue
+            snap = w.snapshot()
+            chats.append(
+                {
+                    "chatId": chat_id,
+                    "status": snap.get("status"),
+                    "lastEventAgeSec": snap.get("lastEventAgeSec"),
+                    "turnId": snap.get("turnId"),
+                    "seq": self._last_chat_seq.get(chat_id, 0),
+                }
+            )
+        return {
+            "build": protocol.VERSION,
+            "uptimeSec": int(time.monotonic() - self._started_at),
+            "chats": chats,
+        }
+
+    def send_tick(self, writer: asyncio.StreamWriter) -> bool:
+        """Push one tick to [writer] through its own drain task.
+
+        Never `await writer.drain()` here: this runs for every device on a
+        timer, and one phone on a bad link would hold the others — the fan-out
+        bug this daemon already fixed once.
+        """
+        if self._tick_chats(writer) is None:
+            return False
+        raw = protocol.encode({"method": "tick", "params": self.tick_payload(writer)})
+        return self._pump_for(writer).send(raw)
+
+    def broadcast_tick(self) -> int:
+        """Tick every subscribed device; returns how many were reached."""
+        sent = 0
+        for writer in list(self._pumps.keys()):
+            if self.send_tick(writer):
+                sent += 1
+        return sent
+
+    def start_tick_loop(self) -> None:
+        if self._tick_task is not None and not self._tick_task.done():
+            return
+        self._tick_task = asyncio.create_task(
+            self._tick_loop(), name="adsm-tick"
+        )
+
+    async def _tick_loop(self) -> None:
+        while True:
+            try:
+                await asyncio.sleep(_TICK_EVERY)
+                self.broadcast_tick()
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:  # noqa: BLE001
+                diag.log(f"ADSM tick error: {e}")
 
     def _pump_for(
         self, writer: asyncio.StreamWriter, *, label: str = ""
@@ -1271,6 +1378,11 @@ class Daemon:
             self._digest_subscribers.add(writer)
         else:
             self._global_subscribers.add(writer)
+        # Say where things stand straight away. Waiting for the next beat left
+        # a device that had just attached showing "unknown" for up to
+        # [_TICK_EVERY] seconds — which is most of the time a user spends
+        # looking at the list right after opening the app.
+        self.send_tick(writer)
         w = self.workers.get(chat_id) if chat_id else None
         return {
             "subscribed": True,

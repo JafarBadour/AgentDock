@@ -819,6 +819,11 @@ class Worker:
             "lastError": self.last_error,
             "tmuxSession": paths.tmux_session_name(self.chat_id),
             "lastEventAgeSec": int(time.monotonic() - self.last_event),
+            # The turn the streamed segments belong to. A device that
+            # reconnects mid-turn can tell "the same turn I was watching"
+            # from "a new one started while I was away" without guessing
+            # from the transcript.
+            "turnId": self._turn_assistant_id,
         }
 
     async def ensure(
