@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:agenthorde/data/local/app_database.dart';
+import 'package:agenthorde/data/models/agent_mode.dart';
 import 'package:agenthorde/data/models/agent_provider.dart';
 import 'package:agenthorde/data/models/archon_brief.dart';
 import 'package:agenthorde/data/models/chat.dart';
@@ -111,8 +112,15 @@ void main() {
   late AppDatabase db;
   late Map<String, _FakeChannel> channels;
   late _FakeChannel archonChannel;
-  late List<(Host, Chat)> prepared;
+  late List<(Host, Chat, PermissionPolicy)> prepared;
   late List<String> hostOps;
+
+  /// The agent records each host keeps, keyed by host then chat id. The
+  /// permission the user chose lives here and nowhere else.
+  late Map<String, Map<String, Map<String, dynamic>>> records;
+
+  /// Hosts whose records were asked for, in the order they were asked.
+  late List<String> recordReads;
 
   /// Hosts a and b, each with one repo and one chat; only a is reachable
   /// unless a test adds b to [channels].
@@ -137,6 +145,19 @@ void main() {
     channels = {'a': archonChannel};
     prepared = [];
     hostOps = [];
+    recordReads = [];
+    // Both agents are on Allow all unless a test says otherwise — that is the
+    // only state in which Archon may drive them at all.
+    records = {
+      for (final id in ['a', 'b'])
+        id: {
+          'chat-$id': {
+            'id': 'chat-$id',
+            'title': 'chat $id',
+            'permission_ask': false,
+          },
+        },
+    };
     addTearDown(() {
       for (final c in channels.values) {
         c.dispose();
@@ -146,8 +167,12 @@ void main() {
 
   Future<ArchonRelayService> startRelay({
     Duration actionBudget = const Duration(seconds: 45),
+    Duration retryDelay = const Duration(seconds: 5),
+    Duration heartbeat = const Duration(seconds: 60),
     bool withPrepare = true,
     bool withHostControl = true,
+    bool withRecords = true,
+    Future<void> Function(Host host)? beforeRecords,
   }) async {
     final service = ArchonRelayService(
       db: db,
@@ -158,7 +183,8 @@ void main() {
         return channel;
       },
       prepareChat: withPrepare
-          ? (host, chat) async => prepared.add((host, chat))
+          ? (host, chat, {required permission}) async =>
+                prepared.add((host, chat, permission))
           : null,
       ensureHost: withHostControl
           ? (host, {required bool upgrade, bool force = false}) async =>
@@ -167,7 +193,16 @@ void main() {
       stopHost: withHostControl
           ? (host) async => hostOps.add('stop:${host.id}')
           : null,
+      hostRecords: withRecords
+          ? (host) async {
+              recordReads.add(host.id);
+              if (beforeRecords != null) await beforeRecords(host);
+              return records[host.id] ?? const {};
+            }
+          : null,
       actionBudget: actionBudget,
+      retryDelay: retryDelay,
+      heartbeat: heartbeat,
     );
     addTearDown(service.stop);
     await service.start();
@@ -524,7 +559,9 @@ void main() {
     final answer = await reply();
     expect(answer['ok'], isTrue);
     expect(attempts, 2);
-    expect(prepared.map((e) => (e.$1.id, e.$2.id)), [('b', 'chat-b')]);
+    expect(prepared.map((e) => (e.$1.id, e.$2.id, e.$3)), [
+      ('b', 'chat-b', PermissionPolicy.allowAll),
+    ]);
   });
 
   test('restarts a worker whose FIFO is cold, then delivers once', () async {
@@ -556,7 +593,9 @@ void main() {
     final answer = await reply();
     expect(answer['ok'], isTrue);
     expect(attempts, 2);
-    expect(prepared.map((e) => (e.$1.id, e.$2.id)), [('b', 'chat-b')]);
+    expect(prepared.map((e) => (e.$1.id, e.$2.id, e.$3)), [
+      ('b', 'chat-b', PermissionPolicy.allowAll),
+    ]);
   });
 
   test('reports a prompt that cannot be delivered', () async {
@@ -646,5 +685,259 @@ void main() {
 
     expect(service.running, isFalse);
     expect(archonChannel.paramsFor('archon.reply'), isEmpty);
+  });
+
+  test('refuses to prompt an agent the user set to Ask', () async {
+    // The relay was the way around the whole permission system: it prompted
+    // an agent on Ask, and starting its worker to do so rewrote the record to
+    // Allow all — so one relayed prompt widened the user's own choice
+    // permanently and nothing ever told them.
+    final hostB = _FakeChannel();
+    channels['b'] = hostB;
+    records['b']!['chat-b']!['permission_ask'] = true;
+    await startRelay();
+    archonChannel.push(
+      _request('relay-p1', 'prompt', {
+        'hostId': 'b',
+        'chatId': 'chat-b',
+        'text': 'deploy it',
+      }),
+    );
+
+    final answer = await reply();
+    expect(answer['ok'], isFalse);
+    expect(answer['error'], 'not_permitted');
+    // The same words Archon's own host side uses, so the answer reads the
+    // same whichever side refused.
+    expect(answer['message'], contains('is set to Ask'));
+    expect(answer['message'], contains('Switch it to Allow all'));
+    expect(hostB.paramsFor('session.prompt'), isEmpty);
+    expect(prepared, isEmpty);
+  });
+
+  test('refuses an agent with nothing recorded, rather than assuming', () async {
+    // A record predating the setting is not a granted permission. Treating
+    // it as Allow all would have handed Archon every agent that existed
+    // before the field did.
+    final hostB = _FakeChannel();
+    channels['b'] = hostB;
+    records['b']!.remove('chat-b');
+    await startRelay();
+    archonChannel.push(
+      _request('relay-p2', 'prompt', {
+        'hostId': 'b',
+        'chatId': 'chat-b',
+        'text': 'go on then',
+      }),
+    );
+
+    final answer = await reply();
+    expect(answer['error'], 'not_permitted');
+    expect(hostB.paramsFor('session.prompt'), isEmpty);
+  });
+
+  test('a build that cannot read records drives nothing', () async {
+    // Fail closed: with no way to tell what the user chose, the answer is no.
+    final hostB = _FakeChannel();
+    channels['b'] = hostB;
+    await startRelay(withRecords: false);
+    archonChannel.push(
+      _request('relay-p3', 'prompt', {
+        'hostId': 'b',
+        'chatId': 'chat-b',
+        'text': 'ship it',
+      }),
+    );
+
+    expect((await reply())['error'], 'not_permitted');
+    expect(hostB.paramsFor('session.prompt'), isEmpty);
+  });
+
+  test('the prompt id is derived from the call, not rolled', () async {
+    // The daemon hands a call to one app at a time but falls through on a
+    // timeout, so the same work can still reach two of them. Two random ids
+    // would be two prompts in the agent's chat; one derived id is the host's
+    // own repeat guard catching it.
+    final hostB = _FakeChannel();
+    channels['b'] = hostB;
+    await startRelay();
+    archonChannel.push(
+      _request('relay-same', 'prompt', {
+        'hostId': 'b',
+        'chatId': 'chat-b',
+        'text': 'ship it',
+      }),
+    );
+    await reply();
+    final first = hostB.paramsFor('session.prompt').single['userMessageId'];
+
+    // A second app, handed the same call id.
+    final second = _FakeChannel();
+    addTearDown(second.dispose);
+    channels['a'] = second;
+    archonChannel = second;
+    await startRelay();
+    second.push(
+      _request('relay-same', 'prompt', {
+        'hostId': 'b',
+        'chatId': 'chat-b',
+        'text': 'ship it',
+      }),
+    );
+    await reply();
+
+    expect(hostB.paramsFor('session.prompt').length, 2);
+    expect(hostB.paramsFor('session.prompt').last['userMessageId'], first);
+  });
+
+  test('a listed agent says what Archon may do with it', () async {
+    // `elsewhere` agents arrived with no permission at all, so Archon had to
+    // prompt one to find out whether it was allowed to.
+    records['b']!['chat-b']!['permission_ask'] = true;
+    await startRelay();
+    archonChannel.push(_request('relay-perm', 'agents'));
+
+    final answer = await reply();
+    final agents = (answer['result'] as Map)['agents'] as List;
+    final byChat = {for (final a in agents.cast<Map>()) a['chatId']: a};
+    expect(byChat['chat-a']!['permission'], 'allow_all');
+    expect(byChat['chat-a']!['commandable'], isTrue);
+    expect(byChat['chat-b']!['permission'], 'ask');
+    expect(byChat['chat-b']!['commandable'], isFalse);
+  });
+
+  test('an agent with no record reads as Ask in the listing too', () async {
+    records['a']!.clear();
+    await startRelay();
+    archonChannel.push(_request('relay-perm2', 'agents'));
+
+    final agents = ((await reply())['result'] as Map)['agents'] as List;
+    final a = agents.cast<Map>().firstWhere((x) => x['chatId'] == 'chat-a');
+    expect(a['permission'], 'ask');
+    expect(a['commandable'], isFalse);
+  });
+
+  test('brings `archon done` back from the host record', () async {
+    // `archon done` switches the toggle off and leaves its note on the host's
+    // agent record; the panel and this listing read the app's own table. So
+    // the agent kept reporting managed, with no note, and Archon kept being
+    // told it still had work it had already finished.
+    await db.saveArchonBrief(
+      ArchonBrief(
+        chatId: 'chat-a',
+        enabled: true,
+        goal: 'get CI green',
+        updatedAt: DateTime.utc(2026, 10, 6),
+      ),
+    );
+    records['a']!['chat-a']!.addAll({
+      'archon_managed': false,
+      'archon_note': 'CI green on main since 14:02.',
+      'archon_done_at': '2026-10-07T14:05:00Z',
+    });
+    await startRelay();
+    archonChannel.push(_request('relay-done', 'agents'));
+
+    final agents = ((await reply())['result'] as Map)['agents'] as List;
+    final a = agents.cast<Map>().firstWhere((x) => x['chatId'] == 'chat-a');
+    expect(a['managed'], isFalse);
+    expect(a['note'], 'CI green on main since 14:02.');
+
+    // And written down, so the Archon tab agrees with what Archon reported.
+    final brief = await db.archonBrief('chat-a');
+    expect(brief!.enabled, isFalse);
+    expect(brief.note, 'CI green on main since 14:02.');
+    expect(brief.isDone, isTrue);
+    // The goal the user typed is kept: it is what the note is about.
+    expect(brief.goal, 'get CI green');
+  });
+
+  test('a goal still running is left alone', () async {
+    await db.saveArchonBrief(
+      ArchonBrief(
+        chatId: 'chat-a',
+        enabled: true,
+        goal: 'get CI green',
+        updatedAt: DateTime.utc(2026, 10, 6),
+      ),
+    );
+    records['a']!['chat-a']!['archon_managed'] = true;
+    await startRelay();
+    archonChannel.push(_request('relay-live', 'agents'));
+
+    final agents = ((await reply())['result'] as Map)['agents'] as List;
+    final a = agents.cast<Map>().firstWhere((x) => x['chatId'] == 'chat-a');
+    expect(a['managed'], isTrue);
+    expect((await db.archonBrief('chat-a'))!.enabled, isTrue);
+  });
+
+  test('probes every host at once, not one after another', () async {
+    // Sequentially, each host cost up to its own timeout before the next was
+    // even tried, so a fleet could not answer inside any budget Archon was
+    // willing to wait for.
+    final hostB = _FakeChannel();
+    channels['b'] = hostB;
+    final open = <String>[];
+    final release = Completer<void>();
+    archonChannel.handlers['agents.list'] = (_) async {
+      open.add('a');
+      await release.future;
+      return {'agents': []};
+    };
+    hostB.handlers['agents.list'] = (_) async {
+      open.add('b');
+      await release.future;
+      return {'agents': []};
+    };
+    await startRelay();
+    archonChannel.push(_request('relay-par', 'agents'));
+
+    for (var i = 0; i < 100 && open.length < 2; i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 5));
+    }
+    expect(open, containsAll(['a', 'b']));
+    release.complete();
+    expect((await reply())['ok'], isTrue);
+  });
+
+  test('keeps saying it is still a route', () async {
+    // The daemon drops a route that has gone quiet, because a wedged tunnel
+    // keeps accepting writes long after the app behind it stopped answering.
+    await startRelay(heartbeat: const Duration(milliseconds: 20));
+    for (var i = 0; i < 100; i++) {
+      if (archonChannel.paramsFor('session.subscribe').length > 2) break;
+      await Future<void>.delayed(const Duration(milliseconds: 5));
+    }
+    expect(
+      archonChannel.paramsFor('session.subscribe').length,
+      greaterThan(2),
+    );
+  });
+
+  test('a call redelivered over a fresh link is answered again', () async {
+    // The dedupe set was never cleared and the daemon numbered its calls from
+    // `relay-1` on every run, so after a daemon restart the app recognised
+    // every call as one it had already answered, stayed silent, and Archon
+    // reported "No app answered within 60s" with the app connected.
+    await startRelay(retryDelay: const Duration(milliseconds: 10));
+    archonChannel.push(_request('relay-1', 'routes'));
+    await reply();
+
+    // The bridge dies and the link reconnects onto a fresh channel.
+    final next = _FakeChannel();
+    addTearDown(next.dispose);
+    final dead = archonChannel;
+    channels['a'] = next;
+    archonChannel = next;
+    dead.open = false;
+    dead.dispose();
+    for (var i = 0; i < 200; i++) {
+      if (next.paramsFor('session.subscribe').isNotEmpty) break;
+      await Future<void>.delayed(const Duration(milliseconds: 5));
+    }
+    expect(next.paramsFor('session.subscribe'), isNotEmpty);
+
+    next.push(_request('relay-1', 'routes'));
+    expect((await reply())['callId'], 'relay-1');
   });
 }

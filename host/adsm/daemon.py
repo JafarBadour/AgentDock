@@ -796,23 +796,50 @@ class Daemon:
                 ),
             }
 
-        while candidates:
-            writer = candidates.pop(0)
-            remaining = deadline - loop.time()
-            if remaining <= 0:
-                break
-            # Split what is left between the routes still to try, so one
-            # wedged app cannot spend the whole budget by itself.
-            window = min(
-                remaining,
-                max(
-                    remaining / (len(candidates) + 1),
-                    self._RELAY_MIN_WINDOW_SECONDS,
-                ),
+        # One call id for the whole call, kept across the fall-through on
+        # purpose: the app derives the agent's message id from it, so if a
+        # second route does end up running the same work the host's repeat
+        # guard sees one prompt rather than two.
+        self._relay_seq += 1
+        call_id = f"relay-{self._relay_run}-{self._relay_seq}"
+        raw = protocol.encode(
+            protocol.event(
+                "", 0, "archon_request",
+                callId=call_id,
+                action=action,
+                payload=payload,
             )
-            answer = await self._offer_relay(writer, action, payload, window)
-            if answer is not None:
-                return answer
+        )
+        waiter: asyncio.Future[dict[str, Any]] = loop.create_future()
+        self._relay_waiters[call_id] = waiter
+        try:
+            while candidates:
+                writer = candidates.pop(0)
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    break
+                # Split what is left between the routes still to try, so one
+                # wedged app cannot spend the whole budget by itself.
+                window = min(
+                    remaining,
+                    max(
+                        remaining / (len(candidates) + 1),
+                        self._RELAY_MIN_WINDOW_SECONDS,
+                    ),
+                )
+                try:
+                    writer.write(raw)
+                    await writer.drain()
+                except Exception:  # noqa: BLE001
+                    self._drop_relay(writer)
+                    continue
+                # Not wait_for: that cancels the future on expiry, and the
+                # same one has to survive to be offered to the next route.
+                await asyncio.wait([waiter], timeout=window)
+                if waiter.done():
+                    return waiter.result()
+        finally:
+            self._relay_waiters.pop(call_id, None)
 
         # Every route died while the call was in flight — a different answer
         # from "nobody replied", and the one Archon should hear.
@@ -830,46 +857,6 @@ class Daemon:
                 "lost its connection to that host."
             ),
         }
-
-    async def _offer_relay(
-        self,
-        writer: asyncio.StreamWriter,
-        action: str,
-        payload: Any,
-        window: float,
-    ) -> Optional[dict[str, Any]]:
-        """Give one app the call. None means "try the next route".
-
-        A fresh call id per attempt on purpose: a late answer from an app that
-        already ran out of time must not be mistaken for the next app's, and
-        the app's own claim-before-you-act check keys off this id.
-        """
-        self._relay_seq += 1
-        call_id = f"relay-{self._relay_run}-{self._relay_seq}"
-        loop = asyncio.get_running_loop()
-        waiter: asyncio.Future[dict[str, Any]] = loop.create_future()
-        self._relay_waiters[call_id] = waiter
-        try:
-            raw = protocol.encode(
-                protocol.event(
-                    "", 0, "archon_request",
-                    callId=call_id,
-                    action=action,
-                    payload=payload,
-                )
-            )
-            try:
-                writer.write(raw)
-                await writer.drain()
-            except Exception:  # noqa: BLE001
-                self._drop_relay(writer)
-                return None
-            try:
-                return await asyncio.wait_for(waiter, timeout=window)
-            except asyncio.TimeoutError:
-                return None
-        finally:
-            self._relay_waiters.pop(call_id, None)
 
     async def _archon_log(self, params: dict[str, Any]) -> dict[str, Any]:
         """What Archon has done, for the app to show.

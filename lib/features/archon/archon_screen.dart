@@ -72,6 +72,7 @@ class _ChooseArchonHostState extends ConsumerState<_ChooseArchonHost> {
     try {
       await ref.read(archonServiceProvider).placeOn(host);
       ref.read(agentsCatalogEpochProvider.notifier).state++;
+      ref.read(archonPlacementEpochProvider.notifier).state++;
       ref.invalidate(archonHostProvider);
     } catch (e) {
       SafeLog.d('placing archon failed', e);

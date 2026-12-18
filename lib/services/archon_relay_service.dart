@@ -4,6 +4,7 @@ import 'dart:collection';
 import 'package:uuid/uuid.dart';
 
 import '../data/local/app_database.dart';
+import '../data/models/agent_mode.dart';
 import '../data/models/agent_provider.dart';
 import '../data/models/archon_brief.dart';
 import '../data/models/archon_chat.dart';
@@ -44,7 +45,26 @@ typedef ArchonChannelClose =
 ///
 /// Injected rather than reached for: starting a worker needs the provider API
 /// key from `SecureStore`, which is a file read this service must not own.
-typedef ArchonPrepareChat = Future<void> Function(Host host, Chat chat);
+///
+/// [permission] is the policy recorded for that agent, never a choice made
+/// here: starting the worker is what writes the policy onto the host record,
+/// so passing the wrong one widens the user's own setting permanently.
+typedef ArchonPrepareChat =
+    Future<void> Function(
+      Host host,
+      Chat chat, {
+      required PermissionPolicy permission,
+    });
+
+/// The agent records ADSM keeps on [host], keyed by chat id.
+///
+/// The permission the user chose for an agent is written down in exactly one
+/// place — that host's record — and `archon done` writes its note and switches
+/// the toggle off there too. Both are things the relay must not guess at, so
+/// it reads the records rather than inferring from what the app happens to
+/// hold.
+typedef ArchonHostRecords =
+    Future<Map<String, Map<String, dynamic>>> Function(Host host);
 
 /// This app acting as Archon's route to the user's other hosts.
 ///
@@ -78,8 +98,10 @@ class ArchonRelayService {
     ArchonPrepareChat? prepareChat,
     ArchonHostEnsure? ensureHost,
     ArchonHostStop? stopHost,
+    ArchonHostRecords? hostRecords,
     Duration retryDelay = const Duration(seconds: 5),
     Duration actionBudget = const Duration(seconds: 45),
+    Duration heartbeat = const Duration(seconds: 60),
   }) : _db = db,
        _archonHost = archonHost,
        _open = open,
@@ -87,8 +109,10 @@ class ArchonRelayService {
        _prepareChat = prepareChat,
        _ensureHost = ensureHost,
        _stopHost = stopHost,
+       _hostRecords = hostRecords,
        _retryDelay = retryDelay,
-       _actionBudget = actionBudget;
+       _actionBudget = actionBudget,
+       _heartbeat = heartbeat;
 
   /// The relay over the shared per-host SSH bridges — how the app wires it.
   factory ArchonRelayService.overBridgePool({
@@ -98,6 +122,7 @@ class ArchonRelayService {
     ArchonPrepareChat? prepareChat,
     ArchonHostEnsure? ensureHost,
     ArchonHostStop? stopHost,
+    ArchonHostRecords? hostRecords,
   }) => ArchonRelayService(
     db: db,
     archonHost: archonHost,
@@ -110,6 +135,7 @@ class ArchonRelayService {
     prepareChat: prepareChat,
     ensureHost: ensureHost,
     stopHost: stopHost,
+    hostRecords: hostRecords,
   );
 
   final AppDatabase _db;
@@ -123,6 +149,7 @@ class ArchonRelayService {
   final ArchonPrepareChat? _prepareChat;
   final ArchonHostEnsure? _ensureHost;
   final ArchonHostStop? _stopHost;
+  final ArchonHostRecords? _hostRecords;
   final Duration _retryDelay;
 
   _RelayLink? _link;
@@ -140,7 +167,18 @@ class ArchonRelayService {
   final Duration _actionBudget;
 
   /// One unreachable host must not eat the whole `agents` budget.
-  static const _perHostTimeout = Duration(seconds: 12);
+  ///
+  /// Hosts are probed in parallel, so this is the wait for the whole sweep
+  /// rather than a per-host instalment of it. Sequentially, four hosts could
+  /// spend 48s before answering a call Archon only waits 20s for — it was
+  /// told "no route" by a relay that was working perfectly.
+  static const _perHostTimeout = Duration(seconds: 8);
+
+  /// How often the relay says it is still there. The daemon expires a route
+  /// that has gone quiet, because a wedged SSH tunnel keeps accepting writes
+  /// long after the app behind it stopped answering — and a route that cannot
+  /// be noticed as dead is one Archon's calls keep being handed to.
+  final Duration _heartbeat;
 
   bool get running => _running;
 
@@ -189,7 +227,17 @@ class ArchonRelayService {
     _link = _RelayLink(this, host)..run();
   }
 
+  /// A fresh link to Archon's host: nothing it sends can be a redelivery of
+  /// something answered over the old one.
+  ///
+  /// The dedupe set was never cleared, and the daemon numbered its calls from
+  /// `relay-1` on every run — so after a daemon restart the app recognised
+  /// every call as one it had already answered, stayed silent, and Archon
+  /// reported "No app answered within 60s" with the app connected. The ids
+  /// carry a per-run prefix now; this is the other half of it.
   void _onSubscribed() {
+    _answered.clear();
+    _answeredOrder.clear();
     if (!_subscribed.isCompleted) _subscribed.complete();
   }
 
@@ -211,7 +259,7 @@ class ArchonRelayService {
     String? error;
     String? message;
     try {
-      result = await _perform(action, payload).timeout(_actionBudget);
+      result = await _perform(action, payload, callId).timeout(_actionBudget);
     } on _RelayRefusal catch (r) {
       ok = false;
       error = r.error;
@@ -245,7 +293,11 @@ class ArchonRelayService {
     return true;
   }
 
-  Future<Object?> _perform(String action, Map<String, dynamic> payload) {
+  Future<Object?> _perform(
+    String action,
+    Map<String, dynamic> payload,
+    String callId,
+  ) {
     switch (action) {
       case 'routes':
         return _routes();
@@ -259,7 +311,7 @@ class ArchonRelayService {
       case 'read':
         return _read(payload);
       case 'prompt':
-        return _prompt(payload);
+        return _prompt(payload, callId);
       default:
         // An older app meeting a newer Archon. Saying so beats timing out:
         // Archon can pick another way round instead of waiting a minute.
@@ -298,44 +350,80 @@ class ArchonRelayService {
     // relay is the only place the two sides meet.
     final briefs = await _db.archonBriefs();
 
-    final agents = <Map<String, Object?>>[];
-    final unreachable = <Map<String, Object?>>[];
-    for (final host in hosts) {
-      var live = <String, Map<String, dynamic>>{};
-      try {
-        live = await _liveAgents(host);
-      } catch (e) {
-        SafeLog.d('archon relay agents ${host.alias} unreachable', e);
-        unreachable.add({
-          'hostId': host.id,
-          'host': host.displayLabel,
-          'error': SafeLog.redact('$e'),
-        });
-      }
-      for (final chat in chats) {
-        final repo = repos[chat.repoId];
-        if (repo == null || repo.hostId != host.id) continue;
-        agents.add(
-          _agentEntry(host, chat, repo, live.remove(chat.id), briefs[chat.id]),
-        );
-      }
-      // Started on the host itself, or on a device this one has not synced
-      // with — Archon can still reach it, so it belongs in the list.
-      for (final entry in live.entries) {
-        agents.add({
-          'hostId': host.id,
-          'host': host.displayLabel,
-          'chatId': entry.key,
-          'title': entry.value['cwd']?.toString(),
-          'cwd': entry.value['cwd']?.toString(),
-          'provider': entry.value['provider']?.toString(),
-          'status': entry.value['status']?.toString() ?? 'unknown',
-          'live': true,
-          'knownToApp': false,
-        });
-      }
+    // In parallel. Sequentially, each host cost up to its own timeout before
+    // the next was even tried, so a four-host fleet could not answer inside
+    // any budget Archon was willing to wait.
+    final perHost = await Future.wait([
+      for (final host in hosts) _hostAgents(host, repos, chats, briefs),
+    ]);
+
+    return {
+      'agents': [for (final h in perHost) ...h.agents],
+      'unreachable': [
+        for (final h in perHost)
+          if (h.unreachable != null) h.unreachable!,
+      ],
+    };
+  }
+
+  /// Every agent on one host: what the app knows, what the host is running,
+  /// and what the user allowed Archon to do with it.
+  Future<_HostAgents> _hostAgents(
+    Host host,
+    Map<String, Repo> repos,
+    List<Chat> chats,
+    Map<String, ArchonBrief> briefs,
+  ) async {
+    var live = <String, Map<String, dynamic>>{};
+    Map<String, Object?>? unreachable;
+    // The records are a separate read over SSH, so they go at the same time
+    // as the daemon's listing rather than after it.
+    final records = _recordsFor(host);
+    try {
+      live = await _liveAgents(host);
+    } catch (e) {
+      SafeLog.d('archon relay agents ${host.alias} unreachable', e);
+      unreachable = {
+        'hostId': host.id,
+        'host': host.displayLabel,
+        'error': SafeLog.redact('$e'),
+      };
     }
-    return {'agents': agents, 'unreachable': unreachable};
+    final recorded = await records;
+
+    final agents = <Map<String, Object?>>[];
+    for (final chat in chats) {
+      final repo = repos[chat.repoId];
+      if (repo == null || repo.hostId != host.id) continue;
+      final record = recorded[chat.id];
+      // `archon done` writes its note onto the host record; the app's own
+      // table is what the panel and this listing read, so without bringing it
+      // back the agent kept reporting `managed: true` and Archon kept being
+      // told it still had work it had already finished.
+      final brief = await _reconcileBrief(chat.id, briefs[chat.id], record);
+      agents.add(
+        _agentEntry(host, chat, repo, live.remove(chat.id), brief, record),
+      );
+    }
+    // Started on the host itself, or on a device this one has not synced
+    // with — Archon can still reach it, so it belongs in the list.
+    for (final entry in live.entries) {
+      final record = recorded[entry.key];
+      agents.add({
+        'hostId': host.id,
+        'host': host.displayLabel,
+        'chatId': entry.key,
+        'title': record?['title']?.toString() ?? entry.value['cwd']?.toString(),
+        'cwd': entry.value['cwd']?.toString(),
+        'provider': entry.value['provider']?.toString(),
+        'status': entry.value['status']?.toString() ?? 'unknown',
+        'live': true,
+        'knownToApp': false,
+        'permission': _policyOf(record),
+        'commandable': _isCommandable(record),
+      });
+    }
+    return _HostAgents(agents, unreachable);
   }
 
   Map<String, Object?> _agentEntry(
@@ -344,6 +432,7 @@ class ArchonRelayService {
     Repo repo,
     Map<String, dynamic>? live,
     ArchonBrief? brief,
+    Map<String, dynamic>? record,
   ) => {
     'hostId': host.id,
     'host': host.displayLabel,
@@ -360,12 +449,94 @@ class ArchonRelayService {
     'updatedAt': chat.updatedAt.toIso8601String(),
     'isArchon': chat.id == kArchonChatId,
     // Named the same as the host directory's fields so an agent reads the
-    // same whether Archon found it here or on its own host.
+    // same whether Archon found it here or on its own host. Without the
+    // permission, `elsewhere` agents arrived with no sign of what Archon was
+    // allowed to do with them, and it had to prompt one to find out.
+    'permission': _policyOf(record),
+    'commandable': _isCommandable(record),
     'managed': brief?.isActive ?? false,
     'goal': brief?.hasGoal ?? false ? brief!.goal!.trim() : null,
     'effectiveGoal': brief?.effectiveGoal ?? ArchonBrief.defaultGoal,
     if (brief?.note != null) 'note': brief!.note,
+    if (brief?.doneAt != null)
+      'doneAt': brief!.doneAt!.toUtc().toIso8601String(),
   };
+
+  /// The agent records on [host], or empty when they cannot be read.
+  ///
+  /// Empty is the fail-closed answer, not a permissive one: an agent with no
+  /// record reads as Ask, exactly as it does on Archon's own host.
+  Future<Map<String, Map<String, dynamic>>> _recordsFor(Host host) async {
+    final read = _hostRecords;
+    if (read == null) return const {};
+    try {
+      return await read(host).timeout(_perHostTimeout);
+    } catch (e) {
+      SafeLog.d('archon relay records ${host.alias} unreadable', e);
+      return const {};
+    }
+  }
+
+  /// The user's permission choice for an agent, read the way Archon's own
+  /// host side reads it (`directory.policy_of`).
+  ///
+  /// A record with nothing written down is not a granted one: it predates the
+  /// field, and treating that as Allow all would have handed Archon every
+  /// agent that existed before the setting did.
+  static String _policyOf(Map<String, dynamic>? record) {
+    final value = record?['permission_ask'];
+    if (value == null) return 'ask';
+    final ask = value is bool ? value : value != 0;
+    return ask ? 'ask' : 'allow_all';
+  }
+
+  static bool _isCommandable(Map<String, dynamic>? record) =>
+      _policyOf(record) == 'allow_all';
+
+  /// The recorded choice as the app's own policy type, for the call that
+  /// starts a worker — which is also the call that writes it back.
+  static PermissionPolicy _permissionOf(Map<String, dynamic>? record) =>
+      _isCommandable(record) ? PermissionPolicy.allowAll : PermissionPolicy.ask;
+
+  /// Why Archon will not drive an agent, in the words its host side uses
+  /// (`directory.refusal_for`) so the answer reads the same either way.
+  static String _refusalFor(String title) =>
+      '"$title" is set to Ask, so it needs you to approve each tool. '
+      'Switch it to Allow all if you want me to run it.';
+
+  /// Bring `archon done` back from the host record into the app's own table.
+  ///
+  /// Returns the brief the listing should report.
+  Future<ArchonBrief?> _reconcileBrief(
+    String chatId,
+    ArchonBrief? brief,
+    Map<String, dynamic>? record,
+  ) async {
+    if (record == null) return brief;
+    if (record['archon_managed'] == true) return brief;
+    final note = record['archon_note']?.toString().trim() ?? '';
+    final doneAt = DateTime.tryParse('${record['archon_done_at'] ?? ''}');
+    if (note.isEmpty || doneAt == null) return brief;
+    // Already reconciled: switched off, with the same note.
+    if (brief != null && !brief.enabled && (brief.note?.trim() ?? '') == note) {
+      return brief;
+    }
+    final next =
+        (brief ?? ArchonBrief(chatId: chatId, updatedAt: doneAt.toLocal()))
+            .copyWith(
+              enabled: false,
+              note: note,
+              doneAt: doneAt.toLocal(),
+              updatedAt: doneAt.toLocal(),
+            );
+    try {
+      await _db.saveArchonBrief(next);
+    } catch (e) {
+      SafeLog.d('archon relay brief reconcile $chatId failed', e);
+      return brief;
+    }
+    return next;
+  }
 
   /// Live worker snapshots on [host], keyed by chat id.
   Future<Map<String, Map<String, dynamic>>> _liveAgents(Host host) async {
@@ -392,7 +563,14 @@ class ArchonRelayService {
   }
 
   /// Give an agent on another host work.
-  Future<Object?> _prompt(Map<String, dynamic> payload) async {
+  ///
+  /// Gated on the permission the user set for that agent, the same gate
+  /// `archon prompt` applies on Archon's own host. Without it, `remote
+  /// prompt` was the way around the whole permission system: the relay
+  /// prompted an agent on Ask, and starting its worker to do so rewrote the
+  /// record to Allow all — so one relayed prompt widened the user's setting
+  /// permanently and nothing ever told them.
+  Future<Object?> _prompt(Map<String, dynamic> payload, String callId) async {
     final hostId = payload['hostId']?.toString() ?? '';
     final chatId = payload['chatId']?.toString() ?? '';
     final text = payload['text']?.toString() ?? '';
@@ -421,10 +599,27 @@ class ArchonRelayService {
       );
     }
 
+    final record = (await _recordsFor(host))[chatId];
+    final permission = _permissionOf(record);
+    if (permission != PermissionPolicy.allowAll) {
+      throw _RelayRefusal(
+        'not_permitted',
+        _refusalFor(record?['title']?.toString() ?? chat?.title ?? chatId),
+      );
+    }
+
     // Every device derives the message from this id, so the prompt Archon
     // sends is one row everywhere rather than one per device that sees it.
+    //
+    // Derived from the call id rather than random: the daemon hands a call to
+    // one app at a time but falls through on a timeout, so the same work can
+    // still reach two of them. Two random ids would be two prompts in the
+    // agent's chat; one derived id is the host's own repeat guard catching it.
     final target = host;
-    final messageId = const Uuid().v4();
+    final messageId = const Uuid().v5(
+      Namespace.url.value,
+      'agenthorde/archon-relay/$callId',
+    );
     final createdAt = DateTime.now().toUtc().toIso8601String();
     Future<void> send() async {
       final channel = await _open(target).timeout(_perHostTimeout);
@@ -446,8 +641,10 @@ class ArchonRelayService {
       final prepare = _prepareChat;
       if (chat == null || prepare == null || !_needsWorker(e)) rethrow;
       // The host has no worker for this chat — usual for an agent nobody has
-      // opened since the daemon restarted. Start it and deliver once.
-      await prepare(target, chat);
+      // opened since the daemon restarted. Start it and deliver once, on the
+      // permission the record says the user chose; starting it is what writes
+      // that permission back, so anything else would rewrite their setting.
+      await prepare(target, chat, permission: permission);
       await send();
     }
     // The host has this turn. Without the marker the app reads the bubble it
@@ -654,6 +851,17 @@ class ArchonRelayService {
   }
 }
 
+/// One host's slice of the agent listing, so the hosts can be probed at once
+/// and still be reported in a stable order.
+class _HostAgents {
+  _HostAgents(this.agents, this.unreachable);
+
+  final List<Map<String, Object?>> agents;
+
+  /// Why this host could not be reached, or null when it could.
+  final Map<String, Object?>? unreachable;
+}
+
 /// A call this app will not or cannot make, phrased for Archon to read.
 class _RelayRefusal implements Exception {
   const _RelayRefusal(this.error, this.message);
@@ -699,7 +907,17 @@ class _RelayLink {
         await c.request('session.subscribe', {'relay': true});
         owner._onSubscribed();
         backoff = owner._retryDelay;
-        await Future.any([c.done, _sleep(null)]);
+        // Then say it again, on a timer, for as long as the link lives. The
+        // daemon drops a route that has gone quiet; without this the app
+        // would be dropped mid-conversation, and with no heartbeat at all a
+        // wedged tunnel could never be told apart from a healthy one.
+        var ended = false;
+        unawaited(c.done.whenComplete(() => ended = true));
+        while (!_closed && !ended && c.isOpen) {
+          await Future.any([c.done, _sleep(owner._heartbeat)]);
+          if (_closed || ended || !c.isOpen) break;
+          await c.request('session.subscribe', {'relay': true});
+        }
       } catch (e) {
         SafeLog.d('archon relay ${host.alias} unavailable', e);
       }

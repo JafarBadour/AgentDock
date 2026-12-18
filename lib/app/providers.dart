@@ -11,6 +11,7 @@ import '../services/agent_runtime_host.dart';
 import '../services/agent_session.dart';
 import '../services/agentdock_service.dart';
 import '../services/background_keep_alive.dart';
+import '../services/archon_host_records.dart';
 import '../services/archon_service.dart';
 import '../services/archon_skill_deploy.dart';
 import '../services/archon_relay_service.dart';
@@ -175,9 +176,13 @@ final archonRelayServiceProvider = Provider<ArchonRelayService>((ref) {
     // Prompting an agent with no live worker needs the provider API key, which
     // only the connect path can reach; without this the relay can talk to
     // agents that are already up and nothing else.
-    prepareChat: (host, chat) => ref
+    prepareChat: (host, chat, {required permission}) => ref
         .read(chatConnectCoordinatorProvider.notifier)
-        .ensureForRelay(host, chat),
+        .ensureForRelay(host, chat, permission: permission),
+    // The permission the user chose, and what `archon done` wrote, live only
+    // on the host's own agent records.
+    hostRecords: (host) =>
+        readArchonHostRecords(ref.read(sshServiceProvider).exec, host),
     // The same calls the app makes for itself. `force` drops the cached
     // readiness and stops the daemon first, so a wedged host can be recovered
     // without waiting for the user to come back and press Connect.
@@ -196,6 +201,13 @@ final archonRelayServiceProvider = Provider<ArchonRelayService>((ref) {
   return service;
 });
 
+/// Bumped when Archon is placed on, or moved to, a host.
+///
+/// Its own epoch rather than the catalog's: that one ticks every 400 ms off
+/// live host sync, so the relay re-read Archon's placement from SQLite 2.5
+/// times a second to answer a question that changes when the user taps Move.
+final archonPlacementEpochProvider = StateProvider<int>((ref) => 0);
+
 /// Runs the relay while the app is in the foreground — a closed app is not a
 /// route, and Archon is built to expect that.
 final archonRelayLifecycleProvider = Provider<void>((ref) {
@@ -210,7 +222,7 @@ final archonRelayLifecycleProvider = Provider<void>((ref) {
 
   ref.listen<bool>(appInForegroundProvider, (_, fg) => apply(fg));
   // Archon may have been placed on, or moved to, a different host.
-  ref.listen<int>(agentsCatalogEpochProvider, (_, _) {
+  ref.listen<int>(archonPlacementEpochProvider, (_, _) {
     if (relay.running) unawaited(relay.refreshHost());
   });
   apply(ref.read(appInForegroundProvider));

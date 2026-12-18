@@ -129,9 +129,10 @@ class RelayTest(unittest.IsolatedAsyncioTestCase):
             if apps[1].requests():
                 break
         self.assertEqual(1, len(apps[1].requests()))
-        # A fresh id, so the first app answering late cannot be mistaken for
-        # this one — it already ran out of time.
-        self.assertNotEqual(
+        # The same id, deliberately: the app derives the agent's message id
+        # from it, so if the first route does eventually run the work too, the
+        # host's repeat guard sees one prompt rather than two.
+        self.assertEqual(
             apps[0].requests()[0]["callId"], apps[1].requests()[0]["callId"]
         )
 
