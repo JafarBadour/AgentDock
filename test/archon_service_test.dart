@@ -1,9 +1,9 @@
 import 'dart:io';
 
-import 'package:agentplantation/data/local/app_database.dart';
-import 'package:agentplantation/data/models/archon_chat.dart';
-import 'package:agentplantation/data/models/host.dart';
-import 'package:agentplantation/services/archon_service.dart';
+import 'package:agenthorde/data/local/app_database.dart';
+import 'package:agenthorde/data/models/archon_chat.dart';
+import 'package:agenthorde/data/models/host.dart';
+import 'package:agenthorde/services/archon_service.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';

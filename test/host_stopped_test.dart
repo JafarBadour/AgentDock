@@ -5,17 +5,17 @@
 // still open. The bridge being up says nothing about the agent.
 import 'dart:async';
 
-import 'package:agentplantation/data/local/app_database.dart';
-import 'package:agentplantation/data/models/agent_mode.dart';
-import 'package:agentplantation/data/models/agent_model.dart';
-import 'package:agentplantation/data/models/chat.dart';
-import 'package:agentplantation/data/models/agent_provider.dart';
-import 'package:agentplantation/data/models/host.dart';
-import 'package:agentplantation/data/models/prompt_image.dart';
-import 'package:agentplantation/data/models/repo.dart';
-import 'package:agentplantation/services/agent_session.dart';
-import 'package:agentplantation/services/chat_session_runtime.dart';
-import 'package:agentplantation/services/cursor_acp_service.dart';
+import 'package:agenthorde/data/local/app_database.dart';
+import 'package:agenthorde/data/models/agent_mode.dart';
+import 'package:agenthorde/data/models/agent_model.dart';
+import 'package:agenthorde/data/models/chat.dart';
+import 'package:agenthorde/data/models/agent_provider.dart';
+import 'package:agenthorde/data/models/host.dart';
+import 'package:agenthorde/data/models/prompt_image.dart';
+import 'package:agenthorde/data/models/repo.dart';
+import 'package:agenthorde/services/agent_session.dart';
+import 'package:agenthorde/services/chat_session_runtime.dart';
+import 'package:agenthorde/services/cursor_acp_service.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 

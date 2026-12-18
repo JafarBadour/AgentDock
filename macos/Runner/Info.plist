@@ -13,9 +13,9 @@
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
 	<key>CFBundleDisplayName</key>
-	<string>AgentPlantation</string>
+	<string>AgentHorde</string>
 	<key>CFBundleName</key>
-	<string>AgentPlantation</string>
+	<string>AgentHorde</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>

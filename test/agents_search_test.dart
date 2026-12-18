@@ -1,8 +1,8 @@
-import 'package:agentplantation/data/models/agent_provider.dart';
-import 'package:agentplantation/data/models/chat.dart';
-import 'package:agentplantation/data/models/host.dart';
-import 'package:agentplantation/data/models/repo.dart';
-import 'package:agentplantation/features/agents/agents_screen.dart';
+import 'package:agenthorde/data/models/agent_provider.dart';
+import 'package:agenthorde/data/models/chat.dart';
+import 'package:agenthorde/data/models/host.dart';
+import 'package:agenthorde/data/models/repo.dart';
+import 'package:agenthorde/features/agents/agents_screen.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {

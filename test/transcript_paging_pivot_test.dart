@@ -1,5 +1,5 @@
-import 'package:agentplantation/data/models/chat_message.dart';
-import 'package:agentplantation/services/transcript_budget.dart';
+import 'package:agenthorde/data/models/chat_message.dart';
+import 'package:agenthorde/services/transcript_budget.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 ChatMessage _m(String id, String body, int sec) => ChatMessage(

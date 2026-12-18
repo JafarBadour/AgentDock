@@ -1,4 +1,4 @@
-import 'package:agentplantation/services/ssh_service.dart';
+import 'package:agenthorde/services/ssh_service.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 /// Lookups used to try `claude-code-acp` first, which on a host with both

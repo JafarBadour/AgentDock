@@ -1,4 +1,4 @@
-import 'package:agentplantation/services/agent_log.dart';
+import 'package:agenthorde/services/agent_log.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 /// Real lines, copied from a daemon log on This Mac. Older daemons wrote no

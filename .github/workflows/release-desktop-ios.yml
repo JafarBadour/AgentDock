@@ -38,11 +38,11 @@ jobs:
           echo "$KEYSTORE_B64" | base64 -d > ~/.android/debug.keystore
       - run: flutter build apk --release
       - name: Rename APK
-        run: cp build/app/outputs/flutter-apk/app-release.apk AgentPlantation-android.apk
+        run: cp build/app/outputs/flutter-apk/app-release.apk AgentHorde-android.apk
       - uses: actions/upload-artifact@v4
         with:
-          name: AgentPlantation-android
-          path: AgentPlantation-android.apk
+          name: AgentHorde-android
+          path: AgentHorde-android.apk
 
   macos:
     name: Build macOS
@@ -59,11 +59,11 @@ jobs:
       - name: Package
         run: |
           cd build/macos/Build/Products/Release
-          zip -r "$GITHUB_WORKSPACE/AgentPlantation-macos.zip" "AgentPlantation.app"
+          zip -r "$GITHUB_WORKSPACE/AgentHorde-macos.zip" "AgentHorde.app"
       - uses: actions/upload-artifact@v4
         with:
-          name: AgentPlantation-macos
-          path: AgentPlantation-macos.zip
+          name: AgentHorde-macos
+          path: AgentHorde-macos.zip
 
   windows:
     name: Build Windows
@@ -81,11 +81,11 @@ jobs:
         shell: pwsh
         run: |
           Compress-Archive -Path build/windows/x64/runner/Release/* `
-            -DestinationPath AgentPlantation-windows-x64.zip
+            -DestinationPath AgentHorde-windows-x64.zip
       - uses: actions/upload-artifact@v4
         with:
-          name: AgentPlantation-windows-x64
-          path: AgentPlantation-windows-x64.zip
+          name: AgentHorde-windows-x64
+          path: AgentHorde-windows-x64.zip
 
   linux:
     name: Build Linux (Ubuntu)
@@ -107,12 +107,12 @@ jobs:
       - run: flutter build linux --release
       - name: Package
         run: |
-          tar -czf AgentPlantation-linux-x64.tar.gz \
+          tar -czf AgentHorde-linux-x64.tar.gz \
             -C build/linux/x64/release/bundle .
       - uses: actions/upload-artifact@v4
         with:
-          name: AgentPlantation-linux-x64
-          path: AgentPlantation-linux-x64.tar.gz
+          name: AgentHorde-linux-x64
+          path: AgentHorde-linux-x64.tar.gz
 
   ios:
     name: Build iOS (unsigned)
@@ -127,16 +127,16 @@ jobs:
       - run: flutter pub get
       - name: Build iOS (no codesign)
         run: flutter build ios --release --no-codesign
-      - name: Package AgentPlantation.app
+      - name: Package AgentHorde.app
         run: |
           cd build/ios/iphoneos
-          APP="AgentPlantation.app"
+          APP="AgentHorde.app"
           if [ ! -d "$APP" ]; then APP="Runner.app"; fi
-          zip -r "$GITHUB_WORKSPACE/AgentPlantation-ios-unsigned.zip" "$APP"
+          zip -r "$GITHUB_WORKSPACE/AgentHorde-ios-unsigned.zip" "$APP"
       - uses: actions/upload-artifact@v4
         with:
-          name: AgentPlantation-ios-unsigned
-          path: AgentPlantation-ios-unsigned.zip
+          name: AgentHorde-ios-unsigned
+          path: AgentHorde-ios-unsigned.zip
 
   release:
     name: GitHub Release
@@ -152,16 +152,16 @@ jobs:
         with:
           generate_release_notes: true
           body: |
-            ## AgentPlantation builds
+            ## AgentHorde builds
 
-            - **macOS**: unzip `AgentPlantation-macos.zip` and open `AgentPlantation.app`
-            - **Android**: install `AgentPlantation-android.apk` (sideload)
-            - **Windows**: unzip `AgentPlantation-windows-x64.zip` and run `agentplantation.exe`
-            - **Linux (Ubuntu)**: `tar -xzf AgentPlantation-linux-x64.tar.gz` then run `./agentplantation`
-            - **iOS**: `AgentPlantation-ios-unsigned.zip` contains unsigned `AgentPlantation.app` — sign with your Apple Developer team in Xcode before installing on a device or submitting to App Store Connect
+            - **macOS**: unzip `AgentHorde-macos.zip` and open `AgentHorde.app`
+            - **Android**: install `AgentHorde-android.apk` (sideload)
+            - **Windows**: unzip `AgentHorde-windows-x64.zip` and run `agenthorde.exe`
+            - **Linux (Ubuntu)**: `tar -xzf AgentHorde-linux-x64.tar.gz` then run `./agenthorde`
+            - **iOS**: `AgentHorde-ios-unsigned.zip` contains unsigned `AgentHorde.app` — sign with your Apple Developer team in Xcode before installing on a device or submitting to App Store Connect
           files: |
-            artifacts/AgentPlantation-macos/AgentPlantation-macos.zip
-            artifacts/AgentPlantation-android/AgentPlantation-android.apk
-            artifacts/AgentPlantation-windows-x64/AgentPlantation-windows-x64.zip
-            artifacts/AgentPlantation-linux-x64/AgentPlantation-linux-x64.tar.gz
-            artifacts/AgentPlantation-ios-unsigned/AgentPlantation-ios-unsigned.zip
+            artifacts/AgentHorde-macos/AgentHorde-macos.zip
+            artifacts/AgentHorde-android/AgentHorde-android.apk
+            artifacts/AgentHorde-windows-x64/AgentHorde-windows-x64.zip
+            artifacts/AgentHorde-linux-x64/AgentHorde-linux-x64.tar.gz
+            artifacts/AgentHorde-ios-unsigned/AgentHorde-ios-unsigned.zip

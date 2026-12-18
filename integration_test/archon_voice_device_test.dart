@@ -1,6 +1,6 @@
-import 'package:agentplantation/data/secure/secure_store.dart';
-import 'package:agentplantation/services/archon_voice.dart';
-import 'package:agentplantation/services/deepgram_service.dart';
+import 'package:agenthorde/data/secure/secure_store.dart';
+import 'package:agenthorde/services/archon_voice.dart';
+import 'package:agenthorde/services/deepgram_service.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:integration_test/integration_test.dart';
 

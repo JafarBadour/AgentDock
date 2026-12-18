@@ -1,5 +1,5 @@
-import 'package:agentplantation/app/platform_layout.dart';
-import 'package:agentplantation/app/providers.dart';
+import 'package:agenthorde/app/platform_layout.dart';
+import 'package:agenthorde/app/providers.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {

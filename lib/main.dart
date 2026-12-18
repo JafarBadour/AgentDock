@@ -16,14 +16,14 @@ import 'features/hosts/hosts_screen.dart';
 import 'features/agents/agents_screen.dart';
 import 'services/local_host_bootstrap.dart';
 
-class AgentPlantationApp extends ConsumerStatefulWidget {
-  const AgentPlantationApp({super.key});
+class AgentHordeApp extends ConsumerStatefulWidget {
+  const AgentHordeApp({super.key});
 
   @override
-  ConsumerState<AgentPlantationApp> createState() => _AgentPlantationAppState();
+  ConsumerState<AgentHordeApp> createState() => _AgentHordeAppState();
 }
 
-class _AgentPlantationAppState extends ConsumerState<AgentPlantationApp>
+class _AgentHordeAppState extends ConsumerState<AgentHordeApp>
     with WidgetsBindingObserver {
   @override
   void initState() {
@@ -116,7 +116,7 @@ class _AgentPlantationAppState extends ConsumerState<AgentPlantationApp>
     final theme = buildAppTheme(dense: dense);
     return WithForegroundTask(
       child: MaterialApp.router(
-        title: 'AgentPlantation',
+        title: 'AgentHorde',
         debugShowCheckedModeBanner: false,
         theme: theme,
         darkTheme: theme,
@@ -152,5 +152,5 @@ void main() {
     databaseFactory = databaseFactoryFfi;
   }
   FlutterForegroundTask.initCommunicationPort();
-  runApp(const ProviderScope(child: AgentPlantationApp()));
+  runApp(const ProviderScope(child: AgentHordeApp()));
 }

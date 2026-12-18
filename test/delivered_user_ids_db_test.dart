@@ -2,11 +2,11 @@
 // whole by callers holding a Chat snapshot that knows nothing about it. One
 // such write silently emptying it would bring back the re-send on the next
 // launch, with nothing in the UI to say why.
-import 'package:agentplantation/data/local/app_database.dart';
-import 'package:agentplantation/data/models/agent_provider.dart';
-import 'package:agentplantation/data/models/chat.dart';
-import 'package:agentplantation/data/models/host.dart';
-import 'package:agentplantation/data/models/repo.dart';
+import 'package:agenthorde/data/local/app_database.dart';
+import 'package:agenthorde/data/models/agent_provider.dart';
+import 'package:agenthorde/data/models/chat.dart';
+import 'package:agenthorde/data/models/host.dart';
+import 'package:agenthorde/data/models/repo.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 

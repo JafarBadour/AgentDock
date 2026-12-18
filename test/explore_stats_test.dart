@@ -1,5 +1,5 @@
-import 'package:agentplantation/data/models/explore_stats.dart';
-import 'package:agentplantation/data/models/tool_call_state.dart';
+import 'package:agenthorde/data/models/explore_stats.dart';
+import 'package:agenthorde/data/models/tool_call_state.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
