@@ -818,6 +818,9 @@ class _NestedAgentRow extends StatelessWidget {
     // raw ACP delta, dozens a second, while the chat beside it streamed.
     return AgentRowActivityBuilder(
       runtime: runtime,
+      // So a chat with no runtime on this device still paints what the host
+      // says about it, instead of reading idle while its agent works.
+      chat: chat,
       builder: _build,
     );
   }
@@ -927,6 +930,17 @@ class _NestedAgentRow extends StatelessWidget {
                         ),
                       ),
                       if (tag != null) ...[const SizedBox(height: 4), tag!],
+                      if (activity.hostStatusAge != null) ...[
+                        const SizedBox(height: 2),
+                        Text(
+                          hostStatusAsOf(activity.hostStatusAge!),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: theme.textTheme.labelSmall?.copyWith(
+                            color: scheme.outline,
+                          ),
+                        ),
+                      ],
                     ],
                   ),
                 ),
@@ -1193,6 +1207,9 @@ class _PhoneChatCard extends StatelessWidget {
     // raw ACP delta, dozens a second, while the chat beside it streamed.
     return AgentRowActivityBuilder(
       runtime: runtime,
+      // So a chat with no runtime on this device still paints what the host
+      // says about it, instead of reading idle while its agent works.
+      chat: chat,
       builder: _build,
     );
   }
@@ -1350,8 +1367,11 @@ class _PhoneChatCard extends StatelessWidget {
                           ),
                         );
                       }
+                      final age = activity.hostStatusAge;
                       return Text(
-                        'Working…',
+                        age == null
+                            ? 'Working…'
+                            : 'Working · ${hostStatusAsOf(age)}',
                         style: theme.textTheme.labelSmall?.copyWith(
                           color: AppColors.accent.withValues(alpha: 0.9),
                         ),

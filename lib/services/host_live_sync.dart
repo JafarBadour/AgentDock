@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import '../data/local/app_database.dart';
+import '../data/models/chat.dart';
 import '../data/models/chat_message.dart';
 import '../data/models/host.dart';
 import '../data/secure/safe_log.dart';
@@ -147,6 +148,55 @@ class HostLiveSync {
     }
   }
 
+  /// Store what the host says about every chat on this link.
+  ///
+  /// The digest stream already carried `status` and this class threw it away,
+  /// so the agents list had only the in-memory runtimes to go on: a chat
+  /// nobody had opened on this device read idle while its agent was running.
+  /// For a many-agents product that is the one view that cannot be wrong.
+  Future<void> _onTick(HostTick tick) async {
+    var moved = false;
+    for (final chat in tick.chats.values) {
+      final status = _statusFromHost(chat.status);
+      if (status == null) continue;
+      try {
+        // Deliberately not conditional on the chat existing locally: the
+        // update matches zero rows for a chat this device has never seen, and
+        // the catalog sync that brings it in is already scheduled by the
+        // `chat_changed` event.
+        await _db.updateChatStatus(chat.chatId, status, asOf: tick.at);
+      } catch (e) {
+        SafeLog.d('live sync status write ${chat.chatId} failed', e);
+        continue;
+      }
+      // Only a *changed* status wakes the UI. The row is rewritten on every
+      // beat so its freshness stamp stays honest, but telling the agents list
+      // to reload every ten seconds per host would have it re-querying SQLite
+      // for a fleet that is sitting still.
+      if (_lastStatus[chat.chatId] != status) {
+        _lastStatus[chat.chatId] = status;
+        moved = true;
+      }
+    }
+    if (moved) onCatalogChanged();
+  }
+
+  /// Last status stored per chat, so an unchanged beat is silent.
+  final Map<String, ChatStatus> _lastStatus = {};
+
+  /// Host status vocabulary → the four values the list paints.
+  ///
+  /// `starting` and `waiting_permission` are both "this agent is mid-turn and
+  /// wants something": they read as working, because from the list's point of
+  /// view they are.
+  static ChatStatus? _statusFromHost(String status) => switch (status) {
+    'idle' => ChatStatus.idle,
+    'running' || 'starting' || 'waiting_permission' => ChatStatus.running,
+    'dead' => ChatStatus.dead,
+    'error' => ChatStatus.error,
+    _ => null,
+  };
+
   Future<void> _pullTail(AdsmClient client, String chatId) async {
     if (isChatLive(chatId)) return;
     final result = await client.request('transcript.pull', {
@@ -176,6 +226,7 @@ class _HostLink {
 
   AdsmClient? client;
   StreamSubscription<Map<String, dynamic>>? _sub;
+  StreamSubscription<HostTick>? _tickSub;
   bool _closed = false;
   Completer<void>? _wake;
   Timer? _catalogTimer;
@@ -194,6 +245,13 @@ class _HostLink {
           return;
         }
         client = c;
+        _tickSub = c.ticks.listen((tick) {
+          unawaited(
+            owner._onTick(tick).catchError((Object e) {
+              SafeLog.d('live sync tick failed ${host.alias}', e);
+            }),
+          );
+        });
         _sub = c.events.listen((params) {
           if (params['method'] == 'closed') return;
           unawaited(
@@ -212,6 +270,8 @@ class _HostLink {
       }
       await _sub?.cancel();
       _sub = null;
+      await _tickSub?.cancel();
+      _tickSub = null;
       client = null;
       if (c != null) await owner._pool.releaseClient(host.id, c);
       if (_closed) return;

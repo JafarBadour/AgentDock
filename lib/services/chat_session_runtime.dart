@@ -1365,6 +1365,7 @@ class ChatSessionRuntime extends ChangeNotifier {
       unawaited(_showIdleForStaleRunning(idleFor));
       return;
     }
+    hostRunningStale = false;
     remoteTurnActive = true;
     promptInFlight = true;
     activityLabel = st == 'waiting_permission'
