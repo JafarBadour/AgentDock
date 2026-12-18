@@ -25,13 +25,13 @@ import '../../services/chat_session_runtime.dart';
 import '../../services/cursor_acp_service.dart';
 import '../../services/ssh_service.dart';
 import 'agent_activity_strip.dart';
-import '../archon/archon_activity_panel.dart';
 import '../archon/archon_voice_bar.dart';
-import '../archon/archon_managed_panel.dart';
-import '../archon/archon_settings.dart';
 import 'agent_setup_guide.dart';
 import 'agent_status_indicators.dart';
 import 'chat_composer.dart';
+import 'chat_connection_banner.dart';
+import 'chat_title_bar.dart';
+import 'chat_toolbar_row.dart';
 import 'composer_model_footer.dart';
 import 'file_mention.dart';
 import 'image_paste.dart';
@@ -680,12 +680,6 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
     }
     return 'Could not switch model: $compact';
   }
-
-  /// One-line connect failure for the compact banner (full text on tap).
-  static String _compactConnectError(
-    Object error, {
-    required AgentProvider provider,
-  }) => compactConnectError(error, provider: provider);
 
   Future<void> _showFullConnectError(String full) async {
     if (!mounted) return;
@@ -1662,6 +1656,127 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
   }
 
 
+  /// Hand a message parked for a connect that has not landed back to the
+  /// composer — the only way out of a bring-up that is not going to finish.
+  void _editQueuedSend() {
+    final text = _deferredSendText;
+    final images = List<ChatImageRef>.from(_deferredSendImages);
+    _composerCtl.restore(text: text, images: images);
+    setState(() {
+      _deferredSendText = null;
+      _deferredSendImages = const [];
+    });
+  }
+
+  void _openProjectTerminal() {
+    final host = _host;
+    final repo = _repo;
+    if (host == null || repo == null) return;
+    final loc = Uri(
+      path: '/hosts/terminal/${host.id}',
+      queryParameters: {'cwd': repo.remotePath},
+    ).toString();
+    if (useDesktopShell(context)) {
+      context.go(loc);
+    } else {
+      context.push(loc);
+    }
+  }
+
+  /// Clear the error and try the handshake again from the top.
+  void _retryConnect(ChatSessionRuntime? runtime) {
+    setState(() {
+      _error = null;
+      _showSdkInstallGuide = false;
+    });
+    runtime?.lastError = null;
+    runtime?.deliveryError = null;
+    unawaited(() async {
+      await runtime?.resyncBusyFromHost();
+      await _ensureAcp();
+    }());
+  }
+
+  /// Dismiss the error banner.
+  ///
+  /// [runtime] is null for the setup-guide variant, which only ever cleared
+  /// the screen's own copy: a host that is still missing tmux should say so
+  /// again on the next attempt.
+  void _dismissError({ChatSessionRuntime? runtime}) {
+    setState(() {
+      _error = null;
+      _showSdkInstallGuide = false;
+    });
+    runtime?.lastError = null;
+    runtime?.deliveryError = null;
+  }
+
+  /// Close this device's session but leave the worker running on the host.
+  void _stopSessionFromSheet() {
+    unawaited(() async {
+      _cancelConnect();
+      final chat = _chat;
+      if (chat == null) return;
+      await ref.read(activeAcpSessionsProvider.notifier).close(chat.id);
+      if (mounted) {
+        _syncComposerRuntime(null);
+        setState(() {
+          _dropRuntime();
+          _error = null;
+        });
+      }
+    }());
+  }
+
+  /// The power icon, from the title bar or from the error banner.
+  ///
+  /// An ADSM bridge can report host-side health, so it gets the health sheet;
+  /// anything else gets the plain connect/disconnect sheet.
+  void _openConnectionControls({
+    required AdsmSession? adsmSession,
+    required bool connected,
+    required bool reconnecting,
+    bool fromTitleBar = false,
+  }) {
+    if (adsmSession != null) {
+      unawaited(
+        AdsmHealthSheet.show(
+          context,
+          session: adsmSession,
+          bridgeOpen: connected,
+          provider: _chat?.provider,
+          onReconnect: connected || _connecting ? null : _ensureAcp,
+          // Only ever offered from the title bar; the banner's icon sits next
+          // to its own Retry.
+          onForceReconnect: fromTitleBar
+              ? () {
+                  unawaited(_forceReconnect());
+                }
+              : null,
+          onNewSession: () {
+            unawaited(_startFreshSession());
+          },
+          onReauthed: () {
+            unawaited(_reconnectAfterReauth());
+          },
+          onStopped: _stopSessionFromSheet,
+        ),
+      );
+      return;
+    }
+    // Nothing connected and nothing in flight: the icon means "connect".
+    if (fromTitleBar && !connected && !_connecting) {
+      unawaited(_ensureAcp());
+      return;
+    }
+    unawaited(
+      _showConnectionControls(
+        connecting: _connecting || reconnecting,
+        connected: connected,
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     // Only rebuild this chat when *this* runtime attaches/detaches — not when
@@ -1724,494 +1839,104 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
         }();
         final connected = runtime != null && !runtime.closed;
         final reconnecting = runtime?.reconnecting ?? false;
+        final showGuide =
+            displayError != null &&
+            (_showSdkInstallGuide ||
+                ChatConnectionBanner.looksLikeSetupFailure(displayError));
 
         return Scaffold(
-          appBar: AppBar(
-            automaticallyImplyLeading: !useDesktopShell(context),
-            title: InkWell(
-              onTap: _renameChat,
-              borderRadius: BorderRadius.circular(8),
-              child: Padding(
-                padding: const EdgeInsets.symmetric(vertical: 2),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Flexible(
-                          child: Text(
-                            _chat!.title,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                          ),
-                        ),
-                        const SizedBox(width: 4),
-                        Icon(
-                          Icons.edit_outlined,
-                          size: 14,
-                          color: theme.colorScheme.onSurfaceVariant,
-                        ),
-                      ],
-                    ),
-                    ListenableBuilder(
-                      listenable: _chromeUiEpoch,
-                      builder: (context, _) {
-                        final statusLabel = _chromeStatusLabel(_runtime);
-                        return Text(
-                          '${_repo?.name ?? ''} · ${_chat!.provider.label}$statusLabel',
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: theme.textTheme.bodySmall,
-                        );
-                      },
-                    ),
-                  ],
-                ),
-              ),
+          appBar: ChatTitleBar(
+            title: _chat!.title,
+            subtitle: () =>
+                '${_repo?.name ?? ''} · ${_chat!.provider.label}'
+                '${_chromeStatusLabel(_runtime)}',
+            chromeEpoch: _chromeUiEpoch,
+            onRename: _renameChat,
+            connectState: Listenable.merge([_connectingN, _connectStatusN]),
+            connecting: () => _connecting,
+            connectStatus: () => _connectStatus,
+            reconnecting: reconnecting,
+            reconnectAttempts: runtime?.reconnectAttempts ?? 0,
+            connected: connected,
+            hasHostStatus: adsmSession != null,
+            onConnectTap: () => _openConnectionControls(
+              adsmSession: adsmSession,
+              connected: connected,
+              reconnecting: reconnecting,
+              fromTitleBar: true,
             ),
-            actions: [
-              if (_repo != null && _host != null)
-                IconButton(
-                  tooltip: 'Project files',
-                  onPressed: () {
-                    ProjectFilesScreen.open(
-                      context,
-                      host: _host!,
-                      rootPath: _repo!.remotePath,
-                      title: _repo!.name,
-                    );
-                  },
-                  icon: const Icon(Icons.folder_open_outlined),
-                ),
-              if (_repo != null && _host != null)
-                IconButton(
-                  tooltip: 'Terminal in project',
-                  onPressed: () {
-                    final loc = Uri(
-                      path: '/hosts/terminal/${_host!.id}',
-                      queryParameters: {'cwd': _repo!.remotePath},
-                    ).toString();
-                    if (useDesktopShell(context)) {
-                      context.go(loc);
-                    } else {
-                      context.push(loc);
-                    }
-                  },
-                  icon: const Icon(Icons.terminal),
-                ),
-              // Archon's own controls: who it looks after, and how it speaks.
-              if (_chat?.isArchon ?? false) ...[
-                IconButton(
-                  tooltip: 'What Archon did',
-                  icon: const Icon(Icons.history),
-                  onPressed: () => unawaited(ArchonActivityPanel.show(context)),
-                ),
-                IconButton(
-                  tooltip: 'Auto-managed agents',
-                  icon: const Icon(Icons.checklist_outlined),
-                  onPressed: () => unawaited(ArchonManagedPanel.show(context)),
-                ),
-                IconButton(
-                  tooltip: 'Archon settings',
-                  icon: const Icon(Icons.settings_outlined),
-                  onPressed: () => unawaited(ArchonSettingsSheet.show(context)),
-                ),
-              ],
-              // Forking Archon would make a second manager; there is one.
-              if (_repo != null &&
-                  _host != null &&
-                  _chat != null &&
-                  !_chat!.isArchon)
-                IconButton(
-                  tooltip: 'Fork agent — new agent, same context',
-                  onPressed: _forking ? null : () => unawaited(_forkChat()),
-                  icon: _forking
-                      ? const SizedBox(
-                          width: 18,
-                          height: 18,
-                          child: CircularProgressIndicator(strokeWidth: 2),
-                        )
-                      : const Icon(Icons.call_split),
-                ),
-              ListenableBuilder(
-                listenable: Listenable.merge([_connectingN, _connectStatusN]),
-                builder: (context, _) {
-                  final connecting = _connecting;
-                  final connectStatus = _connectStatus;
-                  return Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      if (connecting || reconnecting)
-                        Padding(
-                          padding: const EdgeInsets.only(right: 4),
-                          child: Tooltip(
-                            message:
-                                connectStatus ??
-                                'Reconnecting (${runtime?.reconnectAttempts ?? 0})…',
-                            child: const SizedBox(
-                              width: 18,
-                              height: 18,
-                              child: CircularProgressIndicator(strokeWidth: 2),
-                            ),
-                          ),
-                        ),
-                      IconButton(
-                        tooltip: connecting
-                            ? (connectStatus ?? 'Connecting — tap for controls')
-                            : reconnecting
-                            ? 'Reconnecting — tap for controls'
-                            : adsmSession != null
-                            ? 'ADSM host status'
-                            : connected
-                            ? 'Agent live — keeps running on the host if you disconnect'
-                            : 'Connect agent',
-                        onPressed: () {
-                          if (adsmSession != null) {
-                            unawaited(
-                              AdsmHealthSheet.show(
-                                context,
-                                session: adsmSession,
-                                bridgeOpen: connected,
-                                provider: _chat?.provider,
-                                onReconnect: connected || connecting
-                                    ? null
-                                    : _ensureAcp,
-                                onForceReconnect: () {
-                                  unawaited(_forceReconnect());
-                                },
-                                onNewSession: () {
-                                  unawaited(_startFreshSession());
-                                },
-                                onReauthed: () {
-                                  unawaited(_reconnectAfterReauth());
-                                },
-                                onStopped: () {
-                                  unawaited(() async {
-                                    _cancelConnect();
-                                    final chat = _chat;
-                                    if (chat == null) return;
-                                    await ref
-                                        .read(
-                                          activeAcpSessionsProvider.notifier,
-                                        )
-                                        .close(chat.id);
-                                    if (mounted) {
-                                      _syncComposerRuntime(null);
-                                      setState(() {
-                                        _dropRuntime();
-                                        _error = null;
-                                      });
-                                    }
-                                  }());
-                                },
-                              ),
-                            );
-                            return;
-                          }
-                          if (!connected && !connecting) {
-                            unawaited(_ensureAcp());
-                            return;
-                          }
-                          unawaited(
-                            _showConnectionControls(
-                              connecting: connecting || reconnecting,
-                              connected: connected,
-                            ),
-                          );
-                        },
-                        icon: Icon(
-                          connecting || reconnecting
-                              ? Icons.power_settings_new
-                              : connected
-                              ? Icons.sensors
-                              : Icons.link,
-                        ),
-                      ),
-                    ],
-                  );
-                },
-              ),
-            ],
+            onProjectFiles: _repo != null && _host != null
+                ? () => ProjectFilesScreen.open(
+                    context,
+                    host: _host!,
+                    rootPath: _repo!.remotePath,
+                    title: _repo!.name,
+                  )
+                : null,
+            onTerminal: _repo != null && _host != null
+                ? _openProjectTerminal
+                : null,
+            archon: _chat?.isArchon ?? false,
+            // Forking Archon would make a second manager; there is one.
+            onFork: _repo != null && _host != null && !_chat!.isArchon
+                ? () => unawaited(_forkChat())
+                : null,
+            forking: _forking,
           ),
           body: Column(
             children: [
-              Material(
-                color: theme.colorScheme.surfaceContainerHighest.withValues(
-                  alpha: 0.4,
-                ),
-                child: SingleChildScrollView(
-                  scrollDirection: Axis.horizontal,
-                  padding: const EdgeInsets.fromLTRB(12, 8, 12, 8),
-                  child: Row(
-                    children: [
-                      _ToolbarChip(
-                        icon: Icons.tune,
-                        label: _mode.label,
-                        opensMenu: true,
-                        onTap: _pickMode,
-                      ),
-                      const SizedBox(width: 8),
-                      _ToolbarChip(
-                        icon: Icons.auto_awesome_outlined,
-                        label: _selectedModel?.name ?? 'Model',
-                        detail: () {
-                          final usage = TurnMetricsLabel.formatContextUsage(
-                            runtime?.usageTokensUsed,
-                            runtime?.usageContextSize,
-                          );
-                          if (usage != null) return usage;
-                          final badges = _selectedModel?.badges.join(' · ');
-                          return (badges != null && badges.isNotEmpty)
-                              ? badges
-                              : null;
-                        }(),
-                        opensMenu: true,
-                        onTap: _pickModel,
-                      ),
-                      const SizedBox(width: 8),
-                      _ToolbarChip(
-                        icon: _permission == PermissionPolicy.allowAll
-                            ? Icons.verified_user_outlined
-                            : Icons.privacy_tip_outlined,
-                        label: _permission.label,
-                        selected: _permission == PermissionPolicy.allowAll,
-                        onTap: () => _setPermission(
-                          _permission == PermissionPolicy.allowAll
-                              ? PermissionPolicy.ask
-                              : PermissionPolicy.allowAll,
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-              ListenableBuilder(
-                listenable: Listenable.merge([_connectingN, _connectStatusN]),
-                builder: (context, _) {
-                  if (_deferredSendText == null) return const SizedBox.shrink();
-                  return Material(
-                    color: theme.colorScheme.surfaceContainerHighest.withValues(
-                      alpha: 0.7,
-                    ),
-                    child: Padding(
-                      padding: const EdgeInsets.fromLTRB(12, 6, 8, 6),
-                      child: Row(
-                        children: [
-                          Icon(
-                            Icons.schedule,
-                            size: 16,
-                            color: theme.colorScheme.onSurfaceVariant,
-                          ),
-                          const SizedBox(width: 8),
-                          Expanded(
-                            child: Text(
-                              _connecting
-                                  ? 'Message queued — ${_connectStatus ?? 'connecting…'}'
-                                  : 'Message queued — waiting for host',
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: theme.textTheme.bodySmall,
-                            ),
-                          ),
-                          TextButton(
-                            style: TextButton.styleFrom(
-                              visualDensity: VisualDensity.compact,
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 8,
-                              ),
-                            ),
-                            onPressed: () {
-                              final text = _deferredSendText;
-                              final images = List<ChatImageRef>.from(
-                                _deferredSendImages,
-                              );
-                              _composerCtl.restore(
-                                text: text,
-                                images: images,
-                              );
-                              setState(() {
-                                _deferredSendText = null;
-                                _deferredSendImages = const [];
-                              });
-                            },
-                            child: const Text('Edit'),
-                          ),
-                        ],
-                      ),
-                    ),
+              ChatToolbarRow(
+                mode: _mode,
+                modelLabel: _selectedModel?.name ?? 'Model',
+                modelDetail: () {
+                  final usage = TurnMetricsLabel.formatContextUsage(
+                    runtime?.usageTokensUsed,
+                    runtime?.usageContextSize,
                   );
-                },
-              ),
-              if (displayError != null &&
-                  (_showSdkInstallGuide ||
-                      displayError.toLowerCase().contains('tmux') ||
-                      displayError.toLowerCase().contains('not installed')))
-                ConstrainedBox(
-                  constraints: BoxConstraints(
-                    maxHeight: MediaQuery.sizeOf(context).height * 0.38,
-                  ),
-                  child: SingleChildScrollView(
-                    child: AgentSetupErrorBanner(
-                      message: displayError,
-                      setupGuide: guide,
-                      onDismiss: () => setState(() {
-                        _error = null;
-                        _showSdkInstallGuide = false;
-                      }),
-                    ),
-                  ),
-                )
-              else if (displayError != null)
-                Material(
-                  color: theme.colorScheme.errorContainer.withValues(
-                    alpha: 0.9,
-                  ),
-                  child: Padding(
-                    padding: const EdgeInsets.fromLTRB(8, 2, 0, 2),
-                    child: Row(
-                      children: [
-                        Icon(
-                          Icons.error_outline,
-                          size: 18,
-                          color: theme.colorScheme.onErrorContainer,
-                        ),
-                        const SizedBox(width: 8),
-                        Expanded(
-                          child: InkWell(
-                            onTap: () =>
-                                unawaited(_showFullConnectError(displayError)),
-                            child: Text(
-                              _compactConnectError(
-                                displayError,
-                                provider:
-                                    _chat?.provider ?? AgentProvider.cursor,
-                              ),
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: theme.textTheme.bodySmall?.copyWith(
-                                color: theme.colorScheme.onErrorContainer,
-                                fontWeight: FontWeight.w500,
-                              ),
-                            ),
-                          ),
-                        ),
-                        if (!connected)
-                          TextButton(
-                            style: TextButton.styleFrom(
-                              visualDensity: VisualDensity.compact,
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 8,
-                              ),
-                            ),
-                            onPressed: _connecting
-                                ? null
-                                : () {
-                                    setState(() {
-                                      _error = null;
-                                      _showSdkInstallGuide = false;
-                                    });
-                                    runtime?.lastError = null;
-                                    runtime?.deliveryError = null;
-                                    unawaited(() async {
-                                      await runtime?.resyncBusyFromHost();
-                                      await _ensureAcp();
-                                    }());
-                                  },
-                            child: const Text('Retry'),
-                          ),
-                        IconButton(
-                          tooltip: 'Connection controls',
-                          visualDensity: VisualDensity.compact,
-                          icon: Icon(
-                            Icons.power_settings_new,
-                            size: 20,
-                            color: theme.colorScheme.onErrorContainer,
-                          ),
-                          onPressed: () {
-                            if (adsmSession != null) {
-                              unawaited(
-                                AdsmHealthSheet.show(
-                                  context,
-                                  session: adsmSession,
-                                  bridgeOpen: connected,
-                                  provider: _chat?.provider,
-                                  onReconnect: connected || _connecting
-                                      ? null
-                                      : _ensureAcp,
-                                  onNewSession: () {
-                                    unawaited(_startFreshSession());
-                                  },
-                                  onReauthed: () {
-                                    unawaited(_reconnectAfterReauth());
-                                  },
-                                  onStopped: () {
-                                    unawaited(() async {
-                                      _cancelConnect();
-                                      final chat = _chat;
-                                      if (chat == null) return;
-                                      await ref
-                                          .read(
-                                            activeAcpSessionsProvider.notifier,
-                                          )
-                                          .close(chat.id);
-                                      if (mounted) {
-                                        _syncComposerRuntime(null);
-                                        setState(() {
-                                          _dropRuntime();
-                                          _error = null;
-                                        });
-                                      }
-                                    }());
-                                  },
-                                ),
-                              );
-                            } else {
-                              unawaited(
-                                _showConnectionControls(
-                                  connecting: _connecting || reconnecting,
-                                  connected: connected,
-                                ),
-                              );
-                            }
-                          },
-                        ),
-                        if (isAgentAuthFailureText(displayError))
-                          TextButton(
-                            style: TextButton.styleFrom(
-                              visualDensity: VisualDensity.compact,
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 8,
-                              ),
-                            ),
-                            onPressed: (_connecting || _authReauthInFlight)
-                                ? null
-                                : () => unawaited(
-                                    _promptAuthReauth(fromUser: true),
-                                  ),
-                            child: const Text('Reauth'),
-                          ),
-                        IconButton(
-                          tooltip: 'Dismiss',
-                          visualDensity: VisualDensity.compact,
-                          icon: Icon(
-                            Icons.close,
-                            size: 18,
-                            color: theme.colorScheme.onErrorContainer,
-                          ),
-                          onPressed: () {
-                            setState(() {
-                              _error = null;
-                              _showSdkInstallGuide = false;
-                            });
-                            runtime?.lastError = null;
-                            runtime?.deliveryError = null;
-                          },
-                        ),
-                      ],
-                    ),
-                  ),
+                  if (usage != null) return usage;
+                  final badges = _selectedModel?.badges.join(' · ');
+                  return (badges != null && badges.isNotEmpty) ? badges : null;
+                }(),
+                permission: _permission,
+                onPickMode: _pickMode,
+                onPickModel: _pickModel,
+                onTogglePermission: () => _setPermission(
+                  _permission == PermissionPolicy.allowAll
+                      ? PermissionPolicy.ask
+                      : PermissionPolicy.allowAll,
                 ),
+              ),
+              QueuedSendBanner(
+                connectState: Listenable.merge([
+                  _connectingN,
+                  _connectStatusN,
+                ]),
+                connecting: () => _connecting,
+                connectStatus: () => _connectStatus,
+                queued: () => _deferredSendText != null,
+                onEdit: _editQueuedSend,
+              ),
+              if (displayError != null)
+                ChatConnectionBanner(
+                  message: displayError,
+                  provider: _chat?.provider ?? AgentProvider.cursor,
+                  setupGuide: guide,
+                  showSetupGuide: showGuide,
+                  connected: connected,
+                  connecting: _connecting,
+                  reauthInFlight: _authReauthInFlight,
+                  onShowFull: (full) => unawaited(_showFullConnectError(full)),
+                  onRetry: () => _retryConnect(runtime),
+                  onConnectionControls: () => _openConnectionControls(
+                    adsmSession: adsmSession,
+                    connected: connected,
+                    reconnecting: reconnecting,
+                  ),
+                  onReauth: () => unawaited(_promptAuthReauth(fromUser: true)),
+                  onDismiss: () =>
+                      _dismissError(runtime: showGuide ? null : runtime),
+                ),
+
               Expanded(
                 child: TranscriptView(
                   snapshot: _publisher.snapshot,
@@ -2417,82 +2142,3 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
   }
 }
 
-/// Compact toolbar control. Sized for a phone: icon, short label, and an
-/// optional detail line that is dropped when there is no room.
-class _ToolbarChip extends StatelessWidget {
-  const _ToolbarChip({
-    required this.icon,
-    required this.label,
-    required this.onTap,
-    this.detail,
-    this.selected = false,
-    this.opensMenu = false,
-  });
-
-  final IconData icon;
-  final String label;
-  final String? detail;
-  final bool selected;
-  final bool opensMenu;
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final scheme = theme.colorScheme;
-    final foreground = selected
-        ? scheme.onSecondaryContainer
-        : scheme.onSurface;
-
-    return Material(
-      color: selected ? scheme.secondaryContainer : scheme.surface,
-      shape: StadiumBorder(side: BorderSide(color: scheme.outlineVariant)),
-      clipBehavior: Clip.antiAlias,
-      child: InkWell(
-        onTap: onTap,
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(12, 7, 10, 7),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Icon(icon, size: 16, color: foreground),
-              const SizedBox(width: 7),
-              ConstrainedBox(
-                constraints: const BoxConstraints(maxWidth: 220),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Text(
-                      label,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: theme.textTheme.labelLarge?.copyWith(
-                        color: foreground,
-                      ),
-                    ),
-                    if (detail != null && detail!.isNotEmpty)
-                      Text(
-                        detail!,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: theme.textTheme.labelSmall?.copyWith(
-                          color: scheme.onSurfaceVariant,
-                        ),
-                      ),
-                  ],
-                ),
-              ),
-              if (opensMenu)
-                Icon(
-                  Icons.expand_more,
-                  size: 16,
-                  color: scheme.onSurfaceVariant,
-                ),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-}
