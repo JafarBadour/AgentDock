@@ -1,0 +1,10 @@
+36
+# The number of issues `flutter analyze` is allowed to report (first line
+# above; everything else here is ignored). Errors fail CI regardless of this
+# number — see the "Analyze" steps in .github/workflows/ci.yml.
+#
+# 36 = 6 warnings + 30 infos + 0 errors, the state of the tree when CI was
+# first wired up.
+#
+# Only ever move this down. If a PR needs it raised, the issue it is covering
+# for is the thing to fix.

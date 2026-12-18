@@ -1,0 +1,6 @@
+# What CI needs to run the host suite. ADSM itself has no third-party runtime
+# dependencies on purpose — it is curl'd onto strangers' machines and runs on
+# whatever python3 is there — so this is the test runner and nothing else.
+# It lives under .github/ rather than host/ so nobody mistakes it for something
+# the daemon needs installed on a host.
+pytest==8.3.4
