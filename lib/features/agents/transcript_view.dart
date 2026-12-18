@@ -213,10 +213,46 @@ class _TranscriptViewState extends State<TranscriptView> {
         hasMoreOlder: live.hasMoreOlder,
       );
     }
-    final delta = (live.blocks.length + live.tailCount) -
-        (next.blocks.length + next.tailCount);
-    _newWhileFrozen.value = delta < 0 ? 0 : delta;
+    // Rows merged in by a "load earlier" are painted, so they are seen, not
+    // new — recording them silently first is what keeps a prepend from
+    // cancelling out the badge.
+    _recordRows(next, count: false);
+    _recordRows(live, count: true);
     if (!identical(next, frozen)) setState(() => _frozen = next);
+  }
+
+  /// Row identities the reader has already been shown (or already counted).
+  Set<String> _seenRows = const {};
+
+  /// Row identity for the badge: the id, without the row-kind prefix.
+  ///
+  /// A queued prompt and the user bubble it is promoted into are one row to
+  /// the reader (`queued:<id>` → `entry:<id>`); counting both reported two new
+  /// messages for one.
+  static String _rowIdentity(Key key) {
+    final s = key is ValueKey<String> ? key.value : key.toString();
+    final colon = s.indexOf(':');
+    return colon < 0 ? s : s.substring(colon + 1);
+  }
+
+  /// Fold [snap]'s rows into [_seenRows], bumping the badge for rows that are
+  /// new when [count].
+  ///
+  /// Counting by identity rather than by `blocks.length + tailCount` is the
+  /// whole fix: a streamed reply *moves* from the tail into the block list
+  /// when it commits, so the arithmetic difference was zero and the badge read
+  /// 0 for a reply that had fully landed. An identity, once counted, stays
+  /// counted until the reader comes back to the live end.
+  void _recordRows(TranscriptSnapshot snap, {required bool count}) {
+    final rows = snap.tailCount + snap.blocks.length;
+    if (rows == 0) return;
+    final seen = _seenRows.isEmpty ? <String>{} : _seenRows;
+    var added = 0;
+    for (var i = 0; i < rows; i++) {
+      if (seen.add(_rowIdentity(_keyAt(snap, i))) && count) added++;
+    }
+    _seenRows = seen;
+    if (added > 0) _newWhileFrozen.value += added;
   }
 
   void _setFollowing(bool follow) {
@@ -225,8 +261,11 @@ class _TranscriptViewState extends State<TranscriptView> {
     setState(() {
       // Freezing keeps the live rows' text fixed (no re-parse); shimmer and
       // auto-expand are driven by [_following] instead.
-      _frozen = follow ? null : widget.snapshot.value;
-      if (follow) _newWhileFrozen.value = 0;
+      final frozen = follow ? null : widget.snapshot.value;
+      _frozen = frozen;
+      _newWhileFrozen.value = 0;
+      _seenRows = const {};
+      if (frozen != null) _recordRows(frozen, count: false);
     });
   }
 
