@@ -34,7 +34,7 @@ say "AgentHorde · ADSM install"
 # lib/services/adsm_bundle.dart — adsm_version_sync_test asserts both lists
 # match. A missing module is an ImportError on the first `-m adsm`, which is
 # how the documented one-liner (and the in-app GitHub fallback) used to fail.
-ADSM_MODULES="__init__.py __main__.py paths.py protocol.py diag.py worker.py daemon.py cli.py scheduler.py transcript.py process_hygiene.py images.py transport.py winproc.py"
+ADSM_MODULES="__init__.py __main__.py paths.py protocol.py diag.py worker.py agent_launch.py daemon.py cli.py scheduler.py transcript.py process_hygiene.py images.py transport.py winproc.py"
 ARCHON_MODULES="__init__.py __main__.py paths.py store.py triggers.py directory.py cli.py daemon.py"
 
 if [ -n "$LOCAL_HOST" ]; then
