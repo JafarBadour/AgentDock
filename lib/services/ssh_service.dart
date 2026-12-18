@@ -176,8 +176,7 @@ bool isAcpSessionGoneText(String text) {
   // {'code': -32002, 'message': 'Resource not found', 'data': {'sessionId': …}}
   // Matching on the word "session" alone was never going to catch that, so the
   // chat kept the dead id, accepted messages and answered none of them.
-  final namesSessionId =
-      t.contains('sessionid') || t.contains('session_id');
+  final namesSessionId = t.contains('sessionid') || t.contains('session_id');
   if (namesSessionId &&
       (t.contains('-32002') || t.contains('resource not found'))) {
     return true;
@@ -368,7 +367,7 @@ export PATH="$HOME/.local/bin:$PATH"
 if command -v agentdock-adsm >/dev/null 2>&1; then
   agentdock-adsm stop 2>/dev/null || true
 fi
-pkill -f '[p]ython[0-9.]* -m adsm serve' 2>/dev/null || true
+pkill -f '[Pp]ython[0-9.]* -m adsm serve' 2>/dev/null || true
 rm -f "$HOME/.agentdock/adsm.sock" 2>/dev/null || true
 rm -f "$HOME/.agentdock/adsm.pid" 2>/dev/null || true
 exit 0
@@ -1757,7 +1756,7 @@ test -x "$HOME/.local/bin/codex-acp"
       throw MissingToolException(
         label,
         '`npm install -g $package` finished but `${shimNames.first}` was not '
-            'found. Check that npm\'s global folder is on PATH.',
+        'found. Check that npm\'s global folder is on PATH.',
       );
     }
     _cacheToolPath('$cacheKey:${host.id}', path);
@@ -2481,12 +2480,12 @@ exec python3 -m archon "$@"
 set -e
 chmod +x "$HOME/.local/bin/agentdock-adsm"
 export PATH="$HOME/.local/bin:$PATH"
-pkill -f '[p]ython[0-9.]* -m adsm serve' 2>/dev/null || true
+pkill -f '[Pp]ython[0-9.]* -m adsm serve' 2>/dev/null || true
 for i in 1 2 3 4 5 6 7 8 9 10; do
-  pgrep -f '[p]ython[0-9.]* -m adsm serve' >/dev/null 2>&1 || break
+  pgrep -f '[Pp]ython[0-9.]* -m adsm serve' >/dev/null 2>&1 || break
   sleep 0.5
 done
-pkill -KILL -f '[p]ython[0-9.]* -m adsm serve' 2>/dev/null || true
+pkill -KILL -f '[Pp]ython[0-9.]* -m adsm serve' 2>/dev/null || true
 rm -f "$HOME/.agentdock/adsm.sock" 2>/dev/null || true
 if ! agentdock-adsm ensure-running; then
   echo "ADSM_START_FAILED" >&2
@@ -2511,9 +2510,7 @@ fi
 
     try {
       final home = localHostHome();
-      final share = Directory(
-        localFsPath('$home/.local/share/agentdock/host'),
-      );
+      final share = Directory(localFsPath('$home/.local/share/agentdock/host'));
       final binDir = Directory(localFsPath('$home/.local/bin'));
       await binDir.create(recursive: true);
       for (final entry in payloads.entries) {
@@ -2529,9 +2526,7 @@ fi
       await File(
         '${binDir.path}${Platform.pathSeparator}agentdock-adsm',
       ).writeAsString(_adsmWrapper);
-      final archonBin = File(
-        '${binDir.path}${Platform.pathSeparator}archon',
-      );
+      final archonBin = File('${binDir.path}${Platform.pathSeparator}archon');
       await archonBin.writeAsString(_archonWrapper);
       await _execLocal(
         'chmod +x ${shellQuote(archonBin.path)}',
@@ -3012,10 +3007,7 @@ exit 1
       final home = await remoteHomeDirectory(host);
       out = out == '~'
           ? home
-          : joinRemotePath(
-              home,
-              out.substring(out.startsWith('~/') ? 2 : 1),
-            );
+          : joinRemotePath(home, out.substring(out.startsWith('~/') ? 2 : 1));
     } else if (!remote_path.isAbsoluteRemotePath(out)) {
       out = joinRemotePath(rootPath, out);
     }

@@ -36,10 +36,9 @@ void main() {
       dotAll: true,
     ).firstMatch(ssh);
     expect(block, isNotNull, reason: 'no _bundledArchonFiles list');
-    final uploaded = RegExp(r"'(\w+\.py)'")
-        .allMatches(block!.group(1)!)
-        .map((m) => m.group(1))
-        .toSet();
+    final uploaded = RegExp(
+      r"'(\w+\.py)'",
+    ).allMatches(block!.group(1)!).map((m) => m.group(1)).toSet();
     final onDisk = Directory('host/archon')
         .listSync()
         .whereType<File>()
@@ -57,10 +56,9 @@ void main() {
     // Archon rides the same upload as ADSM; a module left out of the assets
     // reaches no host, and the failure looks like Archon simply not working.
     final pubspec = File('pubspec.yaml').readAsStringSync();
-    final shipped = RegExp(r'host/archon/(\w+\.py)')
-        .allMatches(pubspec)
-        .map((m) => m.group(1))
-        .toSet();
+    final shipped = RegExp(
+      r'host/archon/(\w+\.py)',
+    ).allMatches(pubspec).map((m) => m.group(1)).toSet();
     final needed = Directory('host/archon')
         .listSync()
         .whereType<File>()
@@ -85,6 +83,39 @@ void main() {
   /// then reported "no route", which reads as "no app is connected" rather
   /// than "this host is stale".
   const methodsByVersion = <String, List<String>>{
+    // 0.7.16 stops every other `adsm serve` on the account when a device
+    // connects (and at start-up), after restarts on macOS left one daemon
+    // per upgrade behind — each running its own idle reaper over the same
+    // sessions. No new method; the sweep rides every connection and
+    // `ensure-running`, which is why the version had to move.
+    '0.7.16': [
+      'agents.delete',
+      'agents.ensure',
+      'agents.list',
+      'agents.stop',
+      'archon.log',
+      'archon.relay',
+      'archon.reply',
+      'archon.routes',
+      'chats.fork',
+      'chats.notify',
+      'daemon.shutdown',
+      'daemon.status',
+      'ping',
+      'schedules.delete',
+      'schedules.list',
+      'schedules.run_now',
+      'schedules.upsert',
+      'session.cancel',
+      'session.prompt',
+      'session.refresh_models',
+      'session.respond_permission',
+      'session.set_mode',
+      'session.set_model',
+      'session.subscribe',
+      'transcript.pull',
+      'transcript.sync',
+    ],
     // 0.7.15 recognises the Claude adapter's own wording for a resume id it
     // no longer holds (`-32002 Resource not found`, session named only in the
     // payload), so the worker reopens the session and resends instead of
@@ -210,10 +241,9 @@ void main() {
 
   test('the daemon RPC surface is pinned to the declared VERSION', () {
     final daemon = File('host/adsm/daemon.py').readAsStringSync();
-    final actual = RegExp(r'''method == ["']([a-z_.]+)["']''')
-        .allMatches(daemon)
-        .map((m) => m.group(1)!)
-        .toSet();
+    final actual = RegExp(
+      r'''method == ["']([a-z_.]+)["']''',
+    ).allMatches(daemon).map((m) => m.group(1)!).toSet();
     expect(actual, isNotEmpty, reason: 'no dispatch found in daemon.py');
 
     final pinned = methodsByVersion[kRequiredAdsmVersion];
@@ -241,10 +271,9 @@ void main() {
   test('every daemon RPC method is reachable from a bundled asset', () {
     // The daemon is only as deployable as the file list in pubspec.yaml.
     final pubspec = File('pubspec.yaml').readAsStringSync();
-    final shipped = RegExp(r'host/adsm/(\w+\.py)')
-        .allMatches(pubspec)
-        .map((m) => m.group(1))
-        .toSet();
+    final shipped = RegExp(
+      r'host/adsm/(\w+\.py)',
+    ).allMatches(pubspec).map((m) => m.group(1)).toSet();
     final needed = Directory('host/adsm')
         .listSync()
         .whereType<File>()

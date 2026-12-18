@@ -33,6 +33,30 @@ from .worker import Worker, agent_alive
 # reverts by itself the moment the app goes away.
 _IDLE_STOP_SECONDS = 15 * 60
 _IDLE_STOP_SECONDS_ATTACHED = 2 * 60 * 60
+# Minimum gap between sibling-daemon sweeps triggered by client connects.
+_STRAY_SWEEP_EVERY = 60.0
+
+
+def owns_pid_file() -> bool:
+    """True when the pid file names this process — i.e. we are *the* daemon."""
+    try:
+        text = paths.pid_path().read_text(encoding="utf-8")
+    except OSError:
+        return False
+    return text.strip() == str(os.getpid())
+
+
+def journal_age_seconds(journal) -> float:
+    """Seconds since the agent last wrote its journal; 0 when there is none."""
+    import time
+
+    try:
+        mtime = os.stat(journal).st_mtime
+    except OSError:
+        return 0.0
+    return max(0.0, time.time() - mtime)
+
+
 _MAINTENANCE_EVERY = 60
 # Stream chunks are fanned out live but must not accumulate in RAM.
 _EVENT_LOG_SKIP_KINDS = frozenset({"text", "thought", "activity", "chat_changed"})
@@ -64,6 +88,8 @@ class Daemon:
         self.scheduler = scheduler.Scheduler(self)
         # Set by run_serve(); daemon.shutdown flips it to exit cleanly.
         self._stop_event: Optional[asyncio.Event] = None
+        # Last time this daemon swept its siblings (monotonic seconds).
+        self._last_stray_sweep = 0.0
 
     def request_shutdown(self) -> None:
         if self._stop_event is not None:
@@ -78,6 +104,12 @@ class Daemon:
 
         pid = paths.pid_path()
         pid.write_text(str(os.getpid()), encoding="utf-8")
+
+        # The restart scripts could not always kill the previous daemon (a
+        # case-sensitive pkill missed Homebrew's `Python`), so take over
+        # explicitly: whoever holds the pid file is the daemon, every other
+        # `adsm serve` on this account is a stray.
+        await self._reap_strays(force=True)
 
         # Adopt existing session dirs (status only until ensure attaches).
         for d in paths.sessions_dir().iterdir():
@@ -94,12 +126,48 @@ class Daemon:
                     w.status = (
                         protocol.STATUS_IDLE if alive else protocol.STATUS_DEAD
                     )
+                    # An adopted worker is as idle as its journal is old — not
+                    # "active as of now". Seeding it fresh gave a replacement
+                    # daemon a 15-minute fuse on every live agent it inherited.
+                    age = journal_age_seconds(d / "out.jsonl")
+                    if age:
+                        w.last_activity -= age
+                        w.last_event -= age
 
         self.scheduler.start()
         asyncio.create_task(self._maintenance_loop())
 
         async with self._server:
             await self._server.serve_forever()
+
+    async def _reap_strays(self, *, force: bool = False) -> list[int]:
+        """Stop sibling daemons; only the pid-file owner may do this.
+
+        Without the ownership check two daemons would each decide the other
+        is the stray and both die. Throttled so a burst of client connects
+        costs one `ps`, not one per connection.
+        """
+        import time
+
+        now = time.monotonic()
+        if not force and now - self._last_stray_sweep < _STRAY_SWEEP_EVERY:
+            return []
+        self._last_stray_sweep = now
+        if not owns_pid_file():
+            return []
+        try:
+            reaped = await asyncio.to_thread(
+                process_hygiene.reap_stray_daemons, os.getpid()
+            )
+        except Exception as e:  # noqa: BLE001
+            diag.log(f"ADSM stray sweep failed: {e}")
+            return []
+        if reaped:
+            diag.log(
+                f"ADSM stopped {len(reaped)} stray daemon(s) "
+                f"{sorted(reaped)} — pid {os.getpid()} keeps the socket"
+            )
+        return reaped
 
     async def _maintenance_loop(self) -> None:
         """Reap leaked Claude children, idle workers, and oversized journals."""
@@ -325,6 +393,9 @@ class Daemon:
     async def _on_client(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
     ) -> None:
+        # A device connecting is the moment to make sure it is talking to the
+        # only daemon: anything else still running will reap its workers.
+        await self._reap_strays()
         try:
             while True:
                 try:
@@ -991,12 +1062,6 @@ async def run_serve() -> None:
 
     # Only clean up files that belong to *this* process — a replacement
     # daemon may already own the socket and pid file.
-    pid = paths.pid_path()
-    mine = False
-    try:
-        mine = pid.read_text(encoding="utf-8").strip() == str(os.getpid())
-    except OSError:
-        pass
-    if mine:
+    if owns_pid_file():
         transport.remove_endpoint()
-        pid.unlink(missing_ok=True)
+        paths.pid_path().unlink(missing_ok=True)
