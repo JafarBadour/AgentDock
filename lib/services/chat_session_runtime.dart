@@ -25,57 +25,14 @@ import 'cursor_acp_service.dart';
 import 'outbound_queue.dart';
 import 'ssh_service.dart';
 import 'transcript_budget.dart';
+import 'transcript_buffer.dart';
 import 'transcript_parse.dart';
 import 'turn_state.dart';
 
-/// One transcript row — message and/or live tool.
-class TranscriptEntry {
-  TranscriptEntry._({
-    this.message,
-    this.tool,
-    this.messageId,
-    DateTime? createdAt,
-  }) : _createdAt = createdAt;
-
-  factory TranscriptEntry.message(ChatMessage message) => TranscriptEntry._(
-    message: message,
-    messageId: message.id,
-    createdAt: message.createdAt,
-  );
-
-  factory TranscriptEntry.tool(
-    ToolCallState tool, {
-    String? messageId,
-    DateTime? createdAt,
-  }) => TranscriptEntry._(
-    tool: tool,
-    messageId: messageId,
-    createdAt: createdAt ?? DateTime.now(),
-  );
-
-  final ChatMessage? message;
-  final ToolCallState? tool;
-  final String? messageId;
-  final DateTime? _createdAt;
-  int? _bytes;
-
-  DateTime? get createdAt => _createdAt ?? message?.createdAt;
-
-  /// What this row costs against the resident window, measured once.
-  ///
-  /// The trim pass re-measured every row on every append — a utf8 length over
-  /// the whole window per streamed tool tick. Rows are immutable (a changed
-  /// message is a new entry), so one measurement holds for the row's life.
-  int get bytes => _bytes ??= _measureBytes();
-
-  int _measureBytes() {
-    final m = message;
-    if (m != null) return chatMessageBytes(m);
-    final t = tool;
-    if (t != null) return toolCallBytes(t);
-    return kTranscriptRowOverheadBytes;
-  }
-}
+// [TranscriptEntry] lives with the buffer that owns the window, but it is
+// what the chat screen paints, so it stays visible to everyone who imports
+// the runtime.
+export 'transcript_buffer.dart' show TranscriptEntry;
 
 /// Long-lived ACP session + transcript for one chat.
 ///
@@ -124,12 +81,10 @@ class ChatSessionRuntime extends ChangeNotifier implements OutboundQueueHost {
   @visibleForTesting
   static Duration staleRunningAfter = const Duration(minutes: 10);
 
-  /// Runtime/UI memory is a live tail, not the transcript archive. SQLite and
-  /// the host remain authoritative for older history.
-  ///
-  /// Soft cap is ~1 MiB of content; users can expand with explicit "load more".
-  static const residentTranscriptLimit = 900;
-  static const residentTranscriptBytes = kTranscriptChunkBytes;
+  /// Runtime/UI memory is a live tail, not the transcript archive; see
+  /// [TranscriptBuffer].
+  static const residentTranscriptLimit = TranscriptBuffer.residentTranscriptLimit;
+  static const residentTranscriptBytes = TranscriptBuffer.residentTranscriptBytes;
   static const transcriptPushTail = 64;
 
   final String chatId;
@@ -167,18 +122,31 @@ class ChatSessionRuntime extends ChangeNotifier implements OutboundQueueHost {
   AgentSession _session;
   StreamSubscription<AcpUpdate>? _sub;
 
-  final List<TranscriptEntry> entries = [];
-  final Map<String, String> _toolMessageIds = {};
-  final Map<String, int> _toolEntryIndexes = {};
-  final Set<String> _activeToolIds = {};
+  /// The mounted tail of this chat's transcript; see [TranscriptBuffer].
+  late final TranscriptBuffer _transcript = TranscriptBuffer(
+    chatId: chatId,
+    db: _db,
+    onChanged: _notifyUi,
+    onLocalChange: () => onLocalChange?.call(chatId),
+    onToolsChanged: _scheduleCodeDeltaPersist,
+  );
+
+  /// The rows the UI paints. Read-only for everyone outside this file —
+  /// structural changes go through [_transcript].
+  List<TranscriptEntry> get entries => _transcript.entries;
+
   final _random = Random();
 
   /// How many bytes of archive the UI is allowed to keep mounted.
   /// Starts at one chunk; each "load earlier" adds another chunk.
-  int displayBudgetBytes = kTranscriptChunkBytes;
+  int get displayBudgetBytes => _transcript.displayBudgetBytes;
+
+  set displayBudgetBytes(int value) => _transcript.displayBudgetBytes = value;
 
   /// Host/SQLite still has messages older than the current [entries] head.
-  bool hasMoreOlder = false;
+  bool get hasMoreOlder => _transcript.hasMoreOlder;
+
+  set hasMoreOlder(bool value) => _transcript.hasMoreOlder = value;
 
   /// Serializes tool upserts so parallel tool_call / tool_call_update events
   /// cannot insert two SQLite rows for the same toolCallId.
@@ -279,22 +247,13 @@ class ChatSessionRuntime extends ChangeNotifier implements OutboundQueueHost {
   @override
   String? deliveryError;
 
-  /// True while a local prompt is in flight, the host is still producing, or
-  /// any tool call is still pending/running — so the UI stays on "working"
+  /// Any tool call still pending or running — so the UI stays on "working"
   /// through long tool chains, not only while text is streaming.
-  bool get hasActiveTools => _activeToolIds.isNotEmpty;
+  bool get hasActiveTools => _transcript.hasActiveTools;
 
   /// Active tool summaries for chrome labels (no full-list scan).
-  List<ToolCallState> get activeToolSummaries {
-    if (_activeToolIds.isEmpty) return const [];
-    final out = <ToolCallState>[];
-    for (final e in entries) {
-      final tool = e.tool;
-      if (tool == null) continue;
-      if (_activeToolIds.contains(tool.toolCallId)) out.add(tool);
-    }
-    return out;
-  }
+  List<ToolCallState> get activeToolSummaries =>
+      _transcript.activeToolSummaries;
 
   bool get isWorking => _turn.isWorking;
 
@@ -492,57 +451,10 @@ class ChatSessionRuntime extends ChangeNotifier implements OutboundQueueHost {
   /// Ask-mode tool approval waiting for the user on this device.
   PendingPermissionRequest? pendingPermission;
 
-  /// Full tool payloads kept off the UI transcript — used for code/explore
-  /// stats only. Expand loads details from ADSM / SQLite instead.
-  final Map<String, ToolCallState> _toolPayloads = {};
-
-  void _rememberToolPayload(ToolCallState tool) {
-    if (!tool.hasPayloads) return;
-    _toolPayloads[tool.toolCallId] = tool;
-    // Cap payload cache — tool-spam turns used to pin tens of MB on the UI
-    // isolate and stall GC on Mac.
-    const maxCached = 40;
-    if (_toolPayloads.length <= maxCached) return;
-    final keep = <String>{
-      ..._activeToolIds,
-      for (final e in entries.reversed)
-        if (e.tool != null) e.tool!.toolCallId,
-    };
-    final drop = <String>[];
-    for (final id in _toolPayloads.keys) {
-      if (!keep.contains(id)) drop.add(id);
-      if (_toolPayloads.length - drop.length <= maxCached) break;
-    }
-    for (final id in drop) {
-      _toolPayloads.remove(id);
-    }
-    while (_toolPayloads.length > maxCached) {
-      _toolPayloads.remove(_toolPayloads.keys.first);
-    }
-  }
-
-  void _trackToolActivity(ToolCallState tool) {
-    if (tool.isActive) {
-      _activeToolIds.add(tool.toolCallId);
-    } else {
-      _activeToolIds.remove(tool.toolCallId);
-    }
-  }
-
-  /// Persist-ready full tool; UI-resident copy has no raw I/O blobs.
-  ///
-  /// [summary] is the precomputed `withoutPayloads()` when a worker isolate
-  /// already produced it (history hydration), so this stays O(1) on the UI.
-  ToolCallState _uiToolSummary(ToolCallState tool, {ToolCallState? summary}) {
-    _rememberToolPayload(tool);
-    _trackToolActivity(tool);
-    return summary ?? tool.withoutPayloads();
-  }
-
-  ToolCallState? _payloadOrSummary(ToolCallState? tool) {
-    if (tool == null) return null;
-    return _toolPayloads[tool.toolCallId] ?? tool;
-  }
+  /// The full tool (payloads and all) when the buffer still has it cached,
+  /// else the UI summary; the code/explore stats need the payloads.
+  ToolCallState? _payloadOrSummary(ToolCallState? tool) =>
+      _transcript.payloadOrSummary(tool);
 
   void hydrateFromMessages(List<ChatMessage> messages) =>
       hydrateParsed(parseTranscriptRows(messages));
@@ -551,70 +463,10 @@ class ChatSessionRuntime extends ChangeNotifier implements OutboundQueueHost {
   Future<void> hydrateFromMessagesAsync(List<ChatMessage> messages) async =>
       hydrateParsed(await parseTranscriptRowsOffThread(messages));
 
+  /// Replace the window. Queued messages are skipped: the chat paints those
+  /// from the queue, after the live agent turn.
   void hydrateParsed(List<ParsedTranscriptRow> rows) {
-    entries.clear();
-    _toolMessageIds.clear();
-    _toolEntryIndexes.clear();
-    _toolPayloads.clear();
-    _activeToolIds.clear();
-    final queuedIds = {for (final m in outboundQueue) m.id};
-    final seenToolIds = <String>{};
-    for (final row in rows) {
-      final m = row.message;
-      if (queuedIds.contains(m.id)) continue;
-      if (m.role == MessageRole.tool) {
-        final tool = row.tool;
-        if (tool != null) {
-          final tid = tool.toolCallId;
-          if (seenToolIds.contains(tid)) {
-            // Prefer the later row (usually a richer status/output update).
-            final index = _toolEntryIndexes[tid] ?? -1;
-            if (index >= 0) {
-              final prev = entries[index].tool!;
-              final orphanId = entries[index].messageId;
-              final merged = prev.merge(
-                title: tool.title,
-                kind: tool.kind,
-                status: tool.status,
-                locations: tool.locations.isEmpty ? null : tool.locations,
-                rawInput: tool.rawInput,
-                rawOutput: tool.rawOutput,
-                content: tool.content,
-              );
-              entries[index] = TranscriptEntry.tool(
-                _uiToolSummary(merged),
-                messageId: m.id,
-                createdAt: entries[index].createdAt ?? m.createdAt,
-              );
-              _toolMessageIds[tid] = m.id;
-              if (orphanId != null && orphanId != m.id) {
-                unawaited(() async {
-                  try {
-                    await _db.deleteMessage(orphanId);
-                  } catch (e) {
-                    SafeLog.d('delete dup tool on load failed', e);
-                  }
-                }());
-              }
-            }
-            continue;
-          }
-          seenToolIds.add(tid);
-          entries.add(
-            TranscriptEntry.tool(
-              _uiToolSummary(tool, summary: row.summary),
-              messageId: m.id,
-              createdAt: m.createdAt,
-            ),
-          );
-          _toolEntryIndexes[tid] = entries.length - 1;
-          _toolMessageIds[tid] = m.id;
-          continue;
-        }
-      }
-      entries.add(TranscriptEntry.message(m));
-    }
-    _trimResidentTranscript();
+    _transcript.hydrate(rows, skipIds: _queue.ids);
     _scheduleCodeDeltaPersist();
     _notifyUi(immediate: true);
   }
@@ -629,160 +481,13 @@ class ChatSessionRuntime extends ChangeNotifier implements OutboundQueueHost {
       absorbParsed(await parseTranscriptRowsOffThread(messages));
 
   void absorbParsed(List<ParsedTranscriptRow> rows) {
-    final queuedIds = {for (final m in outboundQueue) m.id};
-    final messageIndex = <String, int>{};
-    final toolIndex = <String, int>{};
-    for (var i = 0; i < entries.length; i++) {
-      final entry = entries[i];
-      final messageId = entry.messageId;
-      if (messageId != null) messageIndex[messageId] = i;
-      final toolId = entry.tool?.toolCallId;
-      if (toolId != null) toolIndex[toolId] = i;
-    }
-
-    for (final row in rows) {
-      final m = row.message;
-      if (queuedIds.contains(m.id)) continue;
-      if (m.role == MessageRole.tool) {
-        final tool = row.tool;
-        if (tool == null) continue;
-        final index = toolIndex[tool.toolCallId] ?? -1;
-        if (index >= 0) {
-          final prevFull =
-              _payloadOrSummary(entries[index].tool!) ?? entries[index].tool!;
-          final merged = prevFull.merge(
-            title: tool.title,
-            kind: tool.kind,
-            status: tool.status,
-            locations: tool.locations.isEmpty ? null : tool.locations,
-            rawInput: tool.rawInput,
-            rawOutput: tool.rawOutput,
-            content: tool.content,
-          );
-          entries[index] = TranscriptEntry.tool(
-            _uiToolSummary(merged),
-            messageId: entries[index].messageId ?? m.id,
-            createdAt: entries[index].createdAt ?? m.createdAt,
-          );
-        } else {
-          entries.add(
-            TranscriptEntry.tool(
-              _uiToolSummary(tool, summary: row.summary),
-              messageId: m.id,
-              createdAt: m.createdAt,
-            ),
-          );
-          toolIndex[tool.toolCallId] = entries.length - 1;
-          _toolEntryIndexes[tool.toolCallId] = entries.length - 1;
-          messageIndex[m.id] = entries.length - 1;
-          _toolMessageIds[tool.toolCallId] = m.id;
-        }
-        continue;
-      }
-      final index = messageIndex[m.id] ?? -1;
-      if (index >= 0) {
-        final prev = entries[index].message;
-        if (prev != null && m.content.length > prev.content.length) {
-          entries[index] = TranscriptEntry.message(m);
-        }
-      } else {
-        entries.add(TranscriptEntry.message(m));
-        messageIndex[m.id] = entries.length - 1;
-      }
-    }
-    _trimResidentTranscript();
+    _transcript.absorb(rows, skipIds: _queue.ids);
     _notifyUi(immediate: true);
-  }
-
-  void _trimResidentTranscript() {
-    final originalOrder = <TranscriptEntry, int>{
-      for (var i = 0; i < entries.length; i++) entries[i]: i,
-    };
-    entries.sort((a, b) {
-      final at = a.createdAt;
-      final bt = b.createdAt;
-      if (at == null && bt == null) {
-        return originalOrder[a]!.compareTo(originalOrder[b]!);
-      }
-      if (at == null) return 1;
-      if (bt == null) return -1;
-      final byTime = at.compareTo(bt);
-      if (byTime != 0) return byTime;
-      return originalOrder[a]!.compareTo(originalOrder[b]!);
-    });
-
-    var used = 0;
-    for (final entry in entries) {
-      used += entry.bytes;
-    }
-    final budget = displayBudgetBytes > 0
-        ? displayBudgetBytes
-        : residentTranscriptBytes;
-    var removed = 0;
-    while (entries.length > 1 && used > budget) {
-      used -= entries.first.bytes;
-      entries.removeAt(0);
-      removed++;
-      hasMoreOlder = true;
-    }
-    // Hard safety net against pathological tiny-message floods.
-    if (entries.length > residentTranscriptLimit) {
-      removed += entries.length - residentTranscriptLimit;
-      entries.removeRange(0, entries.length - residentTranscriptLimit);
-      hasMoreOlder = true;
-    }
-    if (removed == 0) {
-      _rebuildToolEntryIndexes();
-      return;
-    }
-    final retainedTools = <String, String>{};
-    _toolEntryIndexes.clear();
-    for (var i = 0; i < entries.length; i++) {
-      final entry = entries[i];
-      final toolId = entry.tool?.toolCallId;
-      final messageId = entry.messageId;
-      if (toolId != null && messageId != null) {
-        retainedTools[toolId] = messageId;
-        _toolEntryIndexes[toolId] = i;
-      }
-    }
-    _toolMessageIds
-      ..clear()
-      ..addAll(retainedTools);
-    _toolPayloads.removeWhere((id, _) => !retainedTools.containsKey(id));
-    _activeToolIds.removeWhere((id) => !retainedTools.containsKey(id));
-  }
-
-  bool _residentNeedsTrim() {
-    if (entries.length > residentTranscriptLimit) return true;
-    // Avoid the sort on every tool tick; only re-add when crowded. The row
-    // sizes themselves are cached, so this is a walk over ints.
-    if (entries.length < 120) return false;
-    final budget = displayBudgetBytes > 0
-        ? displayBudgetBytes
-        : residentTranscriptBytes;
-    var used = 0;
-    for (final entry in entries) {
-      used += entry.bytes;
-      if (used > budget) return true;
-    }
-    return false;
-  }
-
-  /// Trim only when the window is actually over budget.
-  ///
-  /// Every append used to re-sort and re-measure the whole resident window:
-  /// with a streaming turn that is a full sort plus a utf8 length over ~900
-  /// rows several times a second, on the UI isolate. Rows appended at the tail
-  /// are already in order, so there is nothing for the sort to do.
-  void _maybeTrimResident() {
-    if (_residentNeedsTrim()) _trimResidentTranscript();
   }
 
   /// Reset to a single live chunk (e.g. jump-to-latest) and drop older rows.
   void pinDisplayToLiveChunk() {
-    displayBudgetBytes = kTranscriptChunkBytes;
-    _trimResidentTranscript();
+    _transcript.pinDisplayToLiveChunk();
     _notifyUi(immediate: true);
   }
 
@@ -849,17 +554,6 @@ class ChatSessionRuntime extends ChangeNotifier implements OutboundQueueHost {
     hasMoreOlder = hasMore;
     _notifyUi(immediate: true);
     return older.length;
-  }
-
-  void _rebuildToolEntryIndexes() {
-    _toolEntryIndexes.clear();
-    _activeToolIds.clear();
-    for (var i = 0; i < entries.length; i++) {
-      final tool = entries[i].tool;
-      if (tool == null) continue;
-      _toolEntryIndexes[tool.toolCallId] = i;
-      if (tool.isActive) _activeToolIds.add(tool.toolCallId);
-    }
   }
 
   /// Pull the recent on-disk tail (and queue) into memory after remote sync.
@@ -1833,8 +1527,7 @@ class ChatSessionRuntime extends ChangeNotifier implements OutboundQueueHost {
       if (await _db.getMessage(m.id) != null) return;
     } catch (_) {}
     if (_disposed || _knowsMessage(m.id)) return;
-    entries.add(TranscriptEntry.message(m));
-    _maybeTrimResident();
+    _transcript.append(TranscriptEntry.message(m));
     _writesInFlight++;
     try {
       await _db.upsertMessage(m);
@@ -1864,8 +1557,7 @@ class ChatSessionRuntime extends ChangeNotifier implements OutboundQueueHost {
       content: message.content,
       createdAt: DateTime.now(),
     );
-    entries.add(TranscriptEntry.message(stamped));
-    _maybeTrimResident();
+    _transcript.append(TranscriptEntry.message(stamped));
     _writesInFlight++;
     try {
       await _db.upsertMessage(stamped);
@@ -2108,31 +1800,17 @@ class ChatSessionRuntime extends ChangeNotifier implements OutboundQueueHost {
   /// again. Keeps the DB row; only the in-memory transcript moves.
   @override
   ChatMessage? takeTranscriptMessage(String messageId) {
-    ChatMessage? msg;
-    for (final e in entries) {
-      if (e.messageId == messageId && e.message != null) {
-        msg = e.message;
-        break;
-      }
-    }
+    final msg = _transcript.messageFor(messageId);
     if (msg == null) return null;
-    entries.removeWhere((e) => e.messageId == messageId);
-    _rebuildToolEntryIndexes();
+    _transcript.removeRows({messageId});
     return msg;
   }
 
   @override
-  void dropTranscriptRows(Set<String> ids) {
-    if (ids.isEmpty) return;
-    entries.removeWhere(
-      (e) => e.messageId != null && ids.contains(e.messageId),
-    );
-    _rebuildToolEntryIndexes();
-  }
+  void dropTranscriptRows(Set<String> ids) => _transcript.removeRows(ids);
 
   @override
-  bool transcriptHas(String messageId) =>
-      entries.any((e) => e.messageId == messageId);
+  bool transcriptHas(String messageId) => _transcript.has(messageId);
 
   Future<void> _flushTurnBuffers() async {
     if (assistantBuffer.trim().isEmpty && thoughtBuffer.trim().isNotEmpty) {
@@ -2781,8 +2459,7 @@ class ChatSessionRuntime extends ChangeNotifier implements OutboundQueueHost {
       ),
       createdAt: DateTime.now(),
     );
-    entries.add(TranscriptEntry.message(message));
-    _maybeTrimResident();
+    _transcript.append(TranscriptEntry.message(message));
     _writesInFlight++;
     try {
       await _db.insertMessage(message);
@@ -2811,8 +2488,7 @@ class ChatSessionRuntime extends ChangeNotifier implements OutboundQueueHost {
       content: ThoughtMessage.encode(text),
       createdAt: DateTime.now(),
     );
-    entries.add(TranscriptEntry.message(message));
-    _maybeTrimResident();
+    _transcript.append(TranscriptEntry.message(message));
     _writesInFlight++;
     try {
       await _db.insertMessage(message);
@@ -2868,15 +2544,8 @@ class ChatSessionRuntime extends ChangeNotifier implements OutboundQueueHost {
 
   /// Keep the live answer in [entries] as it grows so the bubble does not
   /// vanish when [isWorking] clears a tick before [flushAssistantBuffer].
-  void _upsertAssistantEntry(ChatMessage message) {
-    final index = entries.indexWhere((e) => e.messageId == message.id);
-    if (index >= 0) {
-      entries[index] = TranscriptEntry.message(message);
-    } else {
-      entries.add(TranscriptEntry.message(message));
-      _maybeTrimResident();
-    }
-  }
+  void _upsertAssistantEntry(ChatMessage message) =>
+      _transcript.upsertMessage(message);
 
   /// The in-progress turn as a row. Id and timestamp are stable for the whole
   /// turn so repeated writes land on the same message.
@@ -2950,154 +2619,11 @@ class ChatSessionRuntime extends ChangeNotifier implements OutboundQueueHost {
   }
 
   Future<void> _serializeToolUpsert(ToolCallState tool) {
-    final run = _toolUpsertTail.then((_) => _upsertToolUnlocked(tool));
+    final run = _toolUpsertTail.then((_) => _transcript.upsertTool(tool));
     _toolUpsertTail = run.catchError((Object e) {
       SafeLog.d('tool upsert failed', e);
     });
     return run;
-  }
-
-  Future<void> _upsertToolUnlocked(ToolCallState tool) async {
-    // The index makes repeated output updates O(1). Only scan when importing a
-    // legacy runtime that has not populated the index yet.
-    final knownIndex = _toolEntryIndexes[tool.toolCallId];
-    final dupIndexes = knownIndex == null
-        ? <int>[
-            for (var i = 0; i < entries.length; i++)
-              if (entries[i].tool?.toolCallId == tool.toolCallId) i,
-          ]
-        : <int>[knownIndex];
-    if (dupIndexes.length > 1) {
-      final keep = dupIndexes.first;
-      var mergedTool =
-          _payloadOrSummary(entries[keep].tool!) ?? entries[keep].tool!;
-      final orphanIds = <String>[];
-      for (var d = 1; d < dupIndexes.length; d++) {
-        final idx = dupIndexes[d];
-        final other =
-            _payloadOrSummary(entries[idx].tool!) ?? entries[idx].tool!;
-        mergedTool = mergedTool.merge(
-          title: other.title,
-          kind: other.kind,
-          status: other.status,
-          locations: other.locations.isEmpty ? null : other.locations,
-          rawInput: other.rawInput,
-          rawOutput: other.rawOutput,
-          content: other.content,
-        );
-        final oid = entries[idx].messageId;
-        if (oid != null) orphanIds.add(oid);
-      }
-      for (var d = dupIndexes.length - 1; d >= 1; d--) {
-        entries.removeAt(dupIndexes[d]);
-      }
-      for (final oid in orphanIds) {
-        try {
-          await _db.deleteMessage(oid);
-        } catch (e) {
-          SafeLog.d('delete dup tool row failed', e);
-        }
-      }
-      final keepId =
-          entries[keep].messageId ?? _toolMessageIds[tool.toolCallId];
-      final full = mergedTool.merge(
-        title: tool.title,
-        kind: tool.kind,
-        status: tool.status,
-        locations: tool.locations.isEmpty ? null : tool.locations,
-        rawInput: tool.rawInput,
-        rawOutput: tool.rawOutput,
-        content: tool.content,
-      );
-      entries[keep] = TranscriptEntry.tool(
-        _uiToolSummary(full),
-        messageId: keepId,
-        createdAt: entries[keep].createdAt,
-      );
-      if (keepId != null) {
-        _toolMessageIds[tool.toolCallId] = keepId;
-        try {
-          await _db.updateMessage(
-            ChatMessage(
-              id: keepId,
-              chatId: chatId,
-              role: MessageRole.tool,
-              content: jsonEncode(full.toJson()),
-              createdAt: DateTime.now(),
-            ),
-          );
-        } catch (e) {
-          SafeLog.d('update merged tool failed', e);
-        }
-      }
-      _rebuildToolEntryIndexes();
-      _scheduleCodeDeltaPersist();
-      _notifyUi();
-      return;
-    }
-
-    final index = knownIndex ?? (dupIndexes.isEmpty ? -1 : dupIndexes.first);
-    if (index >= 0) {
-      final prev =
-          _payloadOrSummary(entries[index].tool!) ?? entries[index].tool!;
-      final merged = prev.merge(
-        title: tool.title,
-        kind: tool.kind,
-        status: tool.status,
-        locations: tool.locations.isEmpty ? null : tool.locations,
-        rawInput: tool.rawInput,
-        rawOutput: tool.rawOutput,
-        content: tool.content,
-      );
-      final msgId =
-          entries[index].messageId ?? _toolMessageIds[tool.toolCallId];
-      entries[index] = TranscriptEntry.tool(
-        _uiToolSummary(merged),
-        messageId: msgId,
-        createdAt: entries[index].createdAt,
-      );
-      if (msgId != null) {
-        final message = ChatMessage(
-          id: msgId,
-          chatId: chatId,
-          role: MessageRole.tool,
-          content: jsonEncode(merged.toJson()),
-          createdAt: DateTime.now(),
-        );
-        try {
-          await _db.updateMessage(message);
-          onLocalChange?.call(chatId);
-        } catch (e) {
-          SafeLog.d('update tool message failed', e);
-        }
-      }
-    } else {
-      final existingId = _toolMessageIds[tool.toolCallId];
-      final msgId = existingId ?? const Uuid().v4();
-      _toolMessageIds[tool.toolCallId] = msgId;
-      entries.add(TranscriptEntry.tool(_uiToolSummary(tool), messageId: msgId));
-      _toolEntryIndexes[tool.toolCallId] = entries.length - 1;
-      final message = ChatMessage(
-        id: msgId,
-        chatId: chatId,
-        role: MessageRole.tool,
-        content: jsonEncode(tool.toJson()),
-        createdAt: DateTime.now(),
-      );
-      try {
-        if (existingId != null) {
-          await _db.updateMessage(message);
-        } else {
-          await _db.insertMessage(message);
-        }
-        onLocalChange?.call(chatId);
-      } catch (e) {
-        SafeLog.d('insert tool message failed', e);
-      }
-    }
-    _maybeTrimResident();
-    _scheduleCodeDeltaPersist();
-    _notifyUi();
   }
 
   void _scheduleCodeDeltaPersist() {
@@ -3152,8 +2678,7 @@ class ChatSessionRuntime extends ChangeNotifier implements OutboundQueueHost {
   }
 
   Future<void> appendUserMessage(ChatMessage message) async {
-    entries.add(TranscriptEntry.message(message));
-    _maybeTrimResident();
+    _transcript.append(TranscriptEntry.message(message));
     await _db.insertMessage(message);
     onLocalChange?.call(chatId);
     _notifyUi(immediate: true);
