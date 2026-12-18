@@ -1,13 +1,16 @@
 import 'dart:io';
 
+import 'package:agenthorde/services/adsm_bundle.dart';
 import 'package:agenthorde/services/adsm_version.dart';
 import 'package:flutter_test/flutter_test.dart';
 
-/// The app ships `host/adsm/` as assets and uploads it to a host only when the
-/// host reports an older version than [kRequiredAdsmVersion]. So adding an RPC
-/// to the daemon without bumping both numbers leaves every already-provisioned
-/// host on the old code, answering the new method with -32601. That is exactly
-/// how `chats.fork` shipped dead.
+/// The app ships `host/adsm/` + `host/archon/` as assets and uploads them to a
+/// host when the host's reported `build` differs from `kAdsmPayloadDigest`
+/// (see `test/adsm_build_digest_test.dart`, which is the deployment gate).
+/// What is left here is everything the digest cannot see: that the lists
+/// naming the files agree with each other and with disk, that the two version
+/// numbers still match, and that the RPC surface and the client agree about
+/// which methods exist.
 void main() {
   test('kRequiredAdsmVersion matches host/adsm/protocol.py', () {
     final source = File('host/adsm/protocol.py').readAsStringSync();
@@ -21,7 +24,30 @@ void main() {
       kRequiredAdsmVersion,
       reason:
           'Bump host/adsm/protocol.py VERSION and kRequiredAdsmVersion '
-          'together, or hosts never receive the new daemon.',
+          'together. The deployment gate no longer reads these numbers, but '
+          'every "host has 0.7.x, this app needs 0.7.y" message does, and a '
+          'host that reports a version this app has never heard of is the one '
+          'state nothing else notices.',
+    );
+  });
+
+  test('the wire generation agrees across the two sides', () {
+    // Not a deployment gate — the digest is. This exists so the next genuine
+    // protocol break has a mechanism that is not "bump VERSION and hope", and
+    // so the two constants cannot drift silently in the meantime.
+    final source = File('host/adsm/protocol.py').readAsStringSync();
+    final match = RegExp(
+      r'^WIRE\s*=\s*(\d+)',
+      multiLine: true,
+    ).firstMatch(source);
+    expect(match, isNotNull, reason: 'no WIRE in host/adsm/protocol.py');
+    expect(
+      int.parse(match!.group(1)!),
+      kRequiredAdsmWire,
+      reason:
+          'host/adsm/protocol.py WIRE and kRequiredAdsmWire must move '
+          'together — a one-sided bump either strands every host or claims '
+          'compatibility the daemon does not have.',
     );
   });
 
@@ -59,25 +85,17 @@ void main() {
   }
 
   test('every ADSM module is uploaded to the host', () {
-    // pubspec assets put a module *in the app*; `_bundledAdsmFiles` is what
+    // pubspec assets put a module *in the app*; `kBundledAdsmFiles` is what
     // actually gets written to the host. A module in one list and not the
     // other imports fine on a developer machine and ImportErrors on every
     // provisioned host — and because the daemon dies on import, the symptom is
     // "the bridge won't open", not "a module is missing".
-    final ssh = File('lib/services/ssh_service.dart').readAsStringSync();
-    final block = RegExp(
-      r'_bundledAdsmFiles = <String>\[(.*?)\]',
-      dotAll: true,
-    ).firstMatch(ssh);
-    expect(block, isNotNull, reason: 'no _bundledAdsmFiles list');
-    final uploaded = RegExp(
-      r"'([\w]+\.py)'",
-    ).allMatches(block!.group(1)!).map((m) => m.group(1)!).toSet();
+    final uploaded = kBundledAdsmFiles.toSet();
     final onDisk = adsmModulesOnDisk();
     expect(
       onDisk.difference(uploaded),
       isEmpty,
-      reason: 'add the new daemon module to _bundledAdsmFiles in ssh_service',
+      reason: 'add the new daemon module to kBundledAdsmFiles in adsm_bundle',
     );
     // The other direction matters too: `rootBundle.load` on a name that is not
     // there throws mid-upload, leaving the host with a half-written package.
@@ -85,7 +103,7 @@ void main() {
       uploaded.difference(onDisk),
       isEmpty,
       reason:
-          '_bundledAdsmFiles names a module that no longer exists in '
+          'kBundledAdsmFiles names a module that no longer exists in '
           'host/adsm — the upload throws before it finishes',
     );
   });
@@ -138,19 +156,17 @@ void main() {
     // upload has its own list, and a module missing from it reaches no host —
     // which is how Archon came to read its skill, run `archon agents` exactly
     // as told, and be answered with "command not found".
-    final ssh = File('lib/services/ssh_service.dart').readAsStringSync();
-    final block = RegExp(
-      r'_bundledArchonFiles = <String>\[(.*?)\]',
-      dotAll: true,
-    ).firstMatch(ssh);
-    expect(block, isNotNull, reason: 'no _bundledArchonFiles list');
-    final uploaded = RegExp(
-      r"'(\w+\.py)'",
-    ).allMatches(block!.group(1)!).map((m) => m.group(1)).toSet();
     expect(
-      archonModulesOnDisk().difference(uploaded),
+      archonModulesOnDisk().difference(kBundledArchonFiles.toSet()),
       isEmpty,
-      reason: 'add the new Archon module to _bundledArchonFiles in ssh_service',
+      reason: 'add the new Archon module to kBundledArchonFiles in adsm_bundle',
+    );
+    expect(
+      kBundledArchonFiles.toSet().difference(archonModulesOnDisk()),
+      isEmpty,
+      reason:
+          'kBundledArchonFiles names a module that no longer exists in '
+          'host/archon — the upload throws before it finishes',
     );
   });
 
@@ -168,310 +184,130 @@ void main() {
     );
   });
 
-  /// The method set the daemon answers, recorded against the VERSION that
-  /// first answered it. Add a method and this map no longer describes the
-  /// daemon, so the only way to make it true again is a new entry under a new
-  /// VERSION — which is the bump that makes hosts actually receive the code.
-  ///
-  /// Keeping the numbers in sync is not enough on its own: `archon.relay`
-  /// shipped while both sides read 0.7.2, so every host already at 0.7.2 was
-  /// judged up to date and never got the daemon that could answer it. Archon
-  /// then reported "no route", which reads as "no app is connected" rather
-  /// than "this host is stale".
-  const methodsByVersion = <String, List<String>>{
-    // 0.7.19 stops a cancel from costing the conversation. Claude ACP drops
-    // its session after `session/cancel`, and the host used to delete the
-    // stored id too, so the next prompt opened `session/new` with
-    // `resume=none` — one chat minted 72 blank sessions that way. The id now
-    // survives the cancel and the re-open resumes it. Same bump carries the
-    // child reaper onto macOS (it read /proc, which Darwin does not have, so
-    // it silently kept every orphan), a reason on every `kill_agent` line,
-    // and a stop to re-issuing a model switch the agent has already refused.
-    // No new method — all behaviour, which is exactly why the version has to
-    // move: hosts already on 0.7.18 would otherwise read as up to date.
-    '0.7.19': [
-      'agents.delete',
-      'agents.ensure',
-      'agents.list',
-      'agents.stop',
-      'archon.log',
-      'archon.relay',
-      'archon.reply',
-      'archon.routes',
-      'chats.fork',
-      'chats.notify',
-      'daemon.shutdown',
-      'daemon.status',
-      'ping',
-      'schedules.delete',
-      'schedules.list',
-      'schedules.run_now',
-      'schedules.upsert',
-      'session.cancel',
-      'session.prompt',
-      'session.refresh_models',
-      'session.respond_permission',
-      'session.set_mode',
-      'session.set_model',
-      'session.subscribe',
-      'transcript.fetch',
-      'transcript.index',
-      'transcript.pull',
-      'transcript.sync',
-    ],
-    // 0.7.18 adds `transcript.index` / `transcript.fetch` so a device that
-    // reconnects can diff message ids against the host and pull back only the
-    // turns it missed while the bridge was down. `transcript.pull` could not
-    // do it: it returns a byte-budgeted tail, so a longer gap stayed lost and
-    // a shorter one re-shipped tool payloads the device already had.
-    '0.7.18': [
-      'agents.delete',
-      'agents.ensure',
-      'agents.list',
-      'agents.stop',
-      'archon.log',
-      'archon.relay',
-      'archon.reply',
-      'archon.routes',
-      'chats.fork',
-      'chats.notify',
-      'daemon.shutdown',
-      'daemon.status',
-      'ping',
-      'schedules.delete',
-      'schedules.list',
-      'schedules.run_now',
-      'schedules.upsert',
-      'session.cancel',
-      'session.prompt',
-      'session.refresh_models',
-      'session.respond_permission',
-      'session.set_mode',
-      'session.set_model',
-      'session.subscribe',
-      'transcript.fetch',
-      'transcript.index',
-      'transcript.pull',
-      'transcript.sync',
-    ],
-    // 0.7.17 stops the idle reaper from stopping anything: it posts a notice
-    // into the chat and leaves the agent running, because "idle" also
-    // describes an agent waiting on a long job or driving subagents that
-    // stream nothing. No new method — the notice rides the event stream as
-    // `notice` and the reaper is maintenance, which is why the version had
-    // to move. (0.7.16 was already deployed, so without the bump those hosts
-    // keep the reaper that kills.)
-    '0.7.17': [
-      'agents.delete',
-      'agents.ensure',
-      'agents.list',
-      'agents.stop',
-      'archon.log',
-      'archon.relay',
-      'archon.reply',
-      'archon.routes',
-      'chats.fork',
-      'chats.notify',
-      'daemon.shutdown',
-      'daemon.status',
-      'ping',
-      'schedules.delete',
-      'schedules.list',
-      'schedules.run_now',
-      'schedules.upsert',
-      'session.cancel',
-      'session.prompt',
-      'session.refresh_models',
-      'session.respond_permission',
-      'session.set_mode',
-      'session.set_model',
-      'session.subscribe',
-      'transcript.pull',
-      'transcript.sync',
-    ],
-    // 0.7.16 stops every other `adsm serve` on the account when a device
-    // connects (and at start-up), after restarts on macOS left one daemon
-    // per upgrade behind — each running its own idle reaper over the same
-    // sessions. No new method; the sweep rides every connection and
-    // `ensure-running`, which is why the version had to move.
-    '0.7.16': [
-      'agents.delete',
-      'agents.ensure',
-      'agents.list',
-      'agents.stop',
-      'archon.log',
-      'archon.relay',
-      'archon.reply',
-      'archon.routes',
-      'chats.fork',
-      'chats.notify',
-      'daemon.shutdown',
-      'daemon.status',
-      'ping',
-      'schedules.delete',
-      'schedules.list',
-      'schedules.run_now',
-      'schedules.upsert',
-      'session.cancel',
-      'session.prompt',
-      'session.refresh_models',
-      'session.respond_permission',
-      'session.set_mode',
-      'session.set_model',
-      'session.subscribe',
-      'transcript.pull',
-      'transcript.sync',
-    ],
-    // 0.7.15 recognises the Claude adapter's own wording for a resume id it
-    // no longer holds (`-32002 Resource not found`, session named only in the
-    // payload), so the worker reopens the session and resends instead of
-    // failing every prompt in that chat. No new method — the fix rides
-    // `session.prompt`, which is why the version had to move.
-    '0.7.15': [
-      'agents.delete',
-      'agents.ensure',
-      'agents.list',
-      'agents.stop',
-      'archon.log',
-      'archon.relay',
-      'archon.reply',
-      'archon.routes',
-      'chats.fork',
-      'chats.notify',
-      'daemon.shutdown',
-      'daemon.status',
-      'ping',
-      'schedules.delete',
-      'schedules.list',
-      'schedules.run_now',
-      'schedules.upsert',
-      'session.cancel',
-      'session.prompt',
-      'session.refresh_models',
-      'session.respond_permission',
-      'session.set_mode',
-      'session.set_model',
-      'session.subscribe',
-      'transcript.pull',
-      'transcript.sync',
-    ],
-    // 0.7.14 adds `lastEventAgeSec` to the agent snapshot — how long the
-    // worker has produced nothing — so a device can show a `running` that
-    // outlived its work as idle. No new method; the field rides
-    // `agents.list`, which is why the version had to move.
-    '0.7.14': [
-      'agents.delete',
-      'agents.ensure',
-      'agents.list',
-      'agents.stop',
-      'archon.log',
-      'archon.relay',
-      'archon.reply',
-      'archon.routes',
-      'chats.fork',
-      'chats.notify',
-      'daemon.shutdown',
-      'daemon.status',
-      'ping',
-      'schedules.delete',
-      'schedules.list',
-      'schedules.run_now',
-      'schedules.upsert',
-      'session.cancel',
-      'session.prompt',
-      'session.refresh_models',
-      'session.respond_permission',
-      'session.set_mode',
-      'session.set_model',
-      'session.subscribe',
-      'transcript.pull',
-      'transcript.sync',
-    ],
-    '0.7.13': [
-      'agents.delete',
-      'agents.ensure',
-      'agents.list',
-      'agents.stop',
-      'archon.log',
-      'archon.relay',
-      'archon.reply',
-      'archon.routes',
-      'chats.fork',
-      'chats.notify',
-      'daemon.shutdown',
-      'daemon.status',
-      'ping',
-      'schedules.delete',
-      'schedules.list',
-      'schedules.run_now',
-      'schedules.upsert',
-      'session.cancel',
-      'session.prompt',
-      'session.refresh_models',
-      'session.respond_permission',
-      'session.set_mode',
-      'session.set_model',
-      'session.subscribe',
-      'transcript.pull',
-      'transcript.sync',
-    ],
-    '0.7.12': [
-      'agents.delete',
-      'agents.ensure',
-      'agents.list',
-      'agents.stop',
-      'archon.log',
-      'archon.relay',
-      'archon.reply',
-      'archon.routes',
-      'chats.fork',
-      'chats.notify',
-      'daemon.shutdown',
-      'daemon.status',
-      'ping',
-      'schedules.delete',
-      'schedules.list',
-      'schedules.run_now',
-      'schedules.upsert',
-      'session.cancel',
-      'session.prompt',
-      'session.refresh_models',
-      'session.respond_permission',
-      'session.set_mode',
-      'session.set_model',
-      'session.subscribe',
-      'transcript.pull',
-      'transcript.sync',
-    ],
-  };
-
-  test('the daemon RPC surface is pinned to the declared VERSION', () {
+  /// Everything `daemon.py` answers, read off its dispatch chain.
+  Set<String> dispatchedMethods() {
     final daemon = File('host/adsm/daemon.py').readAsStringSync();
-    final actual = RegExp(
+    final found = RegExp(
       r'''method == ["']([a-z_.]+)["']''',
     ).allMatches(daemon).map((m) => m.group(1)!).toSet();
-    expect(actual, isNotEmpty, reason: 'no dispatch found in daemon.py');
+    expect(found, isNotEmpty, reason: 'no dispatch found in daemon.py');
+    // The chunk reassembly arm compares against the constant, not a literal.
+    if (daemon.contains('protocol.CHUNK_METHOD')) {
+      final protocol = File('host/adsm/protocol.py').readAsStringSync();
+      final chunk = RegExp(
+        r'''^CHUNK_METHOD\s*=\s*["']([^"']+)["']''',
+        multiLine: true,
+      ).firstMatch(protocol);
+      expect(chunk, isNotNull, reason: 'no CHUNK_METHOD in protocol.py');
+      found.add(chunk!.group(1)!);
+    }
+    return found;
+  }
 
-    final pinned = methodsByVersion[kRequiredAdsmVersion];
+  /// Names that look like a method in Dart but never reach the socket.
+  ///
+  /// `AdsmClient` pushes `{'method': 'closed'}` into its own broadcast stream
+  /// so borrowers learn the bridge went away — an in-process event that
+  /// happens to share the envelope's shape.
+  const localOnlyMethods = <String>{'closed'};
+
+  /// Every method name the app sends, in both shapes that reach the daemon:
+  /// `request('x', …)` through `AdsmClient`, and a hand-built NDJSON line
+  /// (`'method': 'x'`) piped over SSH, which is how `agents.delete` goes out.
+  Set<String> methodsSentFromDart() {
+    final sent = <String>{};
+    for (final file in Directory('lib')
+        .listSync(recursive: true)
+        .whereType<File>()
+        .where((f) => f.path.endsWith('.dart'))) {
+      final source = file.readAsStringSync();
+      for (final pattern in [
+        RegExp(r"""request\(\s*'([a-z_.]+)'""", dotAll: true),
+        RegExp(r"""'method'\s*:\s*'([a-z_.]+)'"""),
+      ]) {
+        sent.addAll(pattern.allMatches(source).map((m) => m.group(1)!));
+      }
+    }
+    sent.removeAll(localOnlyMethods);
     expect(
-      pinned,
-      isNotNull,
-      reason:
-          'No method list recorded for v$kRequiredAdsmVersion. The daemon RPC '
-          'surface changed, so bump host/adsm/protocol.py VERSION and '
-          'kRequiredAdsmVersion and record the new list here — otherwise every '
-          'host already on the old version is treated as up to date and never '
-          'receives the new daemon.',
+      sent,
+      isNotEmpty,
+      reason: 'no ADSM call sites found under lib/ — the pattern drifted',
     );
+    return sent;
+  }
+
+  /// Methods `daemon.py` dispatches that deliberately have no caller.
+  ///
+  /// These two tests replace a 280-line `methodsByVersion` map that pinned the
+  /// method *names* against each VERSION. It could only ever catch a new
+  /// method, and every real incident was behaviour-only: 0.7.16/17 and
+  /// 0.7.18/19 were identical hand-copied lists, so four fixes passed the test
+  /// and reached nobody. Deployment is the digest's job now
+  /// (`adsm_build_digest_test.dart`); what is still worth asserting is that
+  /// the two sides agree about which methods exist at all — in both
+  /// directions, because a handler nobody calls is as invisible as a call
+  /// nobody handles, and the version map could tell neither.
+  const unreachableMethods = <String, String>{
+    // The app deletes agents (`agents.delete`, as a raw RPC line in
+    // agentdock_service) and cancels turns (`session.cancel`); nothing sends
+    // `agents.stop`. The handler stays as the stop half of
+    // `_stop(delete: false)`, but no shipped caller reaches it.
+    'agents.stop': 'no client sends it; the app uses agents.delete',
+  };
+
+  test('every method the daemon dispatches has a caller', () {
+    final sentFromDart = methodsSentFromDart();
+    // Archon's CLI and ADSM's own CLI speak the same socket, so `archon.relay`,
+    // `archon.routes` and `daemon.shutdown` are host-initiated: "has a caller"
+    // has to mean either side of the wire.
+    final hostCallers = [
+      'host/archon/cli.py',
+      'host/adsm/cli.py',
+    ].map((p) => File(p).readAsStringSync()).join('\n');
+
+    final orphans = dispatchedMethods()
+        .where((m) => !sentFromDart.contains(m))
+        .where((m) => !hostCallers.contains('"$m"'))
+        .where((m) => !unreachableMethods.containsKey(m))
+        .toSet();
     expect(
-      actual,
-      pinned!.toSet(),
+      orphans,
+      isEmpty,
       reason:
-          'The daemon answers a different set of methods than v'
-          '$kRequiredAdsmVersion records. Bump the version and add a new '
-          'entry to methodsByVersion; editing the current entry in place '
-          'leaves provisioned hosts on a daemon that answers -32601.',
+          'daemon.py answers these methods and nothing calls them. Wire up '
+          'the client, delete the handler, or record it in '
+          'unreachableMethods with the reason.',
     );
+  });
+
+  test('every method the app sends has a daemon handler', () {
+    // The `chats.fork` failure, from the other end: the app sends a method
+    // the host answers with -32601, and the feature reads as broken rather
+    // than absent.
+    expect(
+      methodsSentFromDart().difference(dispatchedMethods()),
+      isEmpty,
+      reason:
+          'the app sends a method no daemon handler answers. Add the handler '
+          'to daemon.py (and regenerate the payload digest, so provisioned '
+          'hosts actually receive it).',
+    );
+  });
+
+  test('unreachableMethods carries no stale entries', () {
+    // A list of exceptions that is not itself checked becomes the next
+    // methodsByVersion.
+    final sentFromDart = methodsSentFromDart();
+    for (final entry in unreachableMethods.entries) {
+      expect(
+        sentFromDart.contains(entry.key),
+        isFalse,
+        reason:
+            '${entry.key} is called from lib/ now — drop it from '
+            'unreachableMethods ("${entry.value}" no longer holds)',
+      );
+    }
   });
 
   test('every daemon RPC method is reachable from a bundled asset', () {
