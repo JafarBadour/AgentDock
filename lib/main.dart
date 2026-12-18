@@ -5,6 +5,8 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_foreground_task/flutter_foreground_task.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:path/path.dart' as p;
+import 'package:path_provider/path_provider.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
 import 'app/app_theme.dart';
@@ -12,8 +14,12 @@ import 'app/providers.dart';
 import 'app/router.dart';
 import 'app/platform_layout.dart';
 import 'app/wavy_background.dart';
+import 'data/models/scheduled_job.dart';
+import 'data/secure/safe_log.dart';
+import 'features/automations/device_time_zone.dart';
 import 'features/hosts/hosts_screen.dart';
 import 'features/agents/agents_screen.dart';
+import 'services/adsm_version.dart';
 import 'services/local_host_bootstrap.dart';
 
 class AgentHordeApp extends ConsumerStatefulWidget {
@@ -25,6 +31,8 @@ class AgentHordeApp extends ConsumerStatefulWidget {
 
 class _AgentHordeAppState extends ConsumerState<AgentHordeApp>
     with WidgetsBindingObserver {
+  Timer? _relayStart;
+
   @override
   void initState() {
     super.initState();
@@ -37,12 +45,24 @@ class _AgentHordeAppState extends ConsumerState<AgentHordeApp>
         await keep.init();
         await keep.ensureRunning();
       }());
+      unawaited(_startDiagnosticsLog());
+      // Schedules are pushed with this device's zone, so a daily job fires at
+      // the user's 09:00 and not the host's.
+      unawaited(() async {
+        ScheduledJob.deviceTimeZone = await DeviceTimeZone.resolve();
+      }());
       unawaited(ref.read(localNotificationServiceProvider).init());
       // Keep provider alive so remote deletes tear down ACP sessions.
       ref.read(remoteDeletedChatsPrunerProvider);
       ref.read(hostLiveSyncLifecycleProvider);
-      // The app is Archon's only way to reach the user's other hosts.
-      ref.read(archonRelayLifecycleProvider);
+      // The app is Archon's only way to reach the user's other hosts, but
+      // reading the provider starts the relay's SSH connect synchronously.
+      // Let the first frames land first — same reason
+      // hostLiveSyncLifecycleProvider waits 2 s before sync.start().
+      _relayStart = Timer(const Duration(seconds: 2), () {
+        if (!mounted) return;
+        ref.read(archonRelayLifecycleProvider);
+      });
       // Mac / Windows: offer this machine as a host for local agents.
       unawaited(() async {
         final host = await ensureLocalThisComputerHost(
@@ -55,8 +75,20 @@ class _AgentHordeAppState extends ConsumerState<AgentHordeApp>
     });
   }
 
+  /// Rolling, redacted event log so a release build can explain itself.
+  Future<void> _startDiagnosticsLog() async {
+    try {
+      final dir = await getApplicationSupportDirectory();
+      await SafeLog.enableFileSink(p.join(dir.path, 'diagnostics.log'));
+      SafeLog.event('app.start', fields: {'adsm': kRequiredAdsmVersion});
+    } catch (e) {
+      SafeLog.d('diagnostics log setup failed', e);
+    }
+  }
+
   @override
   void dispose() {
+    _relayStart?.cancel();
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
   }

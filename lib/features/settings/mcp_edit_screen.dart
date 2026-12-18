@@ -11,6 +11,7 @@ import '../../app/providers.dart';
 import '../../data/models/host.dart';
 import '../../data/models/mcp_server.dart';
 import '../../data/secure/safe_log.dart';
+import 'embedded_panel_header.dart';
 import 'settings_screen.dart';
 
 class McpEditScreen extends ConsumerStatefulWidget {
@@ -107,6 +108,7 @@ class _McpEditScreenState extends ConsumerState<McpEditScreen> {
     final existingByName = _existing == null
         ? await ref.read(appDatabaseProvider).findMcpServerByName(name)
         : null;
+    if (!mounted) return null;
     if (_existing == null && existingByName != null) {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
@@ -207,12 +209,83 @@ class _McpEditScreenState extends ConsumerState<McpEditScreen> {
     }
   }
 
+  /// Hosts this MCP is believed to be installed on right now.
+  List<Host> get _installedHosts => [
+        for (final host in _hosts)
+          if (_links[host.id]?.enabled == true &&
+              _links[host.id]?.installStatus == McpHostInstallStatus.installed)
+            host,
+      ];
+
   Future<void> _delete() async {
-    if (_existing == null) return;
-    await ref.read(appDatabaseProvider).deleteMcpServer(_existing!.id);
+    final mcp = _existing;
+    if (mcp == null) return;
+    final installed = _installedHosts;
+
+    // Deleting the local definition used to leave the server in every host's
+    // Cursor/Claude/Codex config with no UI left that could remove it.
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text('Delete ${mcp.name}?'),
+        content: Text(
+          installed.isEmpty
+              ? 'No host currently lists it, so this only removes the local '
+                  'definition.'
+              : 'It will also be removed from '
+                  '${installed.map((h) => h.displayLabel).join(', ')} over SSH.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Delete'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+
+    setState(() => _saving = true);
+    final failures = <String>[];
+    final deploy = ref.read(mcpDeployServiceProvider);
+    for (final host in installed) {
+      try {
+        final link = await deploy.removeFromHost(mcp: mcp, host: host);
+        if (link.installStatus != McpHostInstallStatus.removed) {
+          failures.add(
+            '${host.displayLabel}: ${link.installDetail ?? link.installStatus.name}',
+          );
+        }
+      } catch (e) {
+        SafeLog.event(
+          'mcp.delete.remove.failed',
+          fields: {'mcp': mcp.name, 'host': host.id},
+          error: e,
+        );
+        failures.add('${host.displayLabel}: $e');
+      }
+    }
+
+    await ref.read(appDatabaseProvider).deleteMcpServer(mcp.id);
     ref.invalidate(mcpListProvider);
     ref.invalidate(mcpHostLinksProvider);
     if (!mounted) return;
+    setState(() => _saving = false);
+    if (failures.isNotEmpty) {
+      // Say which hosts still have it, so the user can clean up by hand.
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            'Deleted locally; still installed on ${failures.join(' · ')}',
+          ),
+          duration: const Duration(seconds: 8),
+        ),
+      );
+    }
     if (widget.embedded) {
       closeSettingsSubpage(context, ref);
     } else {
@@ -395,31 +468,17 @@ class _McpEditScreenState extends ConsumerState<McpEditScreen> {
       return Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          Padding(
-            padding: const EdgeInsets.fromLTRB(4, 0, 4, 0),
-            child: Row(
-              children: [
+          EmbeddedPanelHeader(
+            title: title,
+            onBack: _backToSettings,
+            actions: [
+              if (_existing != null)
                 IconButton(
-                  tooltip: 'Back',
-                  icon: const Icon(Icons.arrow_back),
-                  onPressed: _backToSettings,
+                  icon: const Icon(Icons.delete_outline),
+                  onPressed: _saving ? null : _delete,
                 ),
-                Expanded(
-                  child: Text(
-                    title,
-                    style: Theme.of(context).textTheme.titleMedium,
-                    overflow: TextOverflow.ellipsis,
-                  ),
-                ),
-                if (_existing != null)
-                  IconButton(
-                    icon: const Icon(Icons.delete_outline),
-                    onPressed: _delete,
-                  ),
-              ],
-            ),
+            ],
           ),
-          const Divider(height: 1),
           Expanded(child: form),
         ],
       );
@@ -432,7 +491,7 @@ class _McpEditScreenState extends ConsumerState<McpEditScreen> {
           if (_existing != null)
             IconButton(
               icon: const Icon(Icons.delete_outline),
-              onPressed: _delete,
+              onPressed: _saving ? null : _delete,
             ),
         ],
       ),

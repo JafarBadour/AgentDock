@@ -4,6 +4,7 @@ import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:package_info_plus/package_info_plus.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 import 'package:uuid/uuid.dart';
@@ -14,10 +15,12 @@ import '../../data/models/host.dart';
 import '../../data/models/mcp_server.dart';
 import '../../data/models/skill.dart';
 import '../../data/secure/safe_log.dart';
+import '../../services/adsm_version.dart';
 import '../../services/skill_folder_importer.dart';
 import '../agents/agents_screen.dart';
 import '../connect/connect_screen.dart';
 import '../hosts/hosts_screen.dart';
+import 'diagnostics_screen.dart';
 import 'licenses_tile.dart';
 
 final mcpListProvider = FutureProvider.autoDispose<List<McpServer>>((ref) {
@@ -57,11 +60,24 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
   bool _busy = false;
   String? _status;
   bool? _runInBackground;
+  String? _appVersion;
 
   @override
   void initState() {
     super.initState();
     unawaited(_loadBackgroundPref());
+    unawaited(_loadAppVersion());
+  }
+
+  Future<void> _loadAppVersion() async {
+    try {
+      final info = await PackageInfo.fromPlatform();
+      if (!mounted) return;
+      setState(() => _appVersion = '${info.version} (${info.buildNumber})');
+    } catch (e) {
+      SafeLog.d('package info unavailable', e);
+      if (mounted) setState(() => _appVersion = 'unknown');
+    }
   }
 
   Future<void> _loadBackgroundPref() async {
@@ -71,8 +87,66 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
 
   Future<void> _setRunInBackground(bool value) async {
     setState(() => _runInBackground = value);
-    await ref.read(backgroundKeepAliveProvider).setEnabled(value);
+    final keep = ref.read(backgroundKeepAliveProvider);
+    final applied = await keep.setEnabled(value);
     if (!mounted) return;
+    if (value && !applied) {
+      // The switch used to read On while nothing held the process, so agents
+      // died on the first app switch and the UI said they would not.
+      setState(() => _runInBackground = false);
+      final needsPermission = !await keep.hasNotificationPermission();
+      if (!mounted) return;
+      if (needsPermission) {
+        final grant = await showDialog<bool>(
+          context: context,
+          builder: (context) => AlertDialog(
+            title: const Text('Notification permission needed'),
+            content: const Text(
+              'Background mode shows a persistent notification, the same way a '
+              'step counter does. Android will not keep AgentHorde running '
+              'without it.',
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(context, false),
+                child: const Text('Not now'),
+              ),
+              FilledButton(
+                onPressed: () => Navigator.pop(context, true),
+                child: const Text('Allow'),
+              ),
+            ],
+          ),
+        );
+        if (grant == true) {
+          await keep.requestNotificationPermission();
+          if (!mounted) return;
+          final retried = await keep.setEnabled(true);
+          if (!mounted) return;
+          setState(() => _runInBackground = retried);
+          if (retried) {
+            ScaffoldMessenger.of(context).showSnackBar(
+              const SnackBar(
+                content: Text(
+                  'Background mode on — like a pedometer, AgentHorde keeps running',
+                ),
+              ),
+            );
+            return;
+          }
+        }
+      }
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            'The system refused the background service — connections will '
+            'still drop when you leave the app.',
+          ),
+        ),
+      );
+      return;
+    }
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
         content: Text(
@@ -490,6 +564,32 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
         Text('About', style: Theme.of(context).textTheme.titleMedium),
         const SizedBox(height: 4),
         Text(kAppLegalese, style: Theme.of(context).textTheme.bodySmall),
+        const SizedBox(height: 8),
+        Card(
+          margin: EdgeInsets.zero,
+          child: ListTile(
+            leading: const Icon(Icons.info_outline),
+            title: const Text('Version'),
+            // A bug report that cannot name the build it came from costs a
+            // round trip every time.
+            subtitle: Text(
+              '${_appVersion ?? 'reading…'} · ADSM $kRequiredAdsmVersion',
+            ),
+          ),
+        ),
+        const SizedBox(height: 8),
+        Card(
+          margin: EdgeInsets.zero,
+          child: ListTile(
+            leading: const Icon(Icons.bug_report_outlined),
+            title: const Text('Diagnostics'),
+            subtitle: const Text(
+              'Copy or share this run\'s redacted event log',
+            ),
+            trailing: const Icon(Icons.chevron_right),
+            onTap: () => unawaited(DiagnosticsScreen.open(context)),
+          ),
+        ),
         const SizedBox(height: 8),
         const OpenSourceLicensesTile(),
       ],

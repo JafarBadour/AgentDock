@@ -9,7 +9,6 @@ import '../features/agents/chat_screen.dart';
 import '../features/agents/new_agent_flow.dart';
 import '../features/agents/project_files_screen.dart';
 import '../features/archon/archon_screen.dart';
-import '../features/automations/automations_screen.dart';
 import '../features/hosts/hosts_screen.dart';
 import '../features/settings/api_keys_screen.dart';
 import '../features/settings/mcp_edit_screen.dart';

@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:uuid/uuid.dart';
@@ -18,13 +19,44 @@ class HostEditScreen extends ConsumerStatefulWidget {
   ConsumerState<HostEditScreen> createState() => _HostEditScreenState();
 }
 
+/// What a host delete is about to take with it.
+class _HostDeleteImpact {
+  const _HostDeleteImpact({
+    required this.repos,
+    required this.chats,
+    required this.messages,
+  });
+
+  final int repos;
+  final int chats;
+  final int messages;
+
+  bool get isEmpty => repos == 0 && chats == 0 && messages == 0;
+
+  String get sentence {
+    final parts = <String>[
+      if (repos > 0) '$repos project${repos == 1 ? '' : 's'}',
+      if (chats > 0) '$chats agent chat${chats == 1 ? '' : 's'}',
+      if (messages > 0) '$messages message${messages == 1 ? '' : 's'}',
+    ];
+    if (parts.isEmpty) return 'Nothing else is stored under it.';
+    if (parts.length == 1) return 'This also deletes ${parts.first}.';
+    final last = parts.removeLast();
+    return 'This also deletes ${parts.join(', ')} and $last.';
+  }
+}
+
 class _HostEditScreenState extends ConsumerState<HostEditScreen> {
+  final _formKey = GlobalKey<FormState>();
   final _alias = TextEditingController();
   final _hostname = TextEditingController();
   final _username = TextEditingController();
   final _port = TextEditingController(text: '22');
   final _password = TextEditingController();
   String? _jumpHostId;
+
+  /// Field values as loaded, so Back can tell edits from an untouched form.
+  Map<String, String> _pristine = const {};
   bool _loading = true;
   bool _saving = false;
   bool _obscurePassword = true;
@@ -59,7 +91,52 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
         _hasStoredPassword = await store.hasHostPassword(host.id);
       }
     }
+    _pristine = _snapshot();
     if (mounted) setState(() => _loading = false);
+  }
+
+  Map<String, String> _snapshot() => {
+        'alias': _alias.text,
+        'hostname': _hostname.text,
+        'username': _username.text,
+        'port': _port.text,
+        'jump': _jumpHostId ?? '',
+      };
+
+  /// True when leaving now would throw away typing.
+  bool get _dirty {
+    if (_passwordDirty && _password.text.isNotEmpty) return true;
+    final now = _snapshot();
+    for (final entry in _pristine.entries) {
+      if (now[entry.key] != entry.value) return true;
+    }
+    return false;
+  }
+
+  /// Back on a half-filled host form used to discard it without a word.
+  Future<bool> _confirmDiscard() async {
+    final discard = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Discard changes?'),
+        content: Text(
+          _existing == null
+              ? 'This host has not been saved yet.'
+              : 'Your edits to ${_existing!.displayLabel} are not saved.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('Keep editing'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Discard'),
+          ),
+        ],
+      ),
+    );
+    return discard == true;
   }
 
   Host _draftHost({required String id}) {
@@ -88,14 +165,7 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
   }
 
   Future<void> _save() async {
-    final hostname = _hostname.text.trim();
-    final username = _username.text.trim();
-    if (hostname.isEmpty || username.isEmpty) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Hostname and username are required.')),
-      );
-      return;
-    }
+    if (!(_formKey.currentState?.validate() ?? false)) return;
     if (_jumpHostId != null && _jumpHostId == (_existing?.id)) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text('A host cannot use itself as ProxyJump.')),
@@ -112,8 +182,13 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
     }
     await db.upsertHost(host);
     await _persistPassword(id);
+    // The pool still holds a connection to the old endpoint / credentials;
+    // without this the next command, and "Test", silently talk to the host the
+    // user just edited away from.
+    ref.read(sshServiceProvider).invalidate(id);
     ref.invalidate(hostsListProvider);
     ref.invalidate(agentsTreeProvider);
+    _pristine = _snapshot();
     if (mounted) {
       setState(() => _saving = false);
       context.pop();
@@ -132,6 +207,9 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
         await _persistPassword(id);
       }
       final host = _draftHost(id: id);
+      // Test must dial what is on screen. Reusing the pooled connection made a
+      // typo'd hostname or port report OK against the previous endpoint.
+      ref.read(sshServiceProvider).invalidate(id);
       final result = await ref.read(sshServiceProvider).testConnection(host);
       setState(() {
         _testResult =
@@ -145,13 +223,80 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
     }
   }
 
+  /// Everything the `ON DELETE CASCADE` chain would take with the host.
+  Future<_HostDeleteImpact> _deleteImpact(String hostId) async {
+    final db = ref.read(appDatabaseProvider);
+    final repos = await db.listRepos(hostId: hostId);
+    var chats = 0;
+    var messages = 0;
+    for (final repo in repos) {
+      final rows = await db.listChats(repo.id);
+      chats += rows.length;
+      for (final chat in rows) {
+        messages += await db.countMessages(chat.id);
+      }
+    }
+    return _HostDeleteImpact(
+      repos: repos.length,
+      chats: chats,
+      messages: messages,
+    );
+  }
+
   Future<void> _delete() async {
     if (_existing == null) return;
-    final id = _existing!.id;
+    final host = _existing!;
+    final id = host.id;
+    setState(() => _saving = true);
+    final _HostDeleteImpact impact;
+    try {
+      impact = await _deleteImpact(id);
+    } finally {
+      if (mounted) setState(() => _saving = false);
+    }
+    if (!mounted) return;
+
+    // Deleting a host used to be one unconfirmed tap that cascaded through
+    // repos → chats → messages. Say what disappears before it does.
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text('Delete ${host.displayLabel}?'),
+        content: Text(
+          '${impact.sentence}\n\n'
+          'Agents on the host keep running; only this phone\'s copy of the '
+          'conversation goes away. This cannot be undone.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Delete host'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true) return;
+
+    SafeLog.event(
+      'host.delete',
+      fields: {
+        'host': id,
+        'repos': impact.repos,
+        'chats': impact.chats,
+        'messages': impact.messages,
+      },
+    );
     await ref.read(secureStoreProvider).clearHostPassword(id);
     await ref.read(appDatabaseProvider).deleteHost(id);
+    // Drop pooled connections / cached tool paths for a host that is gone.
+    ref.read(sshServiceProvider).invalidate(id);
     ref.invalidate(hostsListProvider);
     ref.invalidate(agentsTreeProvider);
+    _pristine = _snapshot();
     if (mounted) context.pop();
   }
 
@@ -179,21 +324,33 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
         ? 'Stored · leave blank to keep, or type a new one'
         : null;
 
-    return Scaffold(
+    return PopScope(
+      canPop: !_dirty,
+      onPopInvokedWithResult: (didPop, _) async {
+        if (didPop) return;
+        final discard = await _confirmDiscard();
+        if (!discard || !context.mounted) return;
+        _pristine = _snapshot();
+        context.pop();
+      },
+      child: Scaffold(
       appBar: AppBar(
         title: Text(_existing == null ? 'Add host' : 'Edit host'),
         actions: [
           if (_existing != null)
             IconButton(
               icon: const Icon(Icons.delete_outline),
-              onPressed: _delete,
+              onPressed: _saving ? null : _delete,
             ),
         ],
       ),
-      body: ListView(
+      body: Form(
+        key: _formKey,
+        onChanged: () => setState(() {}),
+        child: ListView(
         padding: const EdgeInsets.all(16),
         children: [
-          TextField(
+          TextFormField(
             controller: _alias,
             decoration: const InputDecoration(
               labelText: 'Alias',
@@ -201,33 +358,63 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
             ),
           ),
           const SizedBox(height: 12),
-          TextField(
+          TextFormField(
             controller: _hostname,
+            autocorrect: false,
             decoration: const InputDecoration(
               labelText: 'Hostname',
               hintText: 'localhost or example.com',
               border: OutlineInputBorder(),
             ),
+            validator: (value) {
+              final text = (value ?? '').trim();
+              if (text.isEmpty) return 'Hostname is required.';
+              if (text.contains(RegExp(r'\s'))) {
+                return 'A hostname cannot contain spaces.';
+              }
+              return null;
+            },
           ),
           const SizedBox(height: 12),
-          TextField(
+          TextFormField(
             controller: _username,
+            autocorrect: false,
             decoration: const InputDecoration(
               labelText: 'Username',
               border: OutlineInputBorder(),
             ),
+            validator: (value) {
+              final text = (value ?? '').trim();
+              if (text.isEmpty) return 'Username is required.';
+              if (text.contains(RegExp(r'\s'))) {
+                return 'An SSH username cannot contain spaces.';
+              }
+              return null;
+            },
           ),
           const SizedBox(height: 12),
-          TextField(
+          TextFormField(
             controller: _port,
             keyboardType: TextInputType.number,
+            inputFormatters: [FilteringTextInputFormatter.digitsOnly],
             decoration: const InputDecoration(
               labelText: 'Port',
               border: OutlineInputBorder(),
             ),
+            // A typo'd port used to fall back to 22 without a word, so the
+            // host connected to the wrong daemon and nothing said why.
+            validator: (value) {
+              final text = (value ?? '').trim();
+              if (text.isEmpty) return 'Port is required (22 for plain SSH).';
+              final port = int.tryParse(text);
+              if (port == null || port < 1 || port > 65535) {
+                return 'Port must be between 1 and 65535.';
+              }
+              return null;
+            },
           ),
           const SizedBox(height: 12),
-          TextField(
+          TextFormField(
             controller: _password,
             obscureText: _obscurePassword,
             autocorrect: false,
@@ -328,6 +515,8 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
             SelectableText(_testResult!),
           ],
         ],
+        ),
+      ),
       ),
     );
   }
