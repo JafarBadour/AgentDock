@@ -78,7 +78,10 @@ void main() {
       // 0.7.17 has the idle reaper warn in the chat instead of stopping the
       // agent. 0.7.16 was already on hosts, so it must read as stale.
       expect(adsmVersionMeets('0.7.16', kRequiredAdsmVersion), isFalse);
-      expect(adsmVersionMeets('0.7.17', kRequiredAdsmVersion), isTrue);
+      // 0.7.18 answers transcript.index / transcript.fetch, which the
+      // reconnect gap-fill needs. 0.7.17 cannot, so it must read as stale.
+      expect(adsmVersionMeets('0.7.17', kRequiredAdsmVersion), isFalse);
+      expect(adsmVersionMeets('0.7.18', kRequiredAdsmVersion), isTrue);
     });
 
     test('wire chunks gate at 0.4.2', () {
@@ -89,7 +92,7 @@ void main() {
     });
 
     test('required version matches protocol bump', () {
-      expect(kRequiredAdsmVersion, '0.7.17');
+      expect(kRequiredAdsmVersion, '0.7.18');
     });
   });
 }

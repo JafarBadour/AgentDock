@@ -515,6 +515,10 @@ class Daemon:
                 result = await self._schedules_run_now(params)
             elif method == "transcript.pull":
                 result = await self._transcript_pull(params)
+            elif method == "transcript.index":
+                result = await self._transcript_index(params)
+            elif method == "transcript.fetch":
+                result = await self._transcript_fetch(params)
             elif method == "transcript.sync":
                 result = await self._transcript_sync(params)
             elif method == "chats.notify":
@@ -920,6 +924,32 @@ class Daemon:
             max_bytes=max_bytes,
             before_id=before_id_s or None,
         )
+
+    async def _transcript_index(self, params: dict[str, Any]) -> dict[str, Any]:
+        chat_id = str(params.get("chatId") or "")
+        if not chat_id:
+            raise ValueError("chatId required")
+        try:
+            limit = max(1, min(int(params.get("limit") or 1000), 20000))
+        except (TypeError, ValueError):
+            limit = 1000
+        return transcript_store.message_index(chat_id, limit=limit)
+
+    async def _transcript_fetch(self, params: dict[str, Any]) -> dict[str, Any]:
+        chat_id = str(params.get("chatId") or "")
+        if not chat_id:
+            raise ValueError("chatId required")
+        raw = params.get("ids") or []
+        if not isinstance(raw, list):
+            raise ValueError("ids must be a list")
+        # Bounded so one request cannot build a reply past the NDJSON line
+        # limit the transport reads with; the device already chunks its asks.
+        ids = [str(i) for i in raw][:200]
+        rows = transcript_store.get_messages(chat_id, ids)
+        return {
+            "messages": rows,
+            "bytes": sum(transcript_store.message_bytes(r) for r in rows),
+        }
 
     async def _transcript_sync(self, params: dict[str, Any]) -> dict[str, Any]:
         chat_id = str(params.get("chatId") or "")

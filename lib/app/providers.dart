@@ -615,6 +615,9 @@ class ActiveAcpSessions extends StateNotifier<Map<String, ChatSessionRuntime>> {
         page.hasMore ||
         (session is AdsmSession && session.hostTranscriptHasMore);
     runtime.startListening();
+    // The bounded host tail merged above can still be short of what this
+    // device missed; the id diff settles it exactly.
+    unawaited(runtime.backfillMissingFromHost());
     await runtime.rememberSessionId();
     state = {...state, chatId: runtime};
     runtime.resumeOutboundQueue();

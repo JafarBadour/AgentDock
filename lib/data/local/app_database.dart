@@ -1439,6 +1439,32 @@ CREATE TABLE IF NOT EXISTS skill_host_links (
     });
   }
 
+  /// Which of [ids] this chat already stores. Id column only — no bodies are
+  /// read, so a reconnect can diff a thousand keys without decoding anything.
+  Future<Set<String>> existingMessageIds(
+    String chatId,
+    List<String> ids,
+  ) async {
+    if (ids.isEmpty) return const <String>{};
+    final db = await database;
+    final found = <String>{};
+    const idChunk = 300;
+    for (var i = 0; i < ids.length; i += idChunk) {
+      final chunk = ids.sublist(i, min(i + idChunk, ids.length));
+      final rows = await db.query(
+        'messages',
+        columns: ['id'],
+        where:
+            'chat_id = ? AND id IN (${List.filled(chunk.length, '?').join(',')})',
+        whereArgs: [chatId, ...chunk],
+      );
+      for (final row in rows) {
+        found.add(row['id']! as String);
+      }
+    }
+    return found;
+  }
+
   /// Union [incoming] into a chat's transcript, keyed by message id.
   ///
   /// New ids are inserted. For ids we already have, the longer body wins —

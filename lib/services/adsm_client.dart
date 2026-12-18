@@ -640,6 +640,21 @@ PromptReplyKind classifyPromptReply(Map<String, dynamic> reply) {
 bool promptReplySaysHostRunning(Map<String, dynamic> reply) =>
     reply['status']?.toString().toLowerCase() == 'running';
 
+/// One row of `transcript.index` — enough to diff against SQLite, no body.
+class HostMessageRef {
+  const HostMessageRef({
+    required this.id,
+    required this.role,
+    required this.createdAt,
+    required this.bytes,
+  });
+
+  final String id;
+  final String role;
+  final String createdAt;
+  final int bytes;
+}
+
 /// Durable agent session mediated by ADSM (not a raw ACP journal bridge).
 class AdsmSession implements AgentSession {
   AdsmSession._({
@@ -1072,6 +1087,59 @@ class AdsmSession implements AgentSession {
     return (messages: out, hasMore: hasMore, bytes: bytes);
   }
 
+  /// Ids the host transcript holds, newest [limit], without bodies.
+  ///
+  /// Cheap enough to call on every connect: the host ships id, role and
+  /// timestamp only, so a device can work out what it is missing without
+  /// pulling tool payloads it already has.
+  Future<List<HostMessageRef>> pullTranscriptIndex({int limit = 1000}) async {
+    final result = await _client.request('transcript.index', {
+      'chatId': chatId,
+      'limit': limit,
+    });
+    final raw = result['ids'];
+    final out = <HostMessageRef>[];
+    if (raw is List) {
+      for (final item in raw) {
+        if (item is! Map) continue;
+        final id = (item['id'] ?? '').toString();
+        if (id.isEmpty) continue;
+        out.add(
+          HostMessageRef(
+            id: id,
+            role: (item['role'] ?? '').toString(),
+            createdAt: (item['createdAt'] ?? '').toString(),
+            bytes: item['bytes'] is int ? item['bytes'] as int : 0,
+          ),
+        );
+      }
+    }
+    return out;
+  }
+
+  /// Fetch full bodies for [ids]. Chunked to stay under the host's cap.
+  Future<List<ChatMessage>> fetchMessagesByIds(List<String> ids) async {
+    if (ids.isEmpty) return const [];
+    const chunkSize = 40;
+    final out = <ChatMessage>[];
+    for (var i = 0; i < ids.length; i += chunkSize) {
+      final end = i + chunkSize > ids.length ? ids.length : i + chunkSize;
+      final result = await _client.request('transcript.fetch', {
+        'chatId': chatId,
+        'ids': ids.sublist(i, end),
+      });
+      final raw = result['messages'];
+      if (raw is! List) continue;
+      for (final item in raw) {
+        if (item is! Map) continue;
+        try {
+          out.add(ChatMessage.fromMap(Map<String, Object?>.from(item)));
+        } catch (_) {}
+      }
+    }
+    return out;
+  }
+
   /// Push local messages into the host store (merge by id).
   ///
   /// Chunked so a full history sync cannot blow asyncio's NDJSON line limit on
@@ -1341,8 +1409,7 @@ class AdsmSession implements AgentSession {
         case PromptReplyKind.accepted:
           _emitDelivered(result['userMessageId']?.toString() ?? '');
         case PromptReplyKind.alreadyRun:
-          final mid =
-              result['userMessageId']?.toString().isNotEmpty == true
+          final mid = result['userMessageId']?.toString().isNotEmpty == true
               ? result['userMessageId'].toString()
               : (userMessageId ?? '');
           // A turn still on the host finishes through its own events; an idle
