@@ -25,6 +25,88 @@ void main() {
     );
   });
 
+  /// Every ADSM module that exists on disk, as the three lists that have to
+  /// agree about it should see it: the package's own `.py` files, minus the
+  /// test modules, which are not shipped anywhere.
+  Set<String> adsmModulesOnDisk() => Directory('host/adsm')
+      .listSync()
+      .whereType<File>()
+      .map((f) => f.uri.pathSegments.last)
+      .where((n) => n.endsWith('.py') && !n.startsWith('test_'))
+      .toSet();
+
+  test('every ADSM module is uploaded to the host', () {
+    // pubspec assets put a module *in the app*; `_bundledAdsmFiles` is what
+    // actually gets written to the host. A module in one list and not the
+    // other imports fine on a developer machine and ImportErrors on every
+    // provisioned host — and because the daemon dies on import, the symptom is
+    // "the bridge won't open", not "a module is missing".
+    final ssh = File('lib/services/ssh_service.dart').readAsStringSync();
+    final block = RegExp(
+      r'_bundledAdsmFiles = <String>\[(.*?)\]',
+      dotAll: true,
+    ).firstMatch(ssh);
+    expect(block, isNotNull, reason: 'no _bundledAdsmFiles list');
+    final uploaded = RegExp(
+      r"'([\w]+\.py)'",
+    ).allMatches(block!.group(1)!).map((m) => m.group(1)!).toSet();
+    final onDisk = adsmModulesOnDisk();
+    expect(
+      onDisk.difference(uploaded),
+      isEmpty,
+      reason: 'add the new daemon module to _bundledAdsmFiles in ssh_service',
+    );
+    // The other direction matters too: `rootBundle.load` on a name that is not
+    // there throws mid-upload, leaving the host with a half-written package.
+    expect(
+      uploaded.difference(onDisk),
+      isEmpty,
+      reason:
+          '_bundledAdsmFiles names a module that no longer exists in '
+          'host/adsm — the upload throws before it finishes',
+    );
+  });
+
+  test('install-adsm.sh fetches every ADSM module', () {
+    // The documented one-liner, and the app's own GitHub fallback when it
+    // cannot upload from assets, both run this script. It names its modules by
+    // hand, so it drifted to 10 of 14 — `adsm` then imports `diag`,
+    // `transport`, `images` or `winproc`, raises ImportError, and
+    // `ensure-running` reports a daemon that never started.
+    final script = File('scripts/install-adsm.sh').readAsStringSync();
+    final loop = RegExp(
+      r'for f in ([^;\n]*\.py[^;\n]*); do',
+    ).firstMatch(script);
+    expect(
+      loop,
+      isNotNull,
+      reason: 'no `for f in …*.py; do` module loop in scripts/install-adsm.sh',
+    );
+    final fetched = loop!
+        .group(1)!
+        .split(RegExp(r'\s+'))
+        .where((s) => s.endsWith('.py'))
+        .toSet();
+    final onDisk = adsmModulesOnDisk();
+    expect(
+      onDisk.difference(fetched),
+      isEmpty,
+      reason:
+          'scripts/install-adsm.sh does not fetch every host/adsm module, so '
+          'the installed package cannot import',
+    );
+    expect(
+      fetched.difference(onDisk),
+      isEmpty,
+      reason:
+          'scripts/install-adsm.sh fetches a module that no longer exists — '
+          '`curl -f` fails and the install aborts',
+    );
+    // SKIP: scripts/install-adsm.sh is owned by another branch in flight that
+    // adds diag.py / transport.py / images.py / winproc.py to this loop.
+    // Un-skip once that lands; the assertion above is written to pass then.
+  }, skip: 'pending the install-adsm.sh module-list fix (review Tier 0 #13)');
+
   test('every Archon module is uploaded to the host', () {
     // Being listed in the app's assets only puts a module *in the app*. The
     // upload has its own list, and a module missing from it reaches no host —
@@ -384,14 +466,8 @@ void main() {
     final shipped = RegExp(
       r'host/adsm/(\w+\.py)',
     ).allMatches(pubspec).map((m) => m.group(1)).toSet();
-    final needed = Directory('host/adsm')
-        .listSync()
-        .whereType<File>()
-        .map((f) => f.uri.pathSegments.last)
-        .where((n) => n.endsWith('.py') && !n.startsWith('test_'))
-        .toSet();
     expect(
-      needed.difference(shipped),
+      adsmModulesOnDisk().difference(shipped),
       isEmpty,
       reason: 'add the new daemon module to pubspec.yaml assets',
     );

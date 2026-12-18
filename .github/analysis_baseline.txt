@@ -1,10 +1,11 @@
-36
+35
 # The number of issues `flutter analyze` is allowed to report (first line
 # above; everything else here is ignored). Errors fail CI regardless of this
 # number — see the "Analyze" steps in .github/workflows/ci.yml.
 #
-# 36 = 6 warnings + 30 infos + 0 errors, the state of the tree when CI was
-# first wired up.
+# 2026-12-18: 36 → 35. Was 6 warnings + 30 infos + 0 errors when CI was first
+# wired up; the one `unnecessary_null_comparison` warning went away with the
+# rewritten test in test/adsm_channel_closed_test.dart.
 #
 # Only ever move this down. If a PR needs it raised, the issue it is covering
 # for is the thing to fix.
