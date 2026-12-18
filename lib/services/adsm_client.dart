@@ -19,6 +19,8 @@ import '../data/models/prompt_image.dart';
 import '../data/models/tool_call_state.dart';
 import '../data/secure/safe_log.dart';
 import '../data/secure/secure_store.dart';
+import 'adsm_build.g.dart';
+import 'adsm_bundle.dart';
 import 'agent_session.dart';
 import 'adsm_version.dart';
 import 'cursor_acp_service.dart';
@@ -798,6 +800,7 @@ class AdsmHostHealth {
     required this.bridgeOpen,
     required this.pingVersion,
     required this.requiredVersion,
+    this.hostBuild,
     this.daemonPid,
     this.workerCount,
     this.eventSeq,
@@ -811,6 +814,10 @@ class AdsmHostHealth {
   final bool bridgeOpen;
   final String? pingVersion;
   final String requiredVersion;
+
+  /// The content digest the daemon reports for the code it is running
+  /// (`~/.agentdock/adsm.build`). Null on a daemon too old to report one.
+  final String? hostBuild;
   final int? daemonPid;
   final int? workerCount;
   final int? eventSeq;
@@ -818,6 +825,19 @@ class AdsmHostHealth {
   final String? agentLastError;
   final String? acpSessionId;
   final String? fetchError;
+
+  /// What this app build ships, to show beside [hostBuild].
+  String get appBuild => kAdsmPayloadDigest;
+
+  /// "host build abc123def456 / app abc123def456" — equal strings are the
+  /// whole point, so the sheet shows both rather than a verdict.
+  String get buildSummary =>
+      'host ${shortAdsmBuild(hostBuild)} / app $kAdsmPayloadDigestShort';
+
+  /// Whether the daemon is running exactly the payload this app ships. False
+  /// does not mean broken — the wire stays compatible — it means the next
+  /// connect that may restart will replace it.
+  bool get buildMatches => adsmBuildMatches(hostBuild);
 
   bool get versionMeets => adsmVersionMeets(pingVersion, requiredVersion);
 
@@ -1071,6 +1091,7 @@ class AdsmSession implements AgentSession {
   /// Live daemon + agent snapshot for the status sheet.
   Future<AdsmHostHealth> fetchHostHealth({required bool bridgeOpen}) async {
     String? pingVersion = _client.protocolVersion;
+    String? hostBuild;
     int? pid;
     int? workers;
     int? seq;
@@ -1107,6 +1128,8 @@ class AdsmSession implements AgentSession {
         timeout: const Duration(seconds: 6),
       );
       pingVersion = pong['version']?.toString() ?? pingVersion;
+      final build = pong['build']?.toString();
+      if (build != null && build.isNotEmpty) hostBuild = build;
       _client.protocolVersion = pingVersion;
     } catch (e) {
       fetchError = 'Ping failed: $e';
@@ -1141,6 +1164,10 @@ class AdsmSession implements AgentSession {
           ? daemon['seq'] as int
           : int.tryParse('${daemon['seq']}');
       pingVersion ??= daemon['version']?.toString();
+      final build = daemon['build']?.toString();
+      if (hostBuild == null && build != null && build.isNotEmpty) {
+        hostBuild = build;
+      }
     } catch (e) {
       fetchError ??= 'Daemon status failed: $e';
     }
@@ -1173,6 +1200,7 @@ class AdsmSession implements AgentSession {
       bridgeOpen: true,
       pingVersion: pingVersion,
       requiredVersion: kRequiredAdsmVersion,
+      hostBuild: hostBuild,
       daemonPid: pid,
       workerCount: workers,
       eventSeq: seq,
