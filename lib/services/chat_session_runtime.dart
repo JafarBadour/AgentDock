@@ -26,6 +26,7 @@ import 'outbound_queue.dart';
 import 'ssh_service.dart';
 import 'transcript_budget.dart';
 import 'transcript_parse.dart';
+import 'turn_state.dart';
 
 /// One transcript row — message and/or live tool.
 class TranscriptEntry {
@@ -242,19 +243,37 @@ class ChatSessionRuntime extends ChangeNotifier implements OutboundQueueHost {
   String? lastError;
   bool closed = false;
 
+  /// Where this chat stands; see [TurnState]. Every flag below is a view of
+  /// it, and every change to it is a named transition on it.
+  late final TurnState _turn = TurnState(hasActiveTools: () => hasActiveTools);
+
+  @visibleForTesting
+  TurnState get turn => _turn;
+
+  /// A local prompt owns the turn.
   @override
-  bool promptInFlight = false;
+  bool get promptInFlight => _turn.promptInFlight;
+
+  /// Settable so a test can stand a chat up mid-turn; nothing in `lib/`
+  /// assigns to it (see [TurnState.setFlag]).
+  set promptInFlight(bool value) => _turn.setFlag(promptInFlight: value);
 
   /// Cursor-style activity label from ADSM (`Thinking`, tool name, …).
-  String? activityLabel;
+  String? get activityLabel => _turn.activityLabel;
+
+  set activityLabel(String? value) => _turn.label = value;
 
   /// Turn was handed to the durable host after the phone disconnected.
   @override
-  bool remoteTurnActive = false;
+  bool get remoteTurnActive => _turn.remoteTurnActive;
+
+  set remoteTurnActive(bool value) => _turn.setFlag(remoteTurnActive: value);
 
   /// User message is on its way to ADSM (before host ack).
   @override
-  bool sendingToHost = false;
+  bool get sendingToHost => _turn.sendingToHost;
+
+  set sendingToHost(bool value) => _turn.setFlag(sendingToHost: value);
 
   /// Last delivery failure for the UI snackbar / banner.
   @override
@@ -277,41 +296,18 @@ class ChatSessionRuntime extends ChangeNotifier implements OutboundQueueHost {
     return out;
   }
 
-  bool get isWorking =>
-      !reconnecting &&
-      (sendingToHost || promptInFlight || remoteTurnActive || hasActiveTools);
+  bool get isWorking => _turn.isWorking;
 
   /// The host stopped this agent and said so — almost always the 15-minute
-  /// idle reaper.
-  ///
-  /// Without this the chat read as `live` while the agent was gone: `dead`
-  /// was handled in the same branch as `idle` ("the turn finished"), which
-  /// clears the busy chrome, and the only thing left for the status line to
-  /// say was that the SSH bridge is still open. The bridge being up says
-  /// nothing about the agent. The host even sends a reason; it was dropped
-  /// because the label only renders while streaming.
-  bool hostStopped = false;
+  /// idle reaper; see [TurnState.hostStopped].
+  bool get hostStopped => _turn.hostStopped;
 
   /// The host still says `running`, but nothing has come out of the agent
   /// for [staleRunningAfter]. Shown as idle; see [_showIdleForStaleRunning].
-  bool hostRunningStale = false;
+  bool get hostRunningStale => _turn.hostRunningStale;
 
   /// What the host said when it stopped the agent, for the status line.
-  String? hostStoppedReason;
-
-  void _noteHostStopped(String? reason) {
-    hostStopped = true;
-    if (reason != null && reason.trim().isNotEmpty) {
-      hostStoppedReason = reason.trim();
-    }
-  }
-
-  /// Any sign of life clears it — a prompt, a tool, a running status.
-  void _clearHostStopped() {
-    if (!hostStopped && hostStoppedReason == null) return;
-    hostStopped = false;
-    hostStoppedReason = null;
-  }
+  String? get hostStoppedReason => _turn.hostStoppedReason;
 
   /// Live code churn from edit/write tools since local midnight.
   CodeChangeStats get codeDelta =>
@@ -440,7 +436,10 @@ class ChatSessionRuntime extends ChangeNotifier implements OutboundQueueHost {
   int? _duplicateRefusedEpoch;
 
   /// True while a silent reconnect is pending or running.
-  bool reconnecting = false;
+  bool get reconnecting => _turn.reconnecting;
+
+  set reconnecting(bool value) => _turn.reconnecting = value;
+
   int reconnectAttempts = 0;
   Timer? _retryTimer;
 
@@ -450,7 +449,6 @@ class ChatSessionRuntime extends ChangeNotifier implements OutboundQueueHost {
   /// Clears stale "working" after reconnect when the host already went idle
   /// while we were away (we miss that `turnComplete` in the journal gap).
   Timer? _hostBusyWatchdog;
-  DateTime? _lastHostActivityAt;
   bool _disposed = false;
   bool _suspended = false;
 
@@ -1040,11 +1038,7 @@ class ChatSessionRuntime extends ChangeNotifier implements OutboundQueueHost {
   /// onto the queue for the next sweep to race again. [enqueueOrPrompt] has
   /// claimed the turn synchronously for the same reason since 0.7.11.
   @override
-  void claimTurnForDrain() {
-    promptInFlight = true;
-    sendingToHost = true;
-    activityLabel = 'Sending to host…';
-  }
+  void claimTurnForDrain() => _turn.claimForSend();
 
   @override
   Future<void> sendQueuedPrompt(ChatMessage promoted, {required bool force}) =>
@@ -1106,7 +1100,7 @@ class ChatSessionRuntime extends ChangeNotifier implements OutboundQueueHost {
     _suspended = false;
     closed = false;
     lastError = null;
-    reconnecting = false;
+    _turn.reconnectSettled();
     // A live bridge again: the next drop is a fresh situation, so an unfocused
     // chat may spend another wake on it if the queue is still not empty.
     _unfocusedWakeSpent = false;
@@ -1119,10 +1113,7 @@ class ChatSessionRuntime extends ChangeNotifier implements OutboundQueueHost {
     _breakPromptChain();
     // Drop sticky "working / Exploring" from the dead bridge immediately.
     // Host status below can re-assert running if the turn is truly still live.
-    remoteTurnActive = false;
-    promptInFlight = false;
-    sendingToHost = false;
-    activityLabel = null;
+    _turn.clearBusy(TurnCleared.transportReplaced);
     if (hasActiveTools) {
       unawaited(_finalizeStaleTools(reason: 'reconnect'));
     }
@@ -1157,10 +1148,7 @@ class ChatSessionRuntime extends ChangeNotifier implements OutboundQueueHost {
   /// "working" after a dead turn.
   Future<void> resyncBusyFromHost() async {
     if (_disposed) return;
-    remoteTurnActive = false;
-    promptInFlight = false;
-    sendingToHost = false;
-    activityLabel = null;
+    _turn.clearBusy(TurnCleared.userResynced);
     if (hasActiveTools) {
       await _finalizeStaleTools(reason: 'user-resync');
     } else {
@@ -1184,15 +1172,12 @@ class ChatSessionRuntime extends ChangeNotifier implements OutboundQueueHost {
     if (_disposed) return;
     final st = chat?.status ?? '';
     if (st == 'dead') {
-      _noteHostStopped(null);
+      _turn.noteHostStopped(null);
     } else if (st.isNotEmpty) {
-      _clearHostStopped();
+      _turn.clearHostStopped();
     }
     if (st == 'idle' || st == 'dead' || st == 'error' || st.isEmpty) {
-      remoteTurnActive = false;
-      promptInFlight = false;
-      sendingToHost = false;
-      activityLabel = null;
+      _turn.clearBusy(TurnCleared.hostIdle);
       if (!_queue.needsRedelivery && outboundQueue.isEmpty) {
         deliveryError = null;
       }
@@ -1212,12 +1197,7 @@ class ChatSessionRuntime extends ChangeNotifier implements OutboundQueueHost {
       unawaited(_showIdleForStaleRunning(idleFor));
       return;
     }
-    hostRunningStale = false;
-    remoteTurnActive = true;
-    promptInFlight = true;
-    activityLabel = st == 'waiting_permission'
-        ? 'Waiting for permission'
-        : 'Working on host…';
+    _turn.hostRunningFromTick(waitingPermission: st == 'waiting_permission');
     _armHostBusyWatchdog();
     notifyListeners();
   }
@@ -1285,10 +1265,7 @@ class ChatSessionRuntime extends ChangeNotifier implements OutboundQueueHost {
     if (_session is AdsmSession) {
       (_session as AdsmSession).sessionId = null;
     }
-    promptInFlight = false;
-    remoteTurnActive = false;
-    sendingToHost = false;
-    activityLabel = null;
+    _turn.clearBusy(TurnCleared.acpSessionGone);
     await _queue.reclaimTurnLostWithSession();
     notifyListeners();
     if (!_suspended && sessionFactory != null && !closed) {
@@ -1324,7 +1301,7 @@ class ChatSessionRuntime extends ChangeNotifier implements OutboundQueueHost {
     _suspended = true;
     _retryTimer?.cancel();
     _retryTimer = null;
-    reconnecting = false;
+    _turn.reconnectSettled();
     // The OS may never let us run again, so get the streaming turn on disk now
     // rather than waiting out the checkpoint debounce.
     _assistantPersistTimer?.cancel();
@@ -1352,10 +1329,8 @@ class ChatSessionRuntime extends ChangeNotifier implements OutboundQueueHost {
     if (promptInFlight || _session.isPromptActive || sendingToHost) {
       // Hand the turn to the host: complete the local await so the UI unlocks,
       // then tear down only the SSH ADSM client channel. Daemon + tmux keep working.
-      remoteTurnActive = true;
       _session.handOffPrompt();
-      promptInFlight = false;
-      sendingToHost = false;
+      _turn.handedOffToHost();
       closed = true;
       unawaited(_session.close());
     } else if (!closed) {
@@ -1411,10 +1386,7 @@ class ChatSessionRuntime extends ChangeNotifier implements OutboundQueueHost {
   /// sits on "Working" for as long as the app stays open.
   void _dropBusyChromeWithoutBridge() {
     if (!isWorking && activityLabel == null) return;
-    remoteTurnActive = false;
-    promptInFlight = false;
-    sendingToHost = false;
-    activityLabel = null;
+    _turn.clearBusy(TurnCleared.reconnectGaveUp);
     _clearHostBusyWatchdog();
     if (hasActiveTools) {
       unawaited(_finalizeStaleTools(reason: 'reconnect-gave-up'));
@@ -1446,7 +1418,7 @@ class ChatSessionRuntime extends ChangeNotifier implements OutboundQueueHost {
     var unfocusedWake = false;
     if (!(shouldAutoReconnect?.call() ?? true)) {
       if (!_mayWakeUnfocusedToDrain) {
-        reconnecting = false;
+        _turn.reconnectSettled();
         _dropBusyChromeWithoutBridge();
         notifyListeners();
         return;
@@ -1463,7 +1435,7 @@ class ChatSessionRuntime extends ChangeNotifier implements OutboundQueueHost {
     if (_retryTimer != null) return;
 
     if (reconnectAttempts >= maxReconnectAttempts) {
-      reconnecting = false;
+      _turn.reconnectSettled();
       _dropBusyChromeWithoutBridge();
       lastError =
           'Could not reconnect after $maxReconnectAttempts attempts. '
@@ -1474,12 +1446,8 @@ class ChatSessionRuntime extends ChangeNotifier implements OutboundQueueHost {
 
     final delay = immediate ? Duration.zero : _backoffFor(reconnectAttempts);
     reconnectAttempts++;
-    reconnecting = true;
     // Don't keep advertising Exploring/tools while the bridge is being rebuilt.
-    remoteTurnActive = false;
-    promptInFlight = false;
-    sendingToHost = false;
-    activityLabel = null;
+    _turn.reconnectStarted();
     if (hasActiveTools) {
       unawaited(_finalizeStaleTools(reason: 'reconnect-start'));
     }
@@ -1496,7 +1464,7 @@ class ChatSessionRuntime extends ChangeNotifier implements OutboundQueueHost {
       _unfocusedWakeArmed = false;
       if (_disposed || _suspended) return;
       if (!wake && !(shouldAutoReconnect?.call() ?? true)) {
-        reconnecting = false;
+        _turn.reconnectSettled();
         _dropBusyChromeWithoutBridge();
         _notifyUi(immediate: true);
         return;
@@ -1508,7 +1476,7 @@ class ChatSessionRuntime extends ChangeNotifier implements OutboundQueueHost {
       } catch (e) {
         SafeLog.d('reconnect attempt $reconnectAttempts failed', e);
         if (classifySshFailure(e).isFatal) {
-          reconnecting = false;
+          _turn.reconnectSettled();
           _dropBusyChromeWithoutBridge();
           if (e is MissingToolException) {
             lastError =
@@ -1546,7 +1514,7 @@ class ChatSessionRuntime extends ChangeNotifier implements OutboundQueueHost {
     _restartingForPolicy = true;
     _retryTimer?.cancel();
     _retryTimer = null;
-    reconnecting = true;
+    _turn.restartingTransport();
     notifyListeners();
     try {
       await _session.close();
@@ -1564,7 +1532,7 @@ class ChatSessionRuntime extends ChangeNotifier implements OutboundQueueHost {
     } catch (e) {
       SafeLog.d('permission policy restart failed', e);
       lastError = 'Could not switch to ${policy.label}: $e';
-      reconnecting = false;
+      _turn.reconnectSettled();
       notifyListeners();
       rethrow;
     } finally {
@@ -1692,7 +1660,7 @@ class ChatSessionRuntime extends ChangeNotifier implements OutboundQueueHost {
     _restartingForPolicy = true;
     _retryTimer?.cancel();
     _retryTimer = null;
-    reconnecting = true;
+    _turn.restartingTransport();
     notifyListeners();
     try {
       await _session.close();
@@ -1712,12 +1680,12 @@ class ChatSessionRuntime extends ChangeNotifier implements OutboundQueueHost {
     } catch (e) {
       SafeLog.d('model switch restart failed', e);
       lastError = 'Could not switch model: $e';
-      reconnecting = false;
+      _turn.reconnectSettled();
       notifyListeners();
       rethrow;
     } finally {
       _restartingForPolicy = false;
-      reconnecting = false;
+      _turn.reconnectSettled();
       notifyListeners();
     }
   }
@@ -1790,9 +1758,7 @@ class ChatSessionRuntime extends ChangeNotifier implements OutboundQueueHost {
     await appendUserMessage(message);
     // Claim the turn *before* the async gap so an Android lifecycle pause
     // cannot idle-close the bridge and orphan the bubble (phone "unresponsive").
-    promptInFlight = true;
-    sendingToHost = true;
-    activityLabel = 'Sending to host…';
+    _turn.claimForSend();
     notifyListeners();
     // Do not await the turn — the composer must unlock as soon as the
     // message is accepted. The runtime keeps driving the prompt.
@@ -1824,7 +1790,7 @@ class ChatSessionRuntime extends ChangeNotifier implements OutboundQueueHost {
 
     _skipAutoDrain = true;
     try {
-      _ignoreHostRunningUntil = DateTime.now().add(const Duration(seconds: 20));
+      _turn.stopRequested();
       try {
         await _session.cancel().timeout(const Duration(seconds: 8));
       } catch (e) {
@@ -1833,10 +1799,7 @@ class ChatSessionRuntime extends ChangeNotifier implements OutboundQueueHost {
       await flushAssistantBuffer();
       await commitThought();
       _breakPromptChain();
-      promptInFlight = false;
-      remoteTurnActive = false;
-      sendingToHost = false;
-      activityLabel = null;
+      _turn.clearBusy(TurnCleared.forceRunTakingOver);
       notifyListeners();
     } finally {
       _skipAutoDrain = false;
@@ -1954,9 +1917,7 @@ class ChatSessionRuntime extends ChangeNotifier implements OutboundQueueHost {
         _queue.needsRedelivery = true;
         await _queue.requeueUndelivered(userMessageId);
       }
-      promptInFlight = false;
-      sendingToHost = false;
-      activityLabel = null;
+      _turn.sendNotDelivered();
       notifyListeners();
       if (!_suspended && sessionFactory != null) {
         _scheduleReconnect(immediate: true);
@@ -1964,16 +1925,11 @@ class ChatSessionRuntime extends ChangeNotifier implements OutboundQueueHost {
       return;
     }
     final epoch = _promptEpoch;
-    remoteTurnActive = false;
     // Only a refusal for *this* send may suppress the busy chrome below.
     _duplicateRefusedEpoch = null;
     _clearHostBusyWatchdog();
-    _ignoreHostRunningUntil = null;
-    promptInFlight = true;
-    sendingToHost = true;
+    _turn.promptStarting();
     deliveryError = null;
-    activityLabel = 'Sending to host…';
-    _lastHostActivityAt = DateTime.now();
     _armHostBusyWatchdog();
     notifyListeners();
     var transportFailed = false;
@@ -1992,8 +1948,7 @@ class ChatSessionRuntime extends ChangeNotifier implements OutboundQueueHost {
         }
         try {
           if (attempt > 1) {
-            sendingToHost = true;
-            activityLabel = 'Retrying delivery ($attempt/3)…';
+            _turn.retryingDelivery(attempt);
             notifyListeners();
             await Future<void>.delayed(Duration(milliseconds: 400 * attempt));
           }
@@ -2032,7 +1987,7 @@ class ChatSessionRuntime extends ChangeNotifier implements OutboundQueueHost {
       // reconnected chat working for an answer that was never coming.
       if (_duplicateRefusedEpoch == epoch) {
         _duplicateRefusedEpoch = null;
-        sendingToHost = false;
+        _turn.duplicateRefusedMidSend();
         deliveryError = null;
         _queue.needsRedelivery = false;
         return;
@@ -2046,13 +2001,10 @@ class ChatSessionRuntime extends ChangeNotifier implements OutboundQueueHost {
         _queue.rememberDelivered(userMessageId);
         _queue.clearForced(userMessageId);
       }
-      sendingToHost = false;
+      _turn.delivered();
       deliveryError = null;
       _queue.needsRedelivery = false;
-      activityLabel = 'Thinking';
-      promptInFlight = true;
-      remoteTurnActive = true;
-      _clearHostStopped();
+      _turn.clearHostStopped();
       _noteHostActivity();
       notifyListeners();
       if (userMessageId != null) {
@@ -2082,10 +2034,7 @@ class ChatSessionRuntime extends ChangeNotifier implements OutboundQueueHost {
       } else if (classifyPromptFailure(e) == PromptFailure.hostBusy) {
         // Host still on the previous turn — park the bubble and wait.
         SafeLog.d('prompt deferred: host still running chat=$chatId');
-        remoteTurnActive = true;
-        promptInFlight = true;
-        sendingToHost = false;
-        activityLabel = 'Working on host…';
+        _turn.deferredUntilHostFree();
         _queue.needsRedelivery = true;
         if (userMessageId != null) {
           await _queue.requeueUndelivered(userMessageId);
@@ -2122,10 +2071,8 @@ class ChatSessionRuntime extends ChangeNotifier implements OutboundQueueHost {
       if (superseded) {
         await _queue.abandonSupersededPrompt(userMessageId);
       } else {
-        sendingToHost = false;
         if (transportFailed) {
-          promptInFlight = false;
-          remoteTurnActive = false;
+          _turn.deliveryFailed();
           _settleBusyWatchdog();
           _queue.needsRedelivery = true;
           if (userMessageId != null) {
@@ -2136,13 +2083,12 @@ class ChatSessionRuntime extends ChangeNotifier implements OutboundQueueHost {
         } else if (closed && !transportFailed) {
           // Bridge dropped via background handoff. Durable host may still be
           // mid-turn — keep the working indicator until idle arrives.
-          remoteTurnActive = true;
-          promptInFlight = false;
+          _turn.handedOffToHost();
           _armHostBusyWatchdog();
           notifyListeners();
         } else if (!_session.isPromptActive && !remoteTurnActive) {
           // Turn finished inside the send, or nothing started.
-          promptInFlight = false;
+          _turn.localTurnFinished();
           _settleBusyWatchdog();
           notifyListeners();
           if (!closed) _queue.drain();
@@ -2150,6 +2096,7 @@ class ChatSessionRuntime extends ChangeNotifier implements OutboundQueueHost {
           // Delivered; turn still running on host — keep busy chrome, and
           // keep something watching it. Busy with no watchdog armed is how a
           // chat gets stuck on Working with nothing left to notice.
+          _turn.sendFinishedHostStillRunning();
           _armHostBusyWatchdog();
           notifyListeners();
         }
@@ -2206,11 +2153,7 @@ class ChatSessionRuntime extends ChangeNotifier implements OutboundQueueHost {
   /// busy chrome straight back (see [_noteHostActivity]).
   Future<void> _showIdleForStaleRunning(Duration idleFor) async {
     _clearHostBusyWatchdog();
-    sendingToHost = false;
-    remoteTurnActive = false;
-    promptInFlight = false;
-    activityLabel = null;
-    hostRunningStale = true;
+    _turn.staleRunning();
     SafeLog.d(
       'host says running but silent for ${idleFor.inMinutes}m — '
       'showing idle chat=$chatId',
@@ -2223,12 +2166,7 @@ class ChatSessionRuntime extends ChangeNotifier implements OutboundQueueHost {
   }
 
   void _noteHostActivity() {
-    _lastHostActivityAt = DateTime.now();
-    hostRunningStale = false;
-    if (!promptInFlight) {
-      promptInFlight = true;
-      remoteTurnActive = true;
-    }
+    _turn.noteHostActivity();
     // Always re-arm — previously we skipped this while session/prompt was open,
     // so a tool left "in_progress" after the answer finished could choke forever.
     _armHostBusyWatchdog();
@@ -2247,9 +2185,7 @@ class ChatSessionRuntime extends ChangeNotifier implements OutboundQueueHost {
   Future<void> _hostBusyWatchdogTick() async {
     if (_disposed || !isWorking) return;
 
-    final silentFor = _lastHostActivityAt == null
-        ? const Duration(days: 1)
-        : DateTime.now().difference(_lastHostActivityAt!);
+    final silentFor = _turn.silentFor;
 
     // Mid-turn assistant text ("let me check…") is normal before more tools,
     // so a leftover in_progress row is given minutes, not seconds: ADSM is
@@ -2356,10 +2292,7 @@ class ChatSessionRuntime extends ChangeNotifier implements OutboundQueueHost {
         'watchdog: clear sticky remoteTurnActive after '
         '${silentFor.inSeconds}s silence chat=$chatId',
       );
-      remoteTurnActive = false;
-      promptInFlight = false;
-      sendingToHost = false;
-      activityLabel = null;
+      _turn.clearBusy(TurnCleared.watchdogStuckTurn);
       notifyListeners();
       if (!closed) _queue.drain();
       return;
@@ -2372,10 +2305,7 @@ class ChatSessionRuntime extends ChangeNotifier implements OutboundQueueHost {
     }
 
     // Silence after reconnect: host likely finished while we were away.
-    remoteTurnActive = false;
-    promptInFlight = false;
-    sendingToHost = false;
-    activityLabel = null;
+    _turn.clearBusy(TurnCleared.watchdogSilence);
     _notifyUi(immediate: true);
     if (!closed) _queue.drain();
   }
@@ -2420,10 +2350,7 @@ class ChatSessionRuntime extends ChangeNotifier implements OutboundQueueHost {
     if (hasActiveTools) {
       await _finalizeStaleTools(reason: reason);
     }
-    promptInFlight = false;
-    remoteTurnActive = false;
-    sendingToHost = false;
-    activityLabel = null;
+    _turn.clearBusy(TurnCleared.lostHostContact);
     if (notifyLost) {
       deliveryError =
           'Lost contact with the host — status may be stale. Tap Retry or check VPN.';
@@ -2447,10 +2374,7 @@ class ChatSessionRuntime extends ChangeNotifier implements OutboundQueueHost {
     await flushAssistantBuffer();
     await commitThought();
     _breakPromptChain();
-    promptInFlight = false;
-    remoteTurnActive = false;
-    sendingToHost = false;
-    activityLabel = null;
+    _turn.clearBusy(TurnCleared.watchdogUnstuckPrompt);
     if (wasSending && !hadProgress) {
       deliveryError =
           'Could not reach the host. Check the connection and send again.';
@@ -2474,11 +2398,12 @@ class ChatSessionRuntime extends ChangeNotifier implements OutboundQueueHost {
         if (e.tool?.isActive ?? false) e.tool!,
     ];
     if (active.isEmpty) {
-      remoteTurnActive = false;
       // Don't clear promptInFlight while session/prompt is genuinely open —
       // only release the UI busy flags that tools were holding.
-      if (!_session.isPromptActive) promptInFlight = false;
-      activityLabel = null;
+      _turn.toolsFinalized(
+        promptStillOpen: _session.isPromptActive,
+        hadTools: false,
+      );
       notifyListeners();
       if (!closed && !promptInFlight) _queue.drain();
       return;
@@ -2491,15 +2416,12 @@ class ChatSessionRuntime extends ChangeNotifier implements OutboundQueueHost {
         tool.merge(status: 'completed', rawOutput: tool.rawOutput ?? ''),
       );
     }
-    remoteTurnActive = false;
-    activityLabel = null;
-    if (!_session.isPromptActive) {
-      promptInFlight = false;
-    } else {
-      // Prompt RPC still open, but stop advertising a phantom tool. Show
-      // Thinking until the real end_turn / prompt return arrives.
-      activityLabel = 'Thinking';
-    }
+    // A prompt RPC still open keeps the turn, but stop advertising a phantom
+    // tool: Thinking until the real end_turn / prompt return arrives.
+    _turn.toolsFinalized(
+      promptStillOpen: _session.isPromptActive,
+      hadTools: true,
+    );
     notifyListeners();
     if (!closed && !promptInFlight) _queue.drain();
   }
@@ -2542,21 +2464,13 @@ class ChatSessionRuntime extends ChangeNotifier implements OutboundQueueHost {
     _hostBusyWatchdog = null;
   }
 
-  /// When set, ignore host `running` status until this time (user pressed Stop).
-  DateTime? _ignoreHostRunningUntil;
-
-  bool get _suppressHostRunning {
-    final until = _ignoreHostRunningUntil;
-    return until != null && DateTime.now().isBefore(until);
-  }
-
   /// User-facing unblock when the UI is stuck on "Agent is working".
   Future<void> unstick() async {
     _clearHostBusyWatchdog();
     // Always cancel — after ADSM prompt-accept, [isPromptActive] is false while
     // the durable turn (and long shell polls) keep running on the host. Skipping
     // cancel left Stop as a no-op and "Thinking…" stuck forever.
-    _ignoreHostRunningUntil = DateTime.now().add(const Duration(seconds: 20));
+    _turn.stopRequested();
     try {
       await _session.cancel().timeout(const Duration(seconds: 8));
     } catch (e) {
@@ -2568,10 +2482,7 @@ class ChatSessionRuntime extends ChangeNotifier implements OutboundQueueHost {
     await flushAssistantBuffer();
     await commitThought();
     _breakPromptChain();
-    promptInFlight = false;
-    remoteTurnActive = false;
-    sendingToHost = false;
-    activityLabel = null;
+    _turn.clearBusy(TurnCleared.userUnstuck);
     lastError = null;
     deliveryError = null;
     notifyListeners();
@@ -2616,15 +2527,8 @@ class ChatSessionRuntime extends ChangeNotifier implements OutboundQueueHost {
         }
         notifyListeners();
       case AcpUpdateKind.activity:
-        final label = update.text.trim();
-        // The host explains an idle stop through an activity label right
-        // after the status. Keep it; it is the best wording we have.
-        if (hostStopped && label.isNotEmpty) hostStoppedReason = label;
-        activityLabel = label.isEmpty ? null : label;
+        _turn.activityLabelChanged(update.text.trim());
         if (activityLabel != null) {
-          if (sendingToHost && activityLabel != 'Sending to host…') {
-            sendingToHost = false;
-          }
           _noteHostActivity();
         } else {
           // ADSM clears the chip between phases — keep the watchdog armed, but
@@ -2634,10 +2538,9 @@ class ChatSessionRuntime extends ChangeNotifier implements OutboundQueueHost {
         }
         _notifyUi();
       case AcpUpdateKind.promptAccepted:
-        sendingToHost = false;
+        _turn.hostAcceptedPrompt();
         deliveryError = null;
         if (update.text.isNotEmpty) _queue.rememberDelivered(update.text);
-        activityLabel = 'Thinking';
         _noteHostActivity();
         _notifyUi(immediate: true);
       case AcpUpdateKind.promptDuplicate:
@@ -2648,13 +2551,10 @@ class ChatSessionRuntime extends ChangeNotifier implements OutboundQueueHost {
         // loop before `prompt()`'s caller resumes. Mark the epoch so the send
         // path knows not to put the busy chrome straight back.
         _duplicateRefusedEpoch = _promptEpoch;
-        sendingToHost = false;
+        _turn.duplicateRefused(promptStillOpen: _session.isPromptActive);
         deliveryError = null;
         _queue.needsRedelivery = false;
         if (!_session.isPromptActive) {
-          promptInFlight = false;
-          remoteTurnActive = false;
-          activityLabel = null;
           _settleBusyWatchdog();
           if (!closed) _queue.drain();
         }
@@ -2665,16 +2565,14 @@ class ChatSessionRuntime extends ChangeNotifier implements OutboundQueueHost {
           // Not the same as idle: idle means the turn finished, dead means
           // the agent is gone. Collapsing them is what made the chat claim
           // "live" while nothing was running.
-          _noteHostStopped(null);
+          _turn.noteHostStopped(null);
         } else {
-          _clearHostStopped();
+          _turn.clearHostStopped();
         }
         if (st == 'idle' || st == 'dead' || st == 'error') {
           // Host is done — even if some tool rows never got a terminal status.
           _clearHostBusyWatchdog();
-          sendingToHost = false;
-          remoteTurnActive = false;
-          activityLabel = null;
+          _turn.hostWentIdle();
           _completePendingToolUpdates();
           if (_session.isPromptActive && _session is AdsmSession) {
             (_session as AdsmSession).handOffPrompt();
@@ -2685,36 +2583,27 @@ class ChatSessionRuntime extends ChangeNotifier implements OutboundQueueHost {
           if (hasActiveTools) {
             unawaited(_finalizeStaleTools(reason: 'daemon-$st'));
           } else {
-            promptInFlight = false;
+            _turn.turnReleased();
             _notifyUi(immediate: true);
             if (!closed) _queue.drain();
           }
         } else if (st == 'waiting_permission') {
-          if (_suppressHostRunning) break;
-          sendingToHost = false;
-          remoteTurnActive = true;
-          promptInFlight = true;
-          activityLabel = 'Waiting for permission';
+          if (_turn.suppressHostRunning) break;
+          _turn.hostWaitingPermission();
           _noteHostActivity();
           _notifyUi(immediate: true);
         } else if (st == 'running' || st == 'starting') {
           // User pressed Stop — a tick from before the cancel landed must not
           // put the busy chrome back.
-          if (_suppressHostRunning) break;
+          if (_turn.suppressHostRunning) break;
           final idleFor = update.hostIdleFor;
           if (idleFor != null && idleFor >= staleRunningAfter) {
             unawaited(_showIdleForStaleRunning(idleFor));
             break;
           }
-          hostRunningStale = false;
           // Host still on a turn — keep busy chrome even when journal events
           // went quiet (HPC polls, long shell). Re-attach after a false idle.
-          sendingToHost = false;
-          remoteTurnActive = true;
-          promptInFlight = true;
-          activityLabel = activityLabel?.isNotEmpty == true
-              ? activityLabel
-              : 'Working on host…';
+          _turn.hostRunning();
           _noteHostActivity();
           _notifyUi();
         }
@@ -2726,7 +2615,7 @@ class ChatSessionRuntime extends ChangeNotifier implements OutboundQueueHost {
           lastError = null;
           deliveryError = null;
         }
-        activityLabel ??= 'Writing';
+        _turn.labelIfUnset('Writing');
         if (thoughtBuffer.isNotEmpty) {
           unawaited(commitThought());
         }
@@ -2747,7 +2636,7 @@ class ChatSessionRuntime extends ChangeNotifier implements OutboundQueueHost {
           lastError = null;
           deliveryError = null;
         }
-        activityLabel ??= 'Thinking';
+        _turn.labelIfUnset(TurnState.thinkingLabel);
         if (assistantBuffer.isNotEmpty) {
           unawaited(flushAssistantBuffer());
         }
@@ -2767,9 +2656,11 @@ class ChatSessionRuntime extends ChangeNotifier implements OutboundQueueHost {
         if (tool.isActive) {
           // Name the delegate, so the header says who is working, not just what.
           final agent = tool.isSubagent ? tool.subagentTypeLabel : null;
-          activityLabel = agent == null
-              ? tool.displayTitle
-              : '$agent subagent · ${tool.subagentTask ?? tool.displayTitle}';
+          _turn.toolRunning(
+            agent == null
+                ? tool.displayTitle
+                : '$agent subagent · ${tool.subagentTask ?? tool.displayTitle}',
+          );
         }
         if (assistantBuffer.isNotEmpty) {
           unawaited(flushAssistantBuffer());
@@ -2780,7 +2671,7 @@ class ChatSessionRuntime extends ChangeNotifier implements OutboundQueueHost {
         unawaited(_upsertTool(tool));
       case AcpUpdateKind.permission:
         pendingPermission = update.permissionRequest;
-        activityLabel = 'Waiting for permission';
+        _turn.permissionRequested();
         _notifyUi(immediate: true);
       case AcpUpdateKind.error:
         final msg = update.text.trim();
@@ -2810,10 +2701,7 @@ class ChatSessionRuntime extends ChangeNotifier implements OutboundQueueHost {
       case AcpUpdateKind.closed:
         // Unlock the composer immediately — a hanging prompt would otherwise
         // keep the spinner up while reconnect runs underneath.
-        if (promptInFlight && !remoteTurnActive) {
-          promptInFlight = false;
-        }
-        activityLabel = null;
+        _turn.transportClosed();
         _completePendingToolUpdates();
         unawaited(flushAssistantBuffer());
         unawaited(commitThought());
@@ -2844,16 +2732,14 @@ class ChatSessionRuntime extends ChangeNotifier implements OutboundQueueHost {
         // Clearing promptInFlight here while a local await is open lets a new
         // send race ahead — only clear UI busy when nothing owns the prompt.
         _clearHostBusyWatchdog();
-        sendingToHost = false;
-        remoteTurnActive = false;
-        activityLabel = null;
+        _turn.turnComplete();
         _completePendingToolUpdates();
         if (hasActiveTools) {
           // end_turn with rows still "in_progress" — agent will not send more
           // updates for them. Finalize so the UI does not choke forever.
           unawaited(_finalizeStaleTools(reason: 'turnComplete'));
         } else if (!_session.isPromptActive) {
-          promptInFlight = false;
+          _turn.turnReleased();
           _notifyUi(immediate: true);
           if (!closed) _queue.drain();
         } else {
