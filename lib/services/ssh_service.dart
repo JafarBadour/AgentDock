@@ -532,13 +532,30 @@ class SshService {
   /// The payload digest [hostId] last reported.
   String? adsmBuildOn(String hostId) => _adsmVerifiedBuild[hostId];
 
-  /// Before a background (non-chat) connect: on Windows This PC, upgrade a
-  /// stale daemon first — pre-0.7 ADSM uses Unix sockets, which the Windows
-  /// client cannot reach, so live sync would fail until a chat is opened.
+  /// Before a background (non-chat) connect, bring the host's daemon to this
+  /// build's payload if it is not there already.
+  ///
+  /// This used to run only for Windows This PC. Everywhere else the live-sync
+  /// link happily spoke to whatever daemon it found, because the wire is
+  /// backward compatible — so a host whose chats you never opened kept its
+  /// old daemon indefinitely while the app sat attached to it all day
+  /// (MiniPC stayed on 0.7.19 the night 0.7.20 shipped; Colibri moved only
+  /// because a chat there was opened). The upgrade restarts the daemon, which
+  /// drops this link once; the caller's retry loop reconnects and finds the
+  /// host ready. Workers live in tmux and are untouched.
   Future<void> ensureAdsmForBackground(Host host) async {
-    if (!_isWindowsLocal(host) || isAdsmReady(host.id)) return;
-    await ensureAdsm(host);
+    if (isAdsmReady(host.id)) return;
+    await (debugEnsureAdsm ?? ensureAdsm)(host);
   }
+
+  /// Replaces [ensureAdsm] in tests of the background path.
+  @visibleForTesting
+  Future<void> Function(Host host)? debugEnsureAdsm;
+
+  /// Record a host as verified at [build] without a probe (tests).
+  @visibleForTesting
+  void debugMarkAdsmReady(String hostId, {required String build}) =>
+      _markAdsmReady(hostId, build: build);
 
   /// True when [hostId] runs an ADSM newer than [kRequiredAdsmVersion].
   ///
