@@ -292,10 +292,21 @@ class ChatComposer extends StatelessWidget {
     required this.onStop,
     this.header,
     this.footer,
+    this.holdToTalkOnSend,
   });
 
   final ChatComposerController controller;
   final VoiceDictationController voice;
+
+  /// Phone: no separate mic — holding the send button dictates, and the
+  /// circle shows a mic while there is nothing to send. Desktop keeps the
+  /// mic button; holding a mouse button down to talk is nobody's habit.
+  /// Null means "decide from the platform"; tests pass it explicitly because
+  /// [useDesktopShell] reads the real `Platform`.
+  final bool? holdToTalkOnSend;
+
+  bool _holdToTalk(BuildContext context) =>
+      holdToTalkOnSend ?? !useDesktopShell(context);
 
   /// Live session shape — drives the hint and the Send/Queue/Stop button.
   final ValueListenable<({bool streaming, bool connected, int queuedCount})>
@@ -681,8 +692,10 @@ class ChatComposer extends StatelessWidget {
                 ),
               ),
             ),
-            _buildInlineMicButton(context: context, theme: theme),
-            const SizedBox(width: 2),
+            if (!_holdToTalk(context)) ...[
+              _buildInlineMicButton(context: context, theme: theme),
+              const SizedBox(width: 2),
+            ],
             _buildInlinePrimaryButton(
               context: context,
               theme: theme,
@@ -723,32 +736,59 @@ class ChatComposer extends StatelessWidget {
     final isStop = streaming && !hasPayload;
     final isQueue = streaming && hasPayload;
     final isEnabled = !busy && enabled && (streaming || hasPayload);
+    final holdToTalk = _holdToTalk(context);
+    final canRecord = holdToTalk && enabled && !busy;
+    final size = _buttonSize(context);
 
+    if (holdToTalk && voice.locked && voice.recording) {
+      // Locked recording: the one button is Stop & transcribe.
+      return _buildLockedStopButton(theme: theme, size: size);
+    }
+
+    // With nothing to send the circle is the mic: still lit, so it reads as
+    // something you can act on, and a tap explains the hold.
+    final showsMic = holdToTalk && !streaming && !hasPayload && !busy;
     final tooltip = isStop
         ? 'Stop'
         : isQueue
         ? 'Queue message'
+        : showsMic
+        ? 'Hold to dictate'
         : 'Send';
-    final size = _buttonSize(context);
+    final lit = isEnabled || (showsMic && canRecord);
 
-    return Tooltip(
+    Future<void> onTap() async {
+      if (isStop) {
+        await onStop();
+        return;
+      }
+      if (isEnabled) {
+        unawaited(_submit());
+        return;
+      }
+      if (showsMic && canRecord) {
+        controller.onNotice('Hold the button to dictate.');
+      }
+    }
+
+    final button = Tooltip(
       message: tooltip,
+      // A Tooltip owns a long-press recognizer of its own, and being deeper
+      // in the tree it won the arena: the hold showed "Hold to dictate" and
+      // never reached the recorder. Hold-to-talk keeps the label for
+      // semantics only.
+      triggerMode: holdToTalk ? TooltipTriggerMode.manual : null,
       child: Material(
-        color: isEnabled
+        color: lit
             ? theme.colorScheme.onSurface
             : theme.colorScheme.onSurface.withValues(alpha: 0.35),
         shape: const CircleBorder(),
         clipBehavior: Clip.antiAlias,
         child: InkWell(
-          onTap: !isEnabled
-              ? null
-              : () async {
-                  if (isStop) {
-                    await onStop();
-                    return;
-                  }
-                  unawaited(_submit());
-                },
+          // Hold-to-talk needs the tap and the long press on one surface, so
+          // the gestures are arbitrated by the GestureDetector below; InkWell
+          // here only paints the ripple.
+          onTap: holdToTalk ? null : (!isEnabled ? null : onTap),
           child: SizedBox(
             width: size,
             height: size,
@@ -767,10 +807,117 @@ class ChatComposer extends StatelessWidget {
                           ? Icons.stop_rounded
                           : isQueue
                           ? Icons.playlist_add
+                          : showsMic
+                          ? Icons.mic_none_outlined
                           : Icons.arrow_upward_rounded,
                       size: isStop ? 20 : 22,
                       color: theme.colorScheme.surface,
                     ),
+            ),
+          ),
+        ),
+      ),
+    );
+    if (!holdToTalk) return button;
+
+    // Tap = the button's action; hold = dictate, with the same slide-left to
+    // cancel and slide-up to lock as the old mic. Release is always wired
+    // and never gated on the recording flag — the controller decides, and a
+    // release that lands while the recorder is still starting is deferred
+    // rather than dropped (see [VoiceDictationController.release]).
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: (isEnabled || (showsMic && canRecord) || isStop)
+          ? () => unawaited(onTap())
+          : null,
+      onLongPressStart: canRecord ? (_) => unawaited(voice.press()) : null,
+      child: Listener(
+        onPointerMove: (e) => voice.dragBy(e.delta),
+        onPointerUp: (_) => unawaited(voice.release()),
+        onPointerCancel: (_) => unawaited(voice.release()),
+        child: AnimatedBuilder(
+          animation: voice.pulse,
+          builder: (context, _) {
+            if (!voice.recording) return button;
+            return _buildRecordingCircle(theme: theme, size: size);
+          },
+        ),
+      ),
+    );
+  }
+
+  /// The red, pulsing circle while a hold is recording: the finger's drag
+  /// moves it, a lock glyph rises as the slide-up arms, and the icon turns
+  /// into a bin once the slide-left has armed cancel.
+  Widget _buildRecordingCircle({required ThemeData theme, required double size}) {
+    final pulse = voice.pulse.value;
+    final cancel = voice.cancelArmed;
+    return Transform.translate(
+      offset: Offset(voice.dragDx * 0.25, voice.dragDy * 0.2),
+      child: SizedBox(
+        width: size,
+        height: size,
+        child: Stack(
+          alignment: Alignment.center,
+          clipBehavior: Clip.none,
+          children: [
+            if (!cancel)
+              Positioned(
+                top: -22,
+                child: Opacity(
+                  opacity: (-voice.dragDy / 56).clamp(0.0, 1.0),
+                  child: Icon(
+                    Icons.lock_outline,
+                    size: 16,
+                    color: theme.colorScheme.primary,
+                  ),
+                ),
+              ),
+            Material(
+              color: cancel
+                  ? theme.colorScheme.error
+                  : Color.lerp(
+                      theme.colorScheme.error,
+                      const Color(0xFFE53935),
+                      pulse,
+                    )!,
+              shape: const CircleBorder(),
+              clipBehavior: Clip.antiAlias,
+              child: SizedBox(
+                width: size,
+                height: size,
+                child: Icon(
+                  cancel ? Icons.delete_outline : Icons.mic_none_outlined,
+                  size: 22,
+                  color: theme.colorScheme.onError,
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildLockedStopButton({
+    required ThemeData theme,
+    required double size,
+  }) {
+    return Tooltip(
+      message: 'Stop & transcribe',
+      child: Material(
+        color: theme.colorScheme.primary,
+        shape: const CircleBorder(),
+        clipBehavior: Clip.antiAlias,
+        child: InkWell(
+          onTap: busy ? null : () => unawaited(voice.finish()),
+          child: SizedBox(
+            width: size,
+            height: size,
+            child: Icon(
+              Icons.stop_rounded,
+              size: 20,
+              color: theme.colorScheme.onPrimary,
             ),
           ),
         ),

@@ -193,7 +193,10 @@ void main() {
       final queued = _msg(
         'queued',
         content: 'and now the tests',
-        at: DateTime.utc(2026, 12, 18, 10, 0, 9),
+        // Relative to now: a queued row older than the 24 h recovery window
+        // is retired before the push, which is correct and not what this
+        // test is about. A fixed date here went stale four days later.
+        at: DateTime.now().toUtc().subtract(const Duration(minutes: 50)),
       );
       await db.insertMessage(queued);
       await db.setOutboundQueue('chat', [queued]);
@@ -207,7 +210,7 @@ void main() {
       // The old append path cut the slice at the queued row because its
       // watermark doubled as a SQL offset. `transcript.sync` merges by id, so
       // the rows around a queued one can travel without it.
-      final base = DateTime.utc(2026, 12, 18, 10);
+      final base = DateTime.now().toUtc().subtract(const Duration(hours: 1));
       final queued = _msg('queued', content: 'later', at: base);
       await db.insertMessage(queued);
       await db.insertMessage(

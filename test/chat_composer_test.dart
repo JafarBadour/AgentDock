@@ -11,6 +11,7 @@ import 'package:agenthorde/app/platform_layout.dart';
 import 'package:agenthorde/data/models/prompt_image.dart';
 import 'package:agenthorde/features/agents/chat_composer.dart';
 import 'package:agenthorde/features/agents/voice_dictation_controller.dart';
+import 'package:flutter/gestures.dart' show kLongPressTimeout;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -73,6 +74,7 @@ void main() {
     bool streaming = false,
     bool connected = true,
     int queued = 0,
+    bool? holdToTalkOnSend,
     String? initialText,
     double width = 390,
   }) {
@@ -118,6 +120,7 @@ void main() {
                     sent.add((text: text, images: images)),
                 onSlashCommand: (raw) async => commands.add(raw),
                 onStop: () async => stops++,
+                holdToTalkOnSend: holdToTalkOnSend,
               ),
             ),
           ],
@@ -330,6 +333,64 @@ void main() {
       controller.removeImage(0);
       await tester.pump();
       expect(controller.images, isEmpty);
+    });
+  });
+
+  group('hold to talk (phone)', () {
+    // The phone has one button. Nothing to send: it is a mic, and holding it
+    // records with the old mic's slide-to-cancel / slide-to-lock. Something
+    // to send: it is the arrow, and a tap sends. Desktop keeps the mic
+    // button — holding a mouse button down to talk is nobody's habit.
+    testWidgets('with nothing to send the circle is a mic and there is no '
+        'second button', (tester) async {
+      await tester.pumpWidget(host(holdToTalkOnSend: true));
+      await tester.pump();
+      expect(find.byIcon(Icons.mic_none_outlined), findsOneWidget);
+      expect(find.byIcon(Icons.arrow_upward_rounded), findsNothing);
+    });
+
+    testWidgets('holding the button records; releasing stops', (tester) async {
+      await tester.pumpWidget(host(holdToTalkOnSend: true));
+      await tester.pump();
+      final mic = find.byIcon(Icons.mic_none_outlined);
+      final gesture = await tester.startGesture(tester.getCenter(mic));
+      await tester.pump(kLongPressTimeout + const Duration(milliseconds: 50));
+      await tester.pump();
+      await tester.pump();
+      expect(recorder.starts, 1);
+      expect(voice.recording, isTrue);
+      await gesture.up();
+      await tester.pump();
+      await tester.pump();
+      expect(voice.recording, isFalse);
+    });
+
+    testWidgets('a tap with text sends and never opens the mic',
+        (tester) async {
+      await tester.pumpWidget(host(holdToTalkOnSend: true, initialText: 'hi'));
+      await tester.pump();
+      expect(find.byIcon(Icons.mic_none_outlined), findsNothing);
+      await tester.tap(find.byIcon(Icons.arrow_upward_rounded));
+      await tester.pump();
+      expect(sent.map((s) => s.text), ['hi']);
+      expect(recorder.starts, 0);
+    });
+
+    testWidgets('a tap on the empty mic explains the hold instead of '
+        'recording', (tester) async {
+      await tester.pumpWidget(host(holdToTalkOnSend: true));
+      await tester.pump();
+      await tester.tap(find.byIcon(Icons.mic_none_outlined));
+      await tester.pump();
+      expect(recorder.starts, 0);
+      expect(notices, contains('Hold the button to dictate.'));
+    });
+
+    testWidgets('desktop keeps the separate mic button', (tester) async {
+      await tester.pumpWidget(host(holdToTalkOnSend: false));
+      await tester.pump();
+      expect(find.byIcon(Icons.mic_none_outlined), findsOneWidget);
+      expect(find.byIcon(Icons.arrow_upward_rounded), findsOneWidget);
     });
   });
 
