@@ -9,6 +9,8 @@ import 'package:sqflite/sqflite.dart';
 import 'package:uuid/uuid.dart';
 
 import '../models/archon_brief.dart';
+import '../models/browser.dart';
+import '../models/browser_visit.dart';
 import '../models/chat.dart';
 import '../models/chat_message.dart';
 import '../models/code_change_stats.dart';
@@ -69,7 +71,7 @@ class AppDatabase {
         );
     return openDatabase(
       path,
-      version: 26,
+      version: 27,
       // Tests open ':memory:' per AppDatabase and expect their own database.
       // Shared, they could only pass while upserting a chat wiped its
       // messages — see [_upsertInPlace].
@@ -150,6 +152,7 @@ CREATE TABLE messages (
         await _createSkillTables(db);
         await _createScheduledJobsTable(db);
         await _createArchonTables(db);
+        await _createBrowserTables(db);
         await db.execute(
           'CREATE UNIQUE INDEX IF NOT EXISTS idx_mcp_servers_name_unique '
           'ON mcp_servers(name COLLATE NOCASE)',
@@ -399,6 +402,9 @@ AND (
             'WHERE model_updated_at IS NULL AND model_id IS NOT NULL',
           );
         }
+        if (oldVersion < 27) {
+          await _createBrowserTables(db);
+        }
       },
     );
   }
@@ -458,6 +464,8 @@ AND (
       'last_run_at',
     ],
     'archon_managed': ['updated_at', 'done_at'],
+    'browsers': ['created_at', 'updated_at', 'last_opened_at'],
+    'browser_history': ['visited_at'],
   };
 
   /// Rewrite naive (`…T10:00:00.000`) timestamps as UTC (`…T09:00:00.000Z`).
@@ -527,6 +535,45 @@ CREATE TABLE IF NOT EXISTS archon_managed (
   FOREIGN KEY (chat_id) REFERENCES chats (id) ON DELETE CASCADE
 )
 ''');
+  }
+
+  /// The in-app browsers and the per-host pages they have been to.
+  ///
+  /// History hangs off the host, not the browser: the URL bar suggests what
+  /// *that machine* has reached, and a second browser on the same host should
+  /// start with the first one's history rather than a blank list.
+  static Future<void> _createBrowserTables(DatabaseExecutor db) async {
+    await db.execute('''
+CREATE TABLE IF NOT EXISTS browsers (
+  id TEXT PRIMARY KEY NOT NULL,
+  host_id TEXT NOT NULL,
+  title TEXT NOT NULL DEFAULT '',
+  url TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  last_opened_at TEXT,
+  FOREIGN KEY (host_id) REFERENCES hosts (id) ON DELETE CASCADE
+)
+''');
+    await db.execute('''
+CREATE TABLE IF NOT EXISTS browser_history (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  host_id TEXT NOT NULL,
+  url TEXT NOT NULL,
+  title TEXT NOT NULL DEFAULT '',
+  visited_at TEXT NOT NULL,
+  FOREIGN KEY (host_id) REFERENCES hosts (id) ON DELETE CASCADE
+)
+''');
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_browsers_host ON browsers(host_id)',
+    );
+    // Every history read is "this host, newest first" — suggestions under the
+    // URL bar are typed into, so this has to stay cheap as the table grows.
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_browser_history_host_time '
+      'ON browser_history(host_id, visited_at DESC)',
+    );
   }
 
   /// SQLite has no IF NOT EXISTS for ADD COLUMN — check first.
@@ -2265,5 +2312,163 @@ GROUP BY m.chat_id
   Future<void> deleteScheduledJob(String id) async {
     final db = await database;
     await db.delete('scheduled_jobs', where: 'id = ?', whereArgs: [id]);
+  }
+
+  /// Every browser, most recently opened first (never-opened ones last).
+  Future<List<Browser>> listBrowsers({String? hostId}) async {
+    final db = await database;
+    final rows = await db.query(
+      'browsers',
+      where: hostId == null ? null : 'host_id = ?',
+      whereArgs: hostId == null ? null : [hostId],
+      orderBy: 'last_opened_at IS NULL, last_opened_at DESC, created_at DESC',
+    );
+    return rows.map(Browser.fromMap).toList();
+  }
+
+  Future<Browser?> getBrowser(String id) async {
+    final db = await database;
+    final rows = await db.query('browsers', where: 'id = ?', whereArgs: [id]);
+    if (rows.isEmpty) return null;
+    return Browser.fromMap(rows.first);
+  }
+
+  Future<Browser> createBrowser({
+    required String hostId,
+    String title = 'New browser',
+    String url = '',
+  }) async {
+    final now = DateTime.now();
+    final browser = Browser(
+      id: const Uuid().v4(),
+      hostId: hostId,
+      title: title,
+      url: url,
+      createdAt: now,
+      updatedAt: now,
+    );
+    await upsertBrowser(browser);
+    return browser;
+  }
+
+  Future<void> upsertBrowser(Browser browser) async {
+    final db = await database;
+    await _upsertInPlace(db, 'browsers', browser.toMap());
+  }
+
+  Future<void> deleteBrowser(String id) async {
+    final db = await database;
+    await db.delete('browsers', where: 'id = ?', whereArgs: [id]);
+  }
+
+  /// Stamp a browser as opened now, without touching its page.
+  Future<void> touchBrowserOpened(String id) async {
+    final db = await database;
+    await db.update(
+      'browsers',
+      {'last_opened_at': isoUtc(DateTime.now())},
+      where: 'id = ?',
+      whereArgs: [id],
+    );
+  }
+
+  /// Remember where a browser got to.
+  Future<void> setBrowserPage(
+    String id, {
+    required String url,
+    String? title,
+  }) async {
+    final db = await database;
+    await db.update(
+      'browsers',
+      {
+        'url': url,
+        if (title != null && title.trim().isNotEmpty) 'title': title.trim(),
+        'updated_at': isoUtc(DateTime.now()),
+      },
+      where: 'id = ?',
+      whereArgs: [id],
+    );
+  }
+
+  /// Append a committed navigation to [hostId]'s history.
+  ///
+  /// Reloading, or a page that redirects back to itself, must not stack the
+  /// same URL up the suggestion list — an identical *consecutive* URL moves
+  /// the existing row's clock instead of adding a second one.
+  Future<void> recordBrowserVisit({
+    required String hostId,
+    required String url,
+    String title = '',
+  }) async {
+    final trimmed = url.trim();
+    if (trimmed.isEmpty) return;
+    final db = await database;
+    final now = isoUtc(DateTime.now());
+    final latest = await db.query(
+      'browser_history',
+      where: 'host_id = ?',
+      whereArgs: [hostId],
+      orderBy: 'visited_at DESC, id DESC',
+      limit: 1,
+    );
+    if (latest.isNotEmpty && latest.first['url'] == trimmed) {
+      await db.update(
+        'browser_history',
+        {
+          'visited_at': now,
+          if (title.trim().isNotEmpty) 'title': title.trim(),
+        },
+        where: 'id = ?',
+        whereArgs: [latest.first['id']],
+      );
+      return;
+    }
+    await db.insert('browser_history', {
+      'host_id': hostId,
+      'url': trimmed,
+      'title': title.trim(),
+      'visited_at': now,
+    });
+  }
+
+  /// Newest-first history for one host, optionally filtered as the user types.
+  ///
+  /// One row per URL: the same page visited ten times is one suggestion.
+  Future<List<BrowserVisit>> listBrowserHistory(
+    String hostId, {
+    String query = '',
+    int limit = 50,
+  }) async {
+    final db = await database;
+    final q = query.trim();
+    final args = <Object?>[hostId];
+    var where = 'host_id = ?';
+    if (q.isNotEmpty) {
+      where += ' AND (url LIKE ? OR title LIKE ?)';
+      args
+        ..add('%$q%')
+        ..add('%$q%');
+    }
+    args.add(limit);
+    // The bare `title`/`id` next to MAX(visited_at) are SQLite's documented
+    // min/max special case: they come from the newest row of each group, so a
+    // page whose title changed suggests the title it had last.
+    final rows = await db.rawQuery(
+      'SELECT id, host_id, url, title, MAX(visited_at) AS visited_at '
+      'FROM browser_history WHERE $where '
+      'GROUP BY url ORDER BY visited_at DESC LIMIT ?',
+      args,
+    );
+    return rows.map(BrowserVisit.fromMap).toList();
+  }
+
+  Future<void> clearBrowserHistory(String hostId) async {
+    final db = await database;
+    await db.delete(
+      'browser_history',
+      where: 'host_id = ?',
+      whereArgs: [hostId],
+    );
   }
 }

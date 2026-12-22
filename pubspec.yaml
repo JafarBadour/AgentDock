@@ -50,6 +50,9 @@ dependencies:
   pdfrx: ^2.6.5
   sqflite_common_ffi: ^2.4.0+3
   flutter_pty: ^0.4.2
+  # In-app browser for the Browser tab. Android only for proxying through a
+  # host: setProxyOverride exists on no other platform (see browser_proxy.dart).
+  flutter_inappwebview: ^6.1.5
   super_sliver_list: ^0.4.1
   package_info_plus: ^8.3.1
 

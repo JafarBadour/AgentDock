@@ -9,13 +9,13 @@ import '../features/agents/chat_screen.dart';
 import '../features/agents/new_agent_flow.dart';
 import '../features/agents/project_files_screen.dart';
 import '../features/archon/archon_screen.dart';
+import '../features/browser/browsers_screen.dart';
 import '../features/hosts/hosts_screen.dart';
 import '../features/settings/api_keys_screen.dart';
 import '../features/settings/mcp_edit_screen.dart';
 import '../features/settings/settings_screen.dart';
 import '../features/settings/skill_edit_screen.dart';
 import '../features/terminal/terminal_session_screen.dart';
-import '../features/vpn/vpn_screen.dart';
 import 'app_theme.dart';
 import 'platform_layout.dart';
 import 'providers.dart';
@@ -401,10 +401,10 @@ class _DesktopNavRail extends StatelessWidget {
               onTap: () => onSelectPanel(DesktopRightPanel.hosts),
             ),
             _RailIcon(
-              tooltip: 'VPN',
-              icon: Icons.vpn_lock_outlined,
-              selected: activePanel == DesktopRightPanel.vpn,
-              onTap: () => onSelectPanel(DesktopRightPanel.vpn),
+              tooltip: 'Browser',
+              icon: Icons.travel_explore_outlined,
+              selected: activePanel == DesktopRightPanel.browser,
+              onTap: () => onSelectPanel(DesktopRightPanel.browser),
             ),
             _RailIcon(
               tooltip: 'Settings',
@@ -506,7 +506,7 @@ class _DesktopRightPanel extends ConsumerWidget {
     final title = switch (panel) {
       DesktopRightPanel.archon => 'Archon',
       DesktopRightPanel.hosts => 'Hosts',
-      DesktopRightPanel.vpn => 'VPN',
+      DesktopRightPanel.browser => 'Browser',
       DesktopRightPanel.settings => settingsSub?.title ?? 'Settings',
       DesktopRightPanel.files => filesArgs?.title ?? 'Project files',
       DesktopRightPanel.none => '',
@@ -515,7 +515,7 @@ class _DesktopRightPanel extends ConsumerWidget {
     final body = switch (panel) {
       DesktopRightPanel.archon => const ArchonScreen(embedded: true),
       DesktopRightPanel.hosts => const HostsScreen(embedded: true),
-      DesktopRightPanel.vpn => const VpnScreen(embedded: true),
+      DesktopRightPanel.browser => const BrowsersScreen(embedded: true),
       DesktopRightPanel.settings =>
         settingsSub?.child ?? const SettingsScreen(embedded: true),
       DesktopRightPanel.files =>

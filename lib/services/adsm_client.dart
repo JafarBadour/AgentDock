@@ -532,7 +532,7 @@ class AdsmClient {
   ///
   /// Liveness is this, not whether a poll came back in time. dartssh2 stops
   /// its keepalive after the first unanswered ping, so a half-dead TCP path
-  /// (VPN handover, a sleeping laptop) otherwise stays `isOpen` until the OS
+  /// (a network handover, a sleeping laptop) otherwise stays `isOpen` until the OS
   /// gives up: a quarter of an hour of a chat that neither works nor
   /// reconnects. Stamped as frames are split off the socket, before they are
   /// decoded, so a backlog of 150 KB tool frames still counts as alive.

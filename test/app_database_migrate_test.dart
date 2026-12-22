@@ -27,7 +27,7 @@ void main() {
 
     final reopened = await AppDatabase(overridePath: path).database;
     final version = await reopened.rawQuery('PRAGMA user_version');
-    expect(version.single.values.single, 26);
+    expect(version.single.values.single, 27);
 
     final cols = await reopened.rawQuery('PRAGMA table_info(mcp_host_links)');
     expect(cols.where((c) => c['name'] == 'targets_json'), hasLength(1));
@@ -120,7 +120,7 @@ void main() {
     final upgraded = await AppDatabase(overridePath: path).database;
     expect(
       (await upgraded.rawQuery('PRAGMA user_version')).single.values.single,
-      26,
+      27,
     );
     // The user's rows survived every step.
     expect(await upgraded.query('messages'), hasLength(1));
@@ -186,7 +186,7 @@ void main() {
     final replayed = await AppDatabase(overridePath: path).database;
     expect(
       (await replayed.rawQuery('PRAGMA user_version')).single.values.single,
-      26,
+      27,
     );
     expect(await replayed.query('hosts'), hasLength(1));
     await replayed.close();
@@ -281,5 +281,80 @@ void main() {
     expect((await db.query('chats')).single['updated_at'],
         '2026-01-01T08:00:00.000Z');
     await db.close();
+  });
+
+  test('v27 adds the browser tables and cascades them from the host', () async {
+    final dir = await Directory.systemTemp.createTemp('agentdock-v27');
+    final path = p.join(dir.path, 'v27.db');
+    addTearDown(() => dir.delete(recursive: true));
+
+    final db = AppDatabase(overridePath: path);
+    final raw = await db.database;
+    await raw.insert('hosts', {
+      'id': 'h1',
+      'alias': 'box',
+      'hostname': 'box.example',
+      'username': 'u',
+      'port': 22,
+      'sort_order': 0,
+      'created_at': '2026-01-01T10:00:00.000Z',
+    });
+
+    final browser = await db.createBrowser(hostId: 'h1', title: 'Docs');
+    await db.recordBrowserVisit(
+      hostId: 'h1',
+      url: 'https://example.com/a',
+      title: 'A',
+    );
+    expect(await db.listBrowsers(hostId: 'h1'), hasLength(1));
+    expect(await db.listBrowserHistory('h1'), hasLength(1));
+
+    // Both tables hang off the host; deleting it must not leave orphans
+    // pointing at a machine the user removed.
+    await db.deleteHost('h1');
+    expect(await db.listBrowsers(), isEmpty);
+    expect(await db.listBrowserHistory('h1'), isEmpty);
+    expect(await db.getBrowser(browser.id), isNull);
+    await raw.close();
+  });
+
+  test('history keeps one row per URL and folds a consecutive repeat',
+      () async {
+    final dir = await Directory.systemTemp.createTemp('agentdock-hist');
+    final path = p.join(dir.path, 'hist.db');
+    addTearDown(() => dir.delete(recursive: true));
+
+    final db = AppDatabase(overridePath: path);
+    final raw = await db.database;
+    await raw.insert('hosts', {
+      'id': 'h1',
+      'alias': 'box',
+      'hostname': 'box.example',
+      'username': 'u',
+      'port': 22,
+      'sort_order': 0,
+      'created_at': '2026-01-01T10:00:00.000Z',
+    });
+
+    await db.recordBrowserVisit(hostId: 'h1', url: 'https://a.test/');
+    // A reload of the same page is not a second place the user has been.
+    await db.recordBrowserVisit(
+      hostId: 'h1',
+      url: 'https://a.test/',
+      title: 'A',
+    );
+    expect(await raw.query('browser_history'), hasLength(1));
+    expect((await db.listBrowserHistory('h1')).single.title, 'A');
+
+    await db.recordBrowserVisit(hostId: 'h1', url: 'https://b.test/');
+    // Back to the first page — a new visit, but still one suggestion for it.
+    await db.recordBrowserVisit(hostId: 'h1', url: 'https://a.test/');
+    expect(await raw.query('browser_history'), hasLength(3));
+    final all = await db.listBrowserHistory('h1');
+    expect(all.map((v) => v.url), ['https://a.test/', 'https://b.test/']);
+
+    final filtered = await db.listBrowserHistory('h1', query: 'b.te');
+    expect(filtered.map((v) => v.url), ['https://b.test/']);
+    await raw.close();
   });
 }

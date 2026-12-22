@@ -56,12 +56,16 @@ class LocalNotificationService {
         );
         await androidPlugin?.createNotificationChannel(
           const AndroidNotificationChannel(
-            'vpn_proxy',
-            'VPN proxy',
-            description: 'When the SSH SOCKS/HTTP proxy drops or restores',
+            'host_tunnel',
+            'Browser tunnel',
+            description: 'When a host browser tunnel drops or restores',
             importance: Importance.high,
           ),
         );
+        // The old channel is still registered on every device that ran a
+        // build with the VPN tab; left alone it keeps "VPN proxy" in the
+        // system notification settings forever.
+        await androidPlugin?.deleteNotificationChannel(channelId: 'vpn_proxy');
       }
       if (Platform.isIOS) {
         await _plugin
@@ -129,8 +133,8 @@ class LocalNotificationService {
     }
   }
 
-  /// VPN / SOCKS / HTTP proxy status (drop, restore).
-  Future<void> notifyVpnStatus({
+  /// Host browser tunnel status (drop, restore).
+  Future<void> notifyTunnelStatus({
     required String title,
     required String body,
   }) async {
@@ -146,20 +150,20 @@ class LocalNotificationService {
         body: clipped,
         notificationDetails: const NotificationDetails(
           android: AndroidNotificationDetails(
-            'vpn_proxy',
-            'VPN proxy',
+            'host_tunnel',
+            'Browser tunnel',
             channelDescription:
-                'When the SSH SOCKS/HTTP proxy drops or restores',
+                'When a host browser tunnel drops or restores',
             importance: Importance.high,
             priority: Priority.high,
           ),
           iOS: DarwinNotificationDetails(),
           macOS: DarwinNotificationDetails(),
         ),
-        payload: 'vpn',
+        payload: 'browser',
       );
     } catch (e) {
-      SafeLog.d('VPN notification failed', e);
+      SafeLog.d('browser tunnel notification failed', e);
     }
   }
 }

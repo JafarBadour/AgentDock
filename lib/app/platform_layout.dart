@@ -20,7 +20,7 @@ bool useDesktopShell([BuildContext? context]) {
 DesktopRightPanel? desktopPanelForPath(String path) {
   if (path.startsWith('/archon')) return DesktopRightPanel.archon;
   if (path.startsWith('/hosts')) return DesktopRightPanel.hosts;
-  if (path.startsWith('/vpn')) return DesktopRightPanel.vpn;
+  if (path.startsWith('/browser')) return DesktopRightPanel.browser;
   if (path.startsWith('/settings')) return DesktopRightPanel.settings;
   if (path.startsWith('/connect')) return DesktopRightPanel.settings;
   return null;
@@ -30,7 +30,7 @@ DesktopRightPanel? desktopPanelForPath(String path) {
 bool isDesktopPanelRoot(String path) {
   return path == '/archon' ||
       path == '/hosts' ||
-      path == '/vpn' ||
+      path == '/browser' ||
       path == '/settings';
 }
 
@@ -42,9 +42,7 @@ bool isDesktopDetailRoute(String path) {
   if (path.startsWith('/agents')) return false;
   if (isDesktopPanelRoot(path)) return false;
   if (isDesktopSettingsSubroute(path)) return false;
-  return path.startsWith('/hosts') ||
-      path.startsWith('/archon') ||
-      path.startsWith('/vpn');
+  return path.startsWith('/hosts') || path.startsWith('/archon');
 }
 
 /// MCP editor and API-key screens opened from the Settings panel.
@@ -90,8 +88,8 @@ void openAppPanel(
       context.go('/archon');
     case DesktopRightPanel.hosts:
       context.go('/hosts');
-    case DesktopRightPanel.vpn:
-      context.go('/vpn');
+    case DesktopRightPanel.browser:
+      context.go('/browser');
     case DesktopRightPanel.settings:
       context.go('/settings');
     case DesktopRightPanel.files:

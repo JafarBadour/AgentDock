@@ -5,6 +5,8 @@ import 'package:go_router/go_router.dart';
 import '../features/agents/agents_screen.dart';
 import '../features/agents/chat_screen.dart';
 import '../features/archon/archon_screen.dart';
+import '../features/browser/browser_screen.dart';
+import '../features/browser/browsers_screen.dart';
 import '../features/automations/automations_screen.dart';
 import '../features/automations/schedule_edit_screen.dart';
 import '../features/hosts/host_edit_screen.dart';
@@ -14,7 +16,6 @@ import '../features/settings/mcp_edit_screen.dart';
 import '../features/settings/settings_screen.dart';
 import '../features/settings/skill_edit_screen.dart';
 import '../features/terminal/terminal_session_screen.dart';
-import '../features/vpn/vpn_screen.dart';
 import 'desktop_shell_scaffold.dart';
 import 'platform_layout.dart';
 import 'shell_scaffold.dart';
@@ -121,8 +122,19 @@ final goRouterProvider = Provider<GoRouter>((ref) {
           StatefulShellBranch(
             routes: [
               GoRoute(
-                path: '/vpn',
-                builder: (context, state) => const VpnScreen(),
+                path: '/browser',
+                builder: (context, state) => const BrowsersScreen(),
+                routes: [
+                  // Full-screen: a page laid out inside the shell loses its
+                  // bottom controls under the phone navigation bar.
+                  GoRoute(
+                    path: ':browserId',
+                    parentNavigatorKey: _rootKey,
+                    builder: (context, state) => BrowserScreen(
+                      browserId: state.pathParameters['browserId']!,
+                    ),
+                  ),
+                ],
               ),
             ],
           ),
@@ -175,7 +187,7 @@ final goRouterProvider = Provider<GoRouter>((ref) {
           ),
         ],
       ),
-      // Legacy: Connect tab became Settings (keys) + VPN (SOCKS).
+      // Legacy: the Connect tab became Settings (keys).
       GoRoute(
         path: '/connect',
         redirect: (context, state) => '/settings',

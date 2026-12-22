@@ -51,9 +51,9 @@ class ShellScaffold extends StatelessWidget {
                 label: 'Hosts',
               ),
               NavigationDestination(
-                icon: Icon(Icons.vpn_lock_outlined),
-                selectedIcon: Icon(Icons.vpn_lock),
-                label: 'VPN',
+                icon: Icon(Icons.travel_explore_outlined),
+                selectedIcon: Icon(Icons.travel_explore),
+                label: 'Browser',
               ),
               NavigationDestination(
                 icon: Icon(Icons.settings_outlined),

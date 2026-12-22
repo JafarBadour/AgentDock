@@ -39,7 +39,16 @@ class BackgroundKeepAlive {
   bool _initialized = false;
   bool _holding = false;
   int _sessionCount = 0;
-  String? _vpnLabel;
+
+  /// Live browser tunnels by host id — see [setTunnelActive].
+  final Map<String, String> _tunnelLabels = {};
+
+  /// One line for the notification, or null when no tunnel is up.
+  String? get _tunnelLabel {
+    if (_tunnelLabels.isEmpty) return null;
+    if (_tunnelLabels.length == 1) return _tunnelLabels.values.first;
+    return '${_tunnelLabels.length} host tunnels';
+  }
 
   /// True when lifecycle pause should leave SSH/ACP bridges alone.
   bool get canSurviveBackground {
@@ -74,10 +83,10 @@ class BackgroundKeepAlive {
     if (enabled) {
       return ensureRunning();
     }
-    if (_vpnLabel == null) {
+    if (_tunnelLabel == null) {
       await release();
     } else {
-      // VPN tunnel still needs the foreground service.
+      // A live browser tunnel still needs the foreground service.
       await hold(sessionCount: _sessionCount);
     }
     return true;
@@ -108,12 +117,20 @@ class BackgroundKeepAlive {
     }
   }
 
-  /// Keep the process alive while a local SSH proxy is listening.
-  Future<bool> setVpnActive(String? endpointLabel) async {
-    _vpnLabel = endpointLabel;
-    if (endpointLabel != null) {
+  /// Keep the process alive while a host's browser tunnel is listening.
+  ///
+  /// Keyed by host so several tunnels can be up at once without the last one
+  /// to report clearing the hold the others still need.
+  Future<bool> setTunnelActive(String hostId, String? endpointLabel) async {
+    if (endpointLabel == null) {
+      _tunnelLabels.remove(hostId);
+    } else {
+      _tunnelLabels[hostId] = endpointLabel;
+    }
+    if (_tunnelLabel != null) {
       // Force hold even if the user turned "Run in background" off — otherwise
-      // Android kills the SOCKS/HTTP listener as soon as they switch to Firefox.
+      // Android kills the proxy listener the moment the screen goes off and
+      // the page the user is reading stops loading.
       return hold(sessionCount: _sessionCount, force: true);
     }
     if (!await isEnabled() && _sessionCount <= 0) {
@@ -156,7 +173,7 @@ class BackgroundKeepAlive {
 
   /// Start on launch when the setting is on (does not wait for an agent).
   Future<bool> ensureRunning() async {
-    if (_vpnLabel != null) {
+    if (_tunnelLabel != null) {
       return hold(sessionCount: _sessionCount, force: true);
     }
     if (!await isEnabled()) return false;
@@ -166,7 +183,7 @@ class BackgroundKeepAlive {
   /// Refresh the notification for the current agent count; keep running even at 0.
   Future<bool> sync({required int sessionCount}) async {
     _sessionCount = sessionCount;
-    if (_vpnLabel != null) {
+    if (_tunnelLabel != null) {
       return hold(sessionCount: sessionCount, force: true);
     }
     if (!await isEnabled()) {
@@ -184,7 +201,7 @@ class BackgroundKeepAlive {
       return true;
     }
     if (!isMobile) return false;
-    if (!force && !await isEnabled() && _vpnLabel == null) {
+    if (!force && !await isEnabled() && _tunnelLabel == null) {
       return false;
     }
 
@@ -213,7 +230,7 @@ class BackgroundKeepAlive {
         // Why "Run in background" can read Off right after the user set it.
         SafeLog.event(
           'keepalive.refused',
-          fields: {'sessions': sessionCount, 'vpn': _vpnLabel != null},
+          fields: {'sessions': sessionCount, 'tunnels': _tunnelLabels.length},
           error: result.error,
         );
         _holding = false;
@@ -233,10 +250,11 @@ class BackgroundKeepAlive {
   }
 
   (String, String) _copyFor(int sessionCount) {
-    if (_vpnLabel != null) {
+    final tunnel = _tunnelLabel;
+    if (tunnel != null) {
       return (
-        'AgentHorde · VPN proxy',
-        _vpnLabel!,
+        'AgentHorde · browser tunnel',
+        tunnel,
       );
     }
     if (sessionCount <= 0) {

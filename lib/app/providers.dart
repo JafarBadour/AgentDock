@@ -31,8 +31,9 @@ import '../services/skill_deploy_service.dart';
 import '../services/schedule_runner.dart';
 import '../services/schedule_sync_service.dart';
 import '../services/remote_image_cache.dart';
+import '../services/browser_tunnel_manager.dart';
 import '../services/ssh_service.dart';
-import '../services/ssh_socks_service.dart';
+import '../services/ssh_tunnel_service.dart';
 import '../services/transcript_budget.dart';
 
 final secureStoreProvider = Provider<SecureStore>((ref) => SecureStore());
@@ -100,14 +101,23 @@ final remoteImageCacheProvider = Provider<RemoteImageCache>(
   (ref) => RemoteImageCache.of(ref.watch(sshServiceProvider)),
 );
 
-final sshSocksServiceProvider = ChangeNotifierProvider<SshSocksService>((ref) {
-  final service = SshSocksService(
-    ref.watch(sshServiceProvider),
-    notifications: ref.watch(localNotificationServiceProvider),
-    keepAlive: ref.watch(backgroundKeepAliveProvider),
+/// One SSH proxy per host for the in-app browser, started on demand.
+final browserTunnelManagerProvider =
+    ChangeNotifierProvider<BrowserTunnelManager>((ref) {
+  final ssh = ref.watch(sshServiceProvider);
+  final notifications = ref.watch(localNotificationServiceProvider);
+  final keepAlive = ref.watch(backgroundKeepAliveProvider);
+  final manager = BrowserTunnelManager(
+    createEngine: (host) => HostTunnelService(
+      ssh,
+      notifications: notifications,
+      keepAlive: keepAlive,
+    ),
   );
-  ref.onDispose(service.dispose);
-  return service;
+  // No ref.onDispose(manager.dispose): ChangeNotifierProvider already
+  // disposes its notifier, and a second call trips ChangeNotifier's
+  // "used after being disposed" assert.
+  return manager;
 });
 
 /// Shared ADSM NDJSON bridge per host (one SSH for many chats).
@@ -762,7 +772,7 @@ enum DesktopRightPanel {
   none,
   archon,
   hosts,
-  vpn,
+  browser,
   settings,
 
   /// Project file browser for the active chat's repo (opened from chat).
@@ -782,7 +792,8 @@ class DesktopProjectFilesArgs {
   final String? title;
 }
 
-/// Right-hand panel on macOS / desktop (Automate, Hosts, VPN, Settings, Files).
+/// Right-hand panel on macOS / desktop (Automate, Hosts, Browser, Settings,
+/// Files).
 final desktopRightPanelProvider = StateProvider<DesktopRightPanel>(
   (ref) => DesktopRightPanel.none,
 );

@@ -6,8 +6,8 @@ void main() {
   group('desktop route helpers', () {
     test('panel roots open the right rail panel only', () {
       expect(isDesktopPanelRoot('/hosts'), isTrue);
+      expect(isDesktopPanelRoot('/browser'), isTrue);
       expect(isDesktopPanelRoot('/archon'), isTrue);
-      expect(isDesktopPanelRoot('/vpn'), isTrue);
       expect(isDesktopPanelRoot('/connect'), isFalse);
       expect(isDesktopPanelRoot('/settings'), isTrue);
       expect(isDesktopPanelRoot('/hosts/new'), isFalse);
@@ -27,6 +27,9 @@ void main() {
       expect(isDesktopDetailRoute('/settings/keys/cursor'), isFalse);
       expect(isDesktopSettingsSubroute('/settings/mcp/x'), isTrue);
       expect(isDesktopSettingsSubroute('/settings/keys'), isTrue);
+      // Desktop has no in-app web view, so a browser id never takes over
+      // the centre column.
+      expect(isDesktopDetailRoute('/browser'), isFalse);
       expect(isDesktopDetailRoute('/agents'), isFalse);
       expect(isDesktopDetailRoute('/agents/chat/1'), isFalse);
     });
@@ -40,8 +43,13 @@ void main() {
 
     test('panel-for-path still maps sections', () {
       expect(desktopPanelForPath('/hosts/new'), DesktopRightPanel.hosts);
+      expect(desktopPanelForPath('/browser'), DesktopRightPanel.browser);
+      expect(
+        desktopPanelForPath('/browser/abc'),
+        DesktopRightPanel.browser,
+        reason: 'a browser opened by id still belongs to the Browser panel',
+      );
       expect(desktopPanelForPath('/archon'), DesktopRightPanel.archon);
-      expect(desktopPanelForPath('/vpn'), DesktopRightPanel.vpn);
       expect(desktopPanelForPath('/connect'), DesktopRightPanel.settings);
       expect(desktopPanelForPath('/agents/chat/1'), isNull);
     });
