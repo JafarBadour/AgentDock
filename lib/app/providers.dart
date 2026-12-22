@@ -32,7 +32,6 @@ import '../services/schedule_runner.dart';
 import '../services/schedule_sync_service.dart';
 import '../services/remote_image_cache.dart';
 import '../services/ssh_service.dart';
-import '../services/ssh_socks_service.dart';
 import '../services/transcript_budget.dart';
 
 final secureStoreProvider = Provider<SecureStore>((ref) => SecureStore());
@@ -99,16 +98,6 @@ final sshServiceProvider = Provider<SshService>((ref) {
 final remoteImageCacheProvider = Provider<RemoteImageCache>(
   (ref) => RemoteImageCache.of(ref.watch(sshServiceProvider)),
 );
-
-final sshSocksServiceProvider = ChangeNotifierProvider<SshSocksService>((ref) {
-  final service = SshSocksService(
-    ref.watch(sshServiceProvider),
-    notifications: ref.watch(localNotificationServiceProvider),
-    keepAlive: ref.watch(backgroundKeepAliveProvider),
-  );
-  ref.onDispose(service.dispose);
-  return service;
-});
 
 /// Shared ADSM NDJSON bridge per host (one SSH for many chats).
 final adsmBridgePoolProvider = Provider<AdsmBridgePool>((ref) {
@@ -762,7 +751,6 @@ enum DesktopRightPanel {
   none,
   archon,
   hosts,
-  vpn,
   settings,
 
   /// Project file browser for the active chat's repo (opened from chat).
@@ -782,7 +770,7 @@ class DesktopProjectFilesArgs {
   final String? title;
 }
 
-/// Right-hand panel on macOS / desktop (Automate, Hosts, VPN, Settings, Files).
+/// Right-hand panel on macOS / desktop (Automate, Hosts, Settings, Files).
 final desktopRightPanelProvider = StateProvider<DesktopRightPanel>(
   (ref) => DesktopRightPanel.none,
 );

@@ -15,7 +15,6 @@ import '../features/settings/mcp_edit_screen.dart';
 import '../features/settings/settings_screen.dart';
 import '../features/settings/skill_edit_screen.dart';
 import '../features/terminal/terminal_session_screen.dart';
-import '../features/vpn/vpn_screen.dart';
 import 'app_theme.dart';
 import 'platform_layout.dart';
 import 'providers.dart';
@@ -401,12 +400,6 @@ class _DesktopNavRail extends StatelessWidget {
               onTap: () => onSelectPanel(DesktopRightPanel.hosts),
             ),
             _RailIcon(
-              tooltip: 'VPN',
-              icon: Icons.vpn_lock_outlined,
-              selected: activePanel == DesktopRightPanel.vpn,
-              onTap: () => onSelectPanel(DesktopRightPanel.vpn),
-            ),
-            _RailIcon(
               tooltip: 'Settings',
               icon: Icons.settings_outlined,
               selected: activePanel == DesktopRightPanel.settings,
@@ -506,7 +499,6 @@ class _DesktopRightPanel extends ConsumerWidget {
     final title = switch (panel) {
       DesktopRightPanel.archon => 'Archon',
       DesktopRightPanel.hosts => 'Hosts',
-      DesktopRightPanel.vpn => 'VPN',
       DesktopRightPanel.settings => settingsSub?.title ?? 'Settings',
       DesktopRightPanel.files => filesArgs?.title ?? 'Project files',
       DesktopRightPanel.none => '',
@@ -515,7 +507,6 @@ class _DesktopRightPanel extends ConsumerWidget {
     final body = switch (panel) {
       DesktopRightPanel.archon => const ArchonScreen(embedded: true),
       DesktopRightPanel.hosts => const HostsScreen(embedded: true),
-      DesktopRightPanel.vpn => const VpnScreen(embedded: true),
       DesktopRightPanel.settings =>
         settingsSub?.child ?? const SettingsScreen(embedded: true),
       DesktopRightPanel.files =>

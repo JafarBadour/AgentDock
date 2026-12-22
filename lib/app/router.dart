@@ -14,7 +14,6 @@ import '../features/settings/mcp_edit_screen.dart';
 import '../features/settings/settings_screen.dart';
 import '../features/settings/skill_edit_screen.dart';
 import '../features/terminal/terminal_session_screen.dart';
-import '../features/vpn/vpn_screen.dart';
 import 'desktop_shell_scaffold.dart';
 import 'platform_layout.dart';
 import 'shell_scaffold.dart';
@@ -121,14 +120,6 @@ final goRouterProvider = Provider<GoRouter>((ref) {
           StatefulShellBranch(
             routes: [
               GoRoute(
-                path: '/vpn',
-                builder: (context, state) => const VpnScreen(),
-              ),
-            ],
-          ),
-          StatefulShellBranch(
-            routes: [
-              GoRoute(
                 path: '/settings',
                 builder: (context, state) => const SettingsScreen(),
                 routes: [
@@ -175,7 +166,7 @@ final goRouterProvider = Provider<GoRouter>((ref) {
           ),
         ],
       ),
-      // Legacy: Connect tab became Settings (keys) + VPN (SOCKS).
+      // Legacy: the Connect tab became Settings (keys).
       GoRoute(
         path: '/connect',
         redirect: (context, state) => '/settings',

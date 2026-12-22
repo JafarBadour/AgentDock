@@ -2,7 +2,7 @@ import 'dart:async';
 
 import 'package:agenthorde/services/adsm_version.dart';
 import 'package:agenthorde/services/ssh_service.dart';
-import 'package:agenthorde/services/ssh_socks_service.dart';
+import 'package:agenthorde/services/ssh_tunnel_service.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {

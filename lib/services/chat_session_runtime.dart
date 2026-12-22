@@ -1945,7 +1945,8 @@ class ChatSessionRuntime extends ChangeNotifier implements OutboundQueueHost {
     _turn.clearBusy(TurnCleared.lostHostContact);
     if (notifyLost) {
       deliveryError =
-          'Lost contact with the host — status may be stale. Tap Retry or check VPN.';
+          'Lost contact with the host — status may be stale. '
+          'Tap Retry or check the network.';
     }
     _notifyUi(immediate: true);
     if (!closed) _queue.drain();

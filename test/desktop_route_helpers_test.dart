@@ -7,7 +7,6 @@ void main() {
     test('panel roots open the right rail panel only', () {
       expect(isDesktopPanelRoot('/hosts'), isTrue);
       expect(isDesktopPanelRoot('/archon'), isTrue);
-      expect(isDesktopPanelRoot('/vpn'), isTrue);
       expect(isDesktopPanelRoot('/connect'), isFalse);
       expect(isDesktopPanelRoot('/settings'), isTrue);
       expect(isDesktopPanelRoot('/hosts/new'), isFalse);
@@ -41,7 +40,6 @@ void main() {
     test('panel-for-path still maps sections', () {
       expect(desktopPanelForPath('/hosts/new'), DesktopRightPanel.hosts);
       expect(desktopPanelForPath('/archon'), DesktopRightPanel.archon);
-      expect(desktopPanelForPath('/vpn'), DesktopRightPanel.vpn);
       expect(desktopPanelForPath('/connect'), DesktopRightPanel.settings);
       expect(desktopPanelForPath('/agents/chat/1'), isNull);
     });

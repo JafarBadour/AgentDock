@@ -13,27 +13,30 @@ import 'local_host_bootstrap.dart';
 import 'local_notification_service.dart';
 import 'ssh_service.dart';
 
-/// Local proxy protocol exposed by [SshSocksService].
-enum SshProxyKind {
+/// Local proxy protocol exposed by [HostTunnelService].
+enum HostProxyKind {
   socks5,
   http,
 }
 
-extension SshProxyKindLabel on SshProxyKind {
+extension HostProxyKindLabel on HostProxyKind {
   String get label => switch (this) {
-        SshProxyKind.socks5 => 'SOCKS5',
-        SshProxyKind.http => 'HTTP',
+        HostProxyKind.socks5 => 'SOCKS5',
+        HostProxyKind.http => 'HTTP',
       };
 
   int get defaultPort => switch (this) {
-        SshProxyKind.socks5 => 1080,
-        SshProxyKind.http => 8080,
+        HostProxyKind.socks5 => 1080,
+        HostProxyKind.http => 8080,
       };
 }
 
 /// Active local proxy tunnel over SSH (ssh -D / HTTP CONNECT).
-class SshSocksTunnel {
-  const SshSocksTunnel({
+///
+/// The in-app browser points its WebView at [endpoint]; everything it fetches
+/// leaves from the host, not from the phone.
+class HostTunnel {
+  const HostTunnel({
     required this.hostId,
     required this.hostLabel,
     required this.bindHost,
@@ -45,7 +48,7 @@ class SshSocksTunnel {
   final String hostLabel;
   final String bindHost;
   final int port;
-  final SshProxyKind kind;
+  final HostProxyKind kind;
 
   String get endpoint => '$bindHost:$port';
 }
@@ -80,9 +83,12 @@ class ReconnectWindow {
   void reset() => _attempts.clear();
 }
 
-/// One app-wide local proxy over a dedicated SSH session.
-class SshSocksService extends ChangeNotifier {
-  SshSocksService(
+/// One local proxy over a dedicated SSH session to one host.
+///
+/// [BrowserTunnelManager] keeps an instance per host, each on its own
+/// loopback port.
+class HostTunnelService extends ChangeNotifier {
+  HostTunnelService(
     this._ssh, {
     LocalNotificationService? notifications,
     BackgroundKeepAlive? keepAlive,
@@ -98,9 +104,9 @@ class SshSocksService extends ChangeNotifier {
   SSHClient? _client;
   SSHDynamicForward? _socksForward;
   HttpConnectProxyServer? _httpProxy;
-  SshSocksTunnel? _active;
+  HostTunnel? _active;
   Host? _lastHost;
-  SshProxyKind _lastKind = SshProxyKind.socks5;
+  HostProxyKind _lastKind = HostProxyKind.socks5;
   String? _error;
   bool _busy = false;
   bool _userStopped = true;
@@ -112,27 +118,28 @@ class SshSocksService extends ChangeNotifier {
   /// Caps how often a flapping link is reconnected on its own.
   final ReconnectWindow _reconnects = ReconnectWindow();
 
-  SshSocksTunnel? get active => _active;
+  HostTunnel? get active => _active;
   String? get lastError => _error;
   bool get busy => _busy;
-  SshProxyKind get lastKind => _lastKind;
+  HostProxyKind get lastKind => _lastKind;
 
   bool get isRunning {
     if (_active == null || _client == null || _client!.isClosed) return false;
-    if (_active!.kind == SshProxyKind.socks5) {
+    if (_active!.kind == HostProxyKind.socks5) {
       return !(_socksForward?.isClosed ?? true);
     }
     return !(_httpProxy?.isClosed ?? true);
   }
 
-  Future<SshSocksTunnel> start(
+  Future<HostTunnel> start(
     Host host, {
-    SshProxyKind kind = SshProxyKind.socks5,
+    HostProxyKind kind = HostProxyKind.socks5,
     int? preferredPort,
   }) async {
     if (isDesktopLocalHostPlatform && isLocalThisComputerHost(host)) {
       throw StateError(
-        'VPN proxy needs a remote SSH host — pick a host other than This Mac/PC.',
+        'A browser tunnel needs a remote SSH host — pick a host other than '
+        'This Mac/PC.',
       );
     }
 
@@ -158,7 +165,7 @@ class SshSocksService extends ChangeNotifier {
       late final String boundHost;
       late final int boundPort;
 
-      if (kind == SshProxyKind.socks5) {
+      if (kind == HostProxyKind.socks5) {
         SSHDynamicForward forward;
         try {
           forward = await client.forwardDynamic(
@@ -201,7 +208,7 @@ class SshSocksService extends ChangeNotifier {
       _client = client;
       _lastHost = host;
       _lastKind = kind;
-      _active = SshSocksTunnel(
+      _active = HostTunnel(
         hostId: host.id,
         hostLabel: host.displayLabel,
         bindHost: boundHost.isEmpty ? bindHost : boundHost,
@@ -267,7 +274,7 @@ class SshSocksService extends ChangeNotifier {
     try {
       await client.ping().timeout(const Duration(seconds: 8));
     } catch (e) {
-      SafeLog.d('VPN SSH health ping failed', e);
+      SafeLog.d('tunnel SSH health ping failed', e);
       await _onTransportLost('SSH keep-alive failed — connection dropped');
     }
   }
@@ -280,7 +287,7 @@ class SshSocksService extends ChangeNotifier {
       final was = _active;
       final host = _lastHost;
       final kind = _lastKind;
-      SafeLog.d('VPN tunnel lost: $reason');
+      SafeLog.d('browser tunnel lost: $reason');
 
       await _teardown(notify: false, clearActive: true);
       _error = reason;
@@ -288,8 +295,8 @@ class SshSocksService extends ChangeNotifier {
       await _syncKeepAlive();
 
       final endpoint = was?.endpoint ?? 'proxy';
-      await _notifications?.notifyVpnStatus(
-        title: 'VPN proxy dropped',
+      await _notifications?.notifyTunnelStatus(
+        title: 'Browser tunnel dropped',
         body: '$endpoint — $reason. Reconnecting…',
       );
 
@@ -300,16 +307,16 @@ class SshSocksService extends ChangeNotifier {
         notifyListeners();
         try {
           await start(host, kind: kind);
-          await _notifications?.notifyVpnStatus(
-            title: 'VPN proxy restored',
+          await _notifications?.notifyTunnelStatus(
+            title: 'Browser tunnel restored',
             body: '${_active?.endpoint ?? endpoint} is listening again.',
           );
         } catch (e) {
           _error = 'Dropped ($reason). Reconnect failed: $e';
-          SafeLog.d('VPN reconnect failed', e);
-          await _notifications?.notifyVpnStatus(
-            title: 'VPN proxy dropped',
-            body: 'Could not reconnect. Open VPN and start again.',
+          SafeLog.d('browser tunnel reconnect failed', e);
+          await _notifications?.notifyTunnelStatus(
+            title: 'Browser tunnel dropped',
+            body: 'Could not reconnect. Reopen the browser to try again.',
           );
           notifyListeners();
         } finally {
@@ -326,9 +333,9 @@ class SshSocksService extends ChangeNotifier {
               'on its own.';
           notifyListeners();
         }
-        await _notifications?.notifyVpnStatus(
-          title: 'VPN proxy dropped',
-          body: 'Open the VPN tab and start the proxy again.',
+        await _notifications?.notifyTunnelStatus(
+          title: 'Browser tunnel dropped',
+          body: 'Open the Browser tab and load a page to try again.',
         );
       }
     } finally {
@@ -340,15 +347,17 @@ class SshSocksService extends ChangeNotifier {
     final keep = _keepAlive;
     if (keep == null) return;
     try {
+      final key = _lastHost?.id ?? 'tunnel';
       if (isRunning && _active != null) {
-        await keep.setVpnActive(
-          '${_active!.kind.label} ${_active!.endpoint} via ${_active!.hostLabel}',
+        await keep.setTunnelActive(
+          key,
+          '${_active!.endpoint} via ${_active!.hostLabel}',
         );
       } else {
-        await keep.setVpnActive(null);
+        await keep.setTunnelActive(key, null);
       }
     } catch (e) {
-      SafeLog.d('VPN keep-alive sync failed', e);
+      SafeLog.d('browser tunnel keep-alive sync failed', e);
     }
   }
 
@@ -386,7 +395,7 @@ class SshSocksService extends ChangeNotifier {
       try {
         client.close();
       } catch (e) {
-        SafeLog.d('VPN SSH close', e);
+        SafeLog.d('browser tunnel SSH close', e);
       }
     }
     if (notify) notifyListeners();

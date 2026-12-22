@@ -130,7 +130,7 @@ class ChatConnectCoordinator extends StateNotifier<Map<String, ConnectProgress>>
   /// Total tries per user-initiated connect, including the first.
   static const int maxAttempts = 3;
 
-  /// Grows between tries so a host that is briefly unreachable (VPN handover,
+  /// Grows between tries so a host that is briefly unreachable (a network handover,
   /// laptop waking) gets a slower second look rather than three in a row.
   static const List<Duration> _backoff = [
     Duration(seconds: 2),
@@ -766,9 +766,9 @@ Future<AgentSession> Function() buildSessionFactory({
             onTimeout: () => throw TimeoutException(
               adsmReady
                   ? 'Timed out connecting to ADSM on ${host.displayLabel}. '
-                        'Check VPN/SSH, tap Cancel, then reconnect.'
+                        'Check the network and SSH, tap Cancel, then reconnect.'
                   : 'Timed out installing/starting ADSM on ${host.displayLabel}. '
-                        'Check VPN/SSH, tap Cancel, then reconnect.',
+                        'Check the network and SSH, tap Cancel, then reconnect.',
             ),
           );
     } on TimeoutException {
@@ -838,7 +838,7 @@ String compactConnectError(
       lower.contains('connection refused') ||
       lower.contains('network is unreachable') ||
       lower.contains('no route to host')) {
-    return 'Can\'t reach host — check VPN/network';
+    return 'Can\'t reach host — check the network';
   }
   if (lower.contains('timed out connecting to adsm')) {
     final host = RegExp(
