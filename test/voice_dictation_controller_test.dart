@@ -9,6 +9,7 @@ import 'dart:async';
 
 import 'package:agenthorde/features/agents/voice_dictation_controller.dart';
 import 'package:flutter/material.dart';
+import 'package:fake_async/fake_async.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 class _FakeRecorder implements VoiceRecorder {
@@ -98,6 +99,43 @@ void main() {
     expect(h.voice.elapsedLabel, '0:00');
   });
 
+  test('an availability check that never answers gives up, says so, and '
+      'leaves the controller usable', () {
+    // A recogniser the plugin cannot bind, or a permission dialog that never
+    // shows, used to leave `starting` set forever: every later hold returned
+    // at the guard and the mic was silently dead for the session.
+    fakeAsync((async) {
+      final h = _harness();
+      h.recorder.availableGate = Completer<void>(); // never completed
+      unawaited(h.voice.press());
+      async.flushMicrotasks();
+      expect(h.voice.starting, isTrue);
+      async.elapse(const Duration(seconds: 11));
+      expect(h.voice.starting, isFalse);
+      expect(h.voice.recording, isFalse);
+      expect(h.notices.single, contains('Microphone unavailable'));
+      expect(h.notices.single, contains('Settings'));
+
+      // And the next hold is a real attempt, not a no-op.
+      h.recorder.availableGate = null;
+      unawaited(h.voice.press());
+      async.flushMicrotasks();
+      expect(h.recorder.starts, 1);
+    });
+  });
+
+  test('the hold is visible as "starting" until the mic opens', () async {
+    final h = _harness();
+    h.recorder.availableGate = Completer<void>();
+    final pressed = h.voice.press();
+    await Future<void>.delayed(Duration.zero);
+    expect(h.voice.starting, isTrue);
+    h.recorder.availableGate!.complete();
+    await pressed;
+    expect(h.voice.starting, isFalse);
+    expect(h.voice.recording, isTrue);
+  });
+
   test('a prewarm brings the recogniser up without opening the mic', () async {
     // Hold-to-talk only presses half a second after the finger lands, and the
     // plugin's own start-up is longer still on a phone; warming on
@@ -136,7 +174,7 @@ void main() {
     await h.voice.press();
     expect(h.recorder.starts, 0);
     expect(h.voice.recording, isFalse);
-    expect(h.notices.single, contains('Speech recognition unavailable'));
+    expect(h.notices.single, contains('Microphone unavailable'));
   });
 
   test('a start that throws reports the mic failure', () async {

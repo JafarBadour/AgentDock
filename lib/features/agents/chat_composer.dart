@@ -430,6 +430,33 @@ class ChatComposer extends StatelessWidget {
   }
 
   Widget _buildVoiceHintBar(ThemeData theme) {
+    if (voice.starting && !voice.recording) {
+      // The hold has registered and the recogniser is coming up. Said out
+      // loud, because on a phone this can take a second or two and a hold
+      // that shows nothing for that long reads as broken.
+      return Padding(
+        padding: const EdgeInsets.only(bottom: 8),
+        child: Row(
+          children: [
+            SizedBox(
+              width: 14,
+              height: 14,
+              child: CircularProgressIndicator(
+                strokeWidth: 2,
+                color: theme.colorScheme.primary,
+              ),
+            ),
+            const SizedBox(width: 8),
+            Text(
+              'Starting microphone…',
+              style: theme.textTheme.labelMedium?.copyWith(
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+          ],
+        ),
+      );
+    }
     if (voice.transcribing) {
       return Padding(
         padding: const EdgeInsets.only(bottom: 8),
@@ -1129,7 +1156,9 @@ class ChatComposer extends StatelessWidget {
                     mainAxisSize: MainAxisSize.min,
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
-                      if (voice.recording || voice.transcribing)
+                      if (voice.starting ||
+                          voice.recording ||
+                          voice.transcribing)
                         _buildVoiceHintBar(theme),
                       if (controller.images.isNotEmpty)
                         _buildAttachmentStrip(context, theme),

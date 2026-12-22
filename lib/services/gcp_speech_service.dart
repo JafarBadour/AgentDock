@@ -46,17 +46,48 @@ class GcpSpeechService {
     return _ensureReady();
   }
 
-  Future<bool> _ensureReady() async {
-    if (_ready) return true;
+  /// The plugin's last reported error, for a notice that names the cause.
+  String? get lastError => _lastError;
+
+  /// One initialise at a time, and never forever.
+  ///
+  /// Hold-to-talk warms the recogniser on pointer-down and presses half a
+  /// second later, so two `initialize()` calls could overlap; the plugin
+  /// answers one and the other could wait indefinitely. And an initialise
+  /// that never completes (a recogniser it cannot bind, a permission dialog
+  /// that never shows) used to leave the controller "starting" with no
+  /// notice — the hold did nothing, silently.
+  Future<bool>? _initInFlight;
+
+  Future<bool> _ensureReady() {
+    if (_ready) return Future.value(true);
+    return _initInFlight ??= _initialize().whenComplete(() {
+      _initInFlight = null;
+    });
+  }
+
+  Future<bool> _initialize() async {
     _lastError = null;
-    final ok = await _speech.initialize(
-      onError: (e) {
-        _lastError = e.errorMsg;
-        SafeLog.d('speech error', e.errorMsg);
-      },
-      onStatus: (status) {
-        SafeLog.d('speech status: $status');
-      },
+    bool ok;
+    try {
+      ok = await _speech
+          .initialize(
+            onError: (e) {
+              _lastError = e.errorMsg;
+              SafeLog.d('speech error', e.errorMsg);
+            },
+            onStatus: (status) {
+              SafeLog.d('speech status: $status');
+            },
+          )
+          .timeout(const Duration(seconds: 8));
+    } on TimeoutException {
+      _lastError = 'the speech recogniser did not answer';
+      ok = false;
+    }
+    SafeLog.event(
+      'speech.init',
+      fields: {'ok': ok, if (!ok) 'error': _lastError},
     );
     _ready = ok;
     return ok;

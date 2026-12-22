@@ -87,6 +87,9 @@ class GcpVoiceRecorder implements VoiceRecorder {
   @override
   Future<void> cancel() => _speech.cancel();
 
+  /// Why the recogniser refused, when the plugin said.
+  String? get lastError => _speech.lastError;
+
   @override
   ValueListenable<String> get liveWords => _speech.liveWords;
 }
@@ -151,6 +154,10 @@ class VoiceDictationController extends ChangeNotifier {
 
   bool get recording => _recording;
   bool get transcribing => _transcribing;
+
+  /// Between the hold registering and the mic actually opening. Shown, so a
+  /// hold is never a second of nothing.
+  bool get starting => _starting;
   bool get locked => _locked;
   bool get cancelArmed => _cancelArmed;
   bool get lockArmed => _lockArmed;
@@ -214,13 +221,26 @@ class VoiceDictationController extends ChangeNotifier {
     _starting = true;
     _releasePending = false;
     _cancelPending = false;
+    _notify();
     try {
-      final available = await _recorder.isAvailable();
+      // Bounded: an availability check that never answers used to leave this
+      // controller "starting" forever, so every later hold returned at the
+      // guard above and the mic was dead for the rest of the session.
+      final available = await _recorder
+          .isAvailable()
+          .timeout(const Duration(seconds: 10), onTimeout: () => false);
       SafeLog.event('voice.available', fields: {'available': available});
       if (_disposed) return;
       if (!available) {
+        final recorder = _recorder;
+        final reason = recorder is GcpVoiceRecorder ? recorder.lastError : null;
         _onNotice(
-          'Speech recognition unavailable — enable mic + speech permissions.',
+          reason == null || reason.isEmpty
+              ? 'Microphone unavailable. Allow the microphone for AgentHorde '
+                    'in Android Settings → Apps, then hold again.'
+              : 'Microphone unavailable ($reason). Allow the microphone for '
+                    'AgentHorde in Android Settings → Apps, then hold again.',
+          duration: const Duration(seconds: 6),
         );
         return;
       }
@@ -270,6 +290,7 @@ class VoiceDictationController extends ChangeNotifier {
       }
     } finally {
       _starting = false;
+      _notify();
     }
   }
 
