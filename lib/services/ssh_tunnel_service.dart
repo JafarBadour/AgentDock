@@ -83,11 +83,32 @@ class ReconnectWindow {
   void reset() => _attempts.clear();
 }
 
+/// What [BrowserTunnelManager] needs of a tunnel, so a test can hand it a
+/// fake instead of an SSH connection.
+abstract class HostTunnelEngine implements Listenable {
+  /// The listening proxy, or null when nothing is up.
+  HostTunnel? get active;
+
+  bool get isRunning;
+
+  /// Why the last attempt (or the last drop) failed, for the host chip.
+  String? get lastError;
+
+  /// True while connecting — the chip says "connecting".
+  bool get busy;
+
+  Future<HostTunnel> start(Host host, {int? preferredPort});
+
+  Future<void> stop();
+
+  void dispose();
+}
+
 /// One local proxy over a dedicated SSH session to one host.
 ///
 /// [BrowserTunnelManager] keeps an instance per host, each on its own
 /// loopback port.
-class HostTunnelService extends ChangeNotifier {
+class HostTunnelService extends ChangeNotifier implements HostTunnelEngine {
   HostTunnelService(
     this._ssh, {
     LocalNotificationService? notifications,
@@ -118,11 +139,15 @@ class HostTunnelService extends ChangeNotifier {
   /// Caps how often a flapping link is reconnected on its own.
   final ReconnectWindow _reconnects = ReconnectWindow();
 
+  @override
   HostTunnel? get active => _active;
+  @override
   String? get lastError => _error;
+  @override
   bool get busy => _busy;
   HostProxyKind get lastKind => _lastKind;
 
+  @override
   bool get isRunning {
     if (_active == null || _client == null || _client!.isClosed) return false;
     if (_active!.kind == HostProxyKind.socks5) {
@@ -131,6 +156,7 @@ class HostTunnelService extends ChangeNotifier {
     return !(_httpProxy?.isClosed ?? true);
   }
 
+  @override
   Future<HostTunnel> start(
     Host host, {
     HostProxyKind kind = HostProxyKind.socks5,
@@ -234,6 +260,7 @@ class HostTunnelService extends ChangeNotifier {
     }
   }
 
+  @override
   Future<void> stop({bool notify = true}) async {
     _userStopped = true;
     _reconnects.reset();

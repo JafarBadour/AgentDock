@@ -31,7 +31,9 @@ import '../services/skill_deploy_service.dart';
 import '../services/schedule_runner.dart';
 import '../services/schedule_sync_service.dart';
 import '../services/remote_image_cache.dart';
+import '../services/browser_tunnel_manager.dart';
 import '../services/ssh_service.dart';
+import '../services/ssh_tunnel_service.dart';
 import '../services/transcript_budget.dart';
 
 final secureStoreProvider = Provider<SecureStore>((ref) => SecureStore());
@@ -98,6 +100,23 @@ final sshServiceProvider = Provider<SshService>((ref) {
 final remoteImageCacheProvider = Provider<RemoteImageCache>(
   (ref) => RemoteImageCache.of(ref.watch(sshServiceProvider)),
 );
+
+/// One SSH proxy per host for the in-app browser, started on demand.
+final browserTunnelManagerProvider =
+    ChangeNotifierProvider<BrowserTunnelManager>((ref) {
+  final ssh = ref.watch(sshServiceProvider);
+  final notifications = ref.watch(localNotificationServiceProvider);
+  final keepAlive = ref.watch(backgroundKeepAliveProvider);
+  final manager = BrowserTunnelManager(
+    createEngine: (host) => HostTunnelService(
+      ssh,
+      notifications: notifications,
+      keepAlive: keepAlive,
+    ),
+  );
+  ref.onDispose(manager.dispose);
+  return manager;
+});
 
 /// Shared ADSM NDJSON bridge per host (one SSH for many chats).
 final adsmBridgePoolProvider = Provider<AdsmBridgePool>((ref) {
