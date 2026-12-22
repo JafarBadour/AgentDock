@@ -114,7 +114,9 @@ final browserTunnelManagerProvider =
       keepAlive: keepAlive,
     ),
   );
-  ref.onDispose(manager.dispose);
+  // No ref.onDispose(manager.dispose): ChangeNotifierProvider already
+  // disposes its notifier, and a second call trips ChangeNotifier's
+  // "used after being disposed" assert.
   return manager;
 });
 

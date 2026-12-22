@@ -5,6 +5,8 @@ import 'package:go_router/go_router.dart';
 import '../features/agents/agents_screen.dart';
 import '../features/agents/chat_screen.dart';
 import '../features/archon/archon_screen.dart';
+import '../features/browser/browser_screen.dart';
+import '../features/browser/browsers_screen.dart';
 import '../features/automations/automations_screen.dart';
 import '../features/automations/schedule_edit_screen.dart';
 import '../features/hosts/host_edit_screen.dart';
@@ -111,6 +113,25 @@ final goRouterProvider = Provider<GoRouter>((ref) {
                     builder: (context, state) => TerminalSessionScreen(
                       hostId: state.pathParameters['hostId']!,
                       initialDirectory: state.uri.queryParameters['cwd'],
+                    ),
+                  ),
+                ],
+              ),
+            ],
+          ),
+          StatefulShellBranch(
+            routes: [
+              GoRoute(
+                path: '/browser',
+                builder: (context, state) => const BrowsersScreen(),
+                routes: [
+                  // Full-screen: a page laid out inside the shell loses its
+                  // bottom controls under the phone navigation bar.
+                  GoRoute(
+                    path: ':browserId',
+                    parentNavigatorKey: _rootKey,
+                    builder: (context, state) => BrowserScreen(
+                      browserId: state.pathParameters['browserId']!,
                     ),
                   ),
                 ],
