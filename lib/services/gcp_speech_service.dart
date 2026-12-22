@@ -6,6 +6,7 @@ import 'package:speech_to_text/speech_to_text.dart';
 
 import '../data/secure/safe_log.dart';
 import '../data/secure/secure_store.dart';
+import 'dictation_transcript.dart';
 
 /// Hold-to-talk mic using **on-device** speech recognition (fast; no Gemini).
 ///
@@ -20,8 +21,18 @@ class GcpSpeechService {
 
   bool _ready = false;
   bool _recording = false;
-  String _words = '';
   String? _lastError;
+
+  /// Across recogniser sessions — see [DictationTranscript].
+  final DictationTranscript _transcript = DictationTranscript();
+
+  /// Locale chosen for this hold, reused when a session is restarted.
+  String? _localeId;
+
+  /// Sessions in a row that ended with nothing heard. A recogniser that keeps
+  /// dying (error, no service) must not be restarted forever.
+  int _emptySessions = 0;
+  static const _maxEmptySessions = 3;
 
   bool get isRecording => _recording;
 
@@ -76,9 +87,7 @@ class GcpSpeechService {
               _lastError = e.errorMsg;
               SafeLog.d('speech error', e.errorMsg);
             },
-            onStatus: (status) {
-              SafeLog.d('speech status: $status');
-            },
+            onStatus: _onStatus,
           )
           .timeout(const Duration(seconds: 8));
     } on TimeoutException {
@@ -106,8 +115,9 @@ class GcpSpeechService {
     }
 
     final language = await _store.readGcpSpeechLanguage();
-    _words = '';
+    _transcript.clear();
     liveWords.value = '';
+    _emptySessions = 0;
     _recording = true;
 
     // Prefer the saved BCP-47 code when the OS exposes it.
@@ -125,14 +135,26 @@ class GcpSpeechService {
     } catch (e) {
       SafeLog.d('speech locales failed', e);
     }
+    _localeId = localeId;
 
-    await _speech.listen(
+    await _listen();
+  }
+
+  /// One recogniser session. Restarted by [_onStatus] while the user is
+  /// still holding, because the recogniser ends sessions on its own.
+  Future<void> _listen() {
+    return _speech.listen(
       onResult: (result) {
-        _words = result.recognizedWords;
-        liveWords.value = _words;
+        if (result.finalResult) {
+          _transcript.onFinal(result.recognizedWords);
+        } else {
+          _transcript.onPartial(result.recognizedWords);
+        }
+        if (result.recognizedWords.trim().isNotEmpty) _emptySessions = 0;
+        liveWords.value = _transcript.text;
       },
       listenOptions: SpeechListenOptions(
-        localeId: localeId,
+        localeId: _localeId,
         listenFor: const Duration(minutes: 2),
         pauseFor: const Duration(seconds: 8),
         partialResults: true,
@@ -145,9 +167,45 @@ class GcpSpeechService {
     );
   }
 
+  /// The recogniser's lifecycle. `done` / `notListening` arrive whenever a
+  /// session ends — silence, the two-minute cap, an internal limit — and
+  /// used to be the point where a long paragraph silently stopped being
+  /// heard. While the user is still recording, commit what the session said
+  /// and start another; give up only after several sessions in a row heard
+  /// nothing, which is a recogniser that is failing, not a pause.
+  void _onStatus(String status) {
+    SafeLog.d('speech status: $status');
+    final ended =
+        status == SpeechToText.doneStatus ||
+        status == SpeechToText.notListeningStatus;
+    if (!ended || !_recording) return;
+    final hadWords = _transcript.current.trim().isNotEmpty;
+    _transcript.onSessionEnded();
+    liveWords.value = _transcript.text;
+    if (!hadWords) _emptySessions++;
+    final restart = _emptySessions < _maxEmptySessions;
+    SafeLog.event(
+      'speech.session_end',
+      fields: {'restart': restart, 'emptySessions': _emptySessions},
+    );
+    if (!restart) return;
+    // A beat for the engine to release the mic before it is asked again.
+    unawaited(
+      Future<void>.delayed(const Duration(milliseconds: 250), () async {
+        if (!_recording || _speech.isListening) return;
+        try {
+          await _listen();
+        } catch (e) {
+          SafeLog.event('speech.restart_failed', error: e);
+        }
+      }),
+    );
+  }
+
   /// Stop listening and return the recognized text (may be empty).
   Future<String> stopAndTranscribe() async {
-    if (!_recording) return _words.trim();
+    if (!_recording) return _transcript.text;
+    // Cleared first: the `done` this stop produces must not restart a session.
     _recording = false;
     try {
       await _speech.stop();
@@ -156,18 +214,19 @@ class GcpSpeechService {
     }
     // Brief settle so a final partial can land.
     await Future<void>.delayed(const Duration(milliseconds: 120));
-    return _words.trim();
+    _transcript.onSessionEnded();
+    return _transcript.text;
   }
 
   /// Cancel without keeping the transcript.
   Future<void> cancel() async {
     if (!_recording && !_speech.isListening) {
-      _words = '';
+      _transcript.clear();
       liveWords.value = '';
       return;
     }
     _recording = false;
-    _words = '';
+    _transcript.clear();
     liveWords.value = '';
     try {
       await _speech.cancel();
