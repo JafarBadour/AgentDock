@@ -17,6 +17,7 @@ class _FakeRecorder implements VoiceRecorder {
   bool available;
   bool startThrows = false;
   int starts = 0;
+  int availabilityChecks = 0;
   int cancels = 0;
   int transcribes = 0;
   String transcript = 'hello world';
@@ -31,6 +32,7 @@ class _FakeRecorder implements VoiceRecorder {
 
   @override
   Future<bool> isAvailable() async {
+    availabilityChecks++;
     if (availableGate != null) await availableGate!.future;
     return available;
   }
@@ -94,6 +96,25 @@ void main() {
     expect(h.recorder.starts, 1);
     expect(h.voice.recording, isTrue);
     expect(h.voice.elapsedLabel, '0:00');
+  });
+
+  test('a prewarm brings the recogniser up without opening the mic', () async {
+    // Hold-to-talk only presses half a second after the finger lands, and the
+    // plugin's own start-up is longer still on a phone; warming on
+    // pointer-down is what makes a short hold record anything at all.
+    final h = _harness();
+    h.voice.prewarm();
+    await Future<void>.delayed(Duration.zero);
+    expect(h.recorder.availabilityChecks, 1);
+    expect(h.recorder.starts, 0);
+    expect(h.voice.recording, isFalse);
+  });
+
+  test('a prewarm while the composer is blocked does nothing', () async {
+    final h = _harness(canRecord: false);
+    h.voice.prewarm();
+    await Future<void>.delayed(Duration.zero);
+    expect(h.recorder.availabilityChecks, 0);
   });
 
   test('a press while the composer is blocked never opens the mic', () async {

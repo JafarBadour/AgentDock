@@ -306,7 +306,13 @@ class ChatComposer extends StatelessWidget {
   final bool? holdToTalkOnSend;
 
   bool _holdToTalk(BuildContext context) =>
-      holdToTalkOnSend ?? !useDesktopShell(context);
+      holdToTalkOnSend ?? debugHoldToTalkOverride ?? !useDesktopShell(context);
+
+  /// Forces the phone layout for tests that mount the whole [ChatScreen],
+  /// which builds this widget without [holdToTalkOnSend]; [useDesktopShell]
+  /// reads the real `Platform`, so nothing else can.
+  @visibleForTesting
+  static bool? debugHoldToTalkOverride;
 
   /// Live session shape — drives the hint and the Send/Queue/Stop button.
   final ValueListenable<({bool streaming, bool connected, int queuedCount})>
@@ -830,8 +836,19 @@ class ChatComposer extends StatelessWidget {
       onTap: (isEnabled || (showsMic && canRecord) || isStop)
           ? () => unawaited(onTap())
           : null,
-      onLongPressStart: canRecord ? (_) => unawaited(voice.press()) : null,
+      onLongPressStart: canRecord
+          ? (_) {
+              // Release-mode breadcrumb: "nothing happens when I hold" needs
+              // to be answerable from the Diagnostics tile.
+              SafeLog.event('voice.hold', fields: {'showsMic': showsMic});
+              unawaited(voice.press());
+            }
+          : null,
       child: Listener(
+        // The long press fires half a second in; the recogniser's own
+        // start-up is longer still on a phone. Warm it the moment the finger
+        // lands so the hold records at once (see [VoiceDictationController.prewarm]).
+        onPointerDown: canRecord ? (_) => voice.prewarm() : null,
         onPointerMove: (e) => voice.dragBy(e.delta),
         onPointerUp: (_) => unawaited(voice.release()),
         onPointerCancel: (_) => unawaited(voice.release()),

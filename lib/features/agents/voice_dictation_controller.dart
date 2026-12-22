@@ -172,8 +172,35 @@ class VoiceDictationController extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// Bring the recogniser up without recording.
+  ///
+  /// Hold-to-talk only calls [press] once the long press is recognised, half
+  /// a second after the finger lands; on a phone the plugin's initialise and
+  /// permission check can take another second or two, so a short hold used
+  /// to end before anything was audible or visible — "nothing happens". The
+  /// composer calls this on pointer-down, so by the time the hold registers
+  /// the recorder is ready and [press] is instant. Idempotent and silent.
+  void prewarm() {
+    if (!_canRecord() || _recording || _starting || _disposed) return;
+    unawaited(
+      _recorder.isAvailable().catchError((Object e) {
+        SafeLog.d('voice prewarm failed', e);
+        return false;
+      }),
+    );
+  }
+
   Future<void> press() async {
-    if (!_canRecord() || _recording || _starting) return;
+    final canRecord = _canRecord();
+    SafeLog.event(
+      'voice.press',
+      fields: {
+        'canRecord': canRecord,
+        'recording': _recording,
+        'starting': _starting,
+      },
+    );
+    if (!canRecord || _recording || _starting) return;
     // New recording abandons any in-flight transcription.
     if (_transcribing) {
       _transcribeEpoch++;
@@ -189,6 +216,7 @@ class VoiceDictationController extends ChangeNotifier {
     _cancelPending = false;
     try {
       final available = await _recorder.isAvailable();
+      SafeLog.event('voice.available', fields: {'available': available});
       if (_disposed) return;
       if (!available) {
         _onNotice(
@@ -236,7 +264,7 @@ class VoiceDictationController extends ChangeNotifier {
         await release();
       }
     } catch (e) {
-      SafeLog.d('voice start failed', e);
+      SafeLog.event('voice.start_failed', error: e);
       if (!_disposed) {
         _onNotice('Mic failed: ${GcpSpeechService.userFacingMessage(e)}');
       }

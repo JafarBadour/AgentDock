@@ -19,6 +19,7 @@ import 'package:agenthorde/data/models/chat.dart';
 import 'package:agenthorde/data/models/host.dart';
 import 'package:agenthorde/data/models/prompt_image.dart';
 import 'package:agenthorde/data/models/repo.dart';
+import 'package:agenthorde/data/secure/secure_store.dart';
 import 'package:agenthorde/features/agents/chat_composer.dart';
 import 'package:agenthorde/features/agents/chat_screen.dart';
 import 'package:agenthorde/features/agents/permission_prompt_bar.dart';
@@ -26,7 +27,9 @@ import 'package:agenthorde/services/agent_session.dart';
 import 'package:agenthorde/services/background_keep_alive.dart';
 import 'package:agenthorde/services/chat_session_runtime.dart';
 import 'package:agenthorde/services/cursor_acp_service.dart';
+import 'package:agenthorde/services/gcp_speech_service.dart';
 import 'package:agenthorde/services/local_notification_service.dart';
+import 'package:flutter/gestures.dart' show kLongPressTimeout;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -174,6 +177,25 @@ class _SeededSessions extends ActiveAcpSessions {
   }
 }
 
+/// A speech service that is always available and counts the calls, so a hold
+/// on the composer can be followed into the recorder without a microphone.
+class _FakeSpeech extends GcpSpeechService {
+  _FakeSpeech() : super(SecureStore());
+  int starts = 0;
+  int stops = 0;
+  @override
+  Future<bool> isAvailable() async => true;
+  @override
+  Future<void> start() async => starts++;
+  @override
+  Future<String> stopAndTranscribe() async {
+    stops++;
+    return '';
+  }
+  @override
+  Future<void> cancel() async {}
+}
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
@@ -184,8 +206,10 @@ void main() {
 
   late AppDatabase db;
   late _SeededSessions sessions;
+  late _FakeSpeech speech;
 
   setUp(() async {
+    speech = _FakeSpeech();
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
         .setMockMethodCallHandler(
           const MethodChannel('plugins.flutter.io/path_provider'),
@@ -234,6 +258,7 @@ void main() {
     overrides: [
       appDatabaseProvider.overrideWithValue(db),
       activeAcpSessionsProvider.overrideWith((ref) => sessions),
+      gcpSpeechServiceProvider.overrideWithValue(speech),
     ],
     child: MaterialApp(
       theme: buildAppTheme(),
@@ -295,6 +320,33 @@ void main() {
     await unmount(tester);
 
     expect(container.read(chatComposerDraftsProvider)['c1'], 'half a thought');
+  });
+
+  testWidgets('phone: holding the send circle in the real screen records',
+      (tester) async {
+    // The composer-only test passes; this one holds the button inside the
+    // whole ChatScreen tree, where a wrapping recognizer could win the
+    // gesture arena and make the hold do nothing on a phone.
+    ChatComposer.debugHoldToTalkOverride = true;
+    addTearDown(() => ChatComposer.debugHoldToTalkOverride = null);
+    final runtime = _RecordingRuntime(chatId: 'c1', db: db);
+    sessions.seed('c1', runtime);
+
+    await mount(tester);
+
+    final mic = find.byIcon(Icons.mic_none_outlined);
+    expect(mic, findsOneWidget);
+    final gesture = await tester.startGesture(tester.getCenter(mic));
+    await tester.pump(kLongPressTimeout + const Duration(milliseconds: 50));
+    await tester.pump();
+    await tester.pump();
+    expect(speech.starts, 1, reason: 'the hold must reach the recorder');
+
+    await gesture.up();
+    await tester.pump();
+    await tester.pump();
+    expect(speech.stops, 1, reason: 'letting go must stop and transcribe');
+    await unmount(tester);
   });
 
   testWidgets('type a message, hit send, and the runtime is asked to run it',
