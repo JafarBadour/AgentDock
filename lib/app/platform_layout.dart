@@ -20,6 +20,7 @@ bool useDesktopShell([BuildContext? context]) {
 DesktopRightPanel? desktopPanelForPath(String path) {
   if (path.startsWith('/archon')) return DesktopRightPanel.archon;
   if (path.startsWith('/hosts')) return DesktopRightPanel.hosts;
+  if (path.startsWith('/browser')) return DesktopRightPanel.browser;
   if (path.startsWith('/settings')) return DesktopRightPanel.settings;
   if (path.startsWith('/connect')) return DesktopRightPanel.settings;
   return null;
@@ -29,6 +30,7 @@ DesktopRightPanel? desktopPanelForPath(String path) {
 bool isDesktopPanelRoot(String path) {
   return path == '/archon' ||
       path == '/hosts' ||
+      path == '/browser' ||
       path == '/settings';
 }
 
@@ -86,6 +88,8 @@ void openAppPanel(
       context.go('/archon');
     case DesktopRightPanel.hosts:
       context.go('/hosts');
+    case DesktopRightPanel.browser:
+      context.go('/browser');
     case DesktopRightPanel.settings:
       context.go('/settings');
     case DesktopRightPanel.files:

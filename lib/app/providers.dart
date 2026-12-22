@@ -772,6 +772,7 @@ enum DesktopRightPanel {
   none,
   archon,
   hosts,
+  browser,
   settings,
 
   /// Project file browser for the active chat's repo (opened from chat).
@@ -791,7 +792,8 @@ class DesktopProjectFilesArgs {
   final String? title;
 }
 
-/// Right-hand panel on macOS / desktop (Automate, Hosts, Settings, Files).
+/// Right-hand panel on macOS / desktop (Automate, Hosts, Browser, Settings,
+/// Files).
 final desktopRightPanelProvider = StateProvider<DesktopRightPanel>(
   (ref) => DesktopRightPanel.none,
 );
